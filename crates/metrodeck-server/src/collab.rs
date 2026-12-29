@@ -61,6 +61,22 @@ const MAX_WARM_DRAFT_ROOMS_PER_USER: usize = 16;
 const MAX_DRAFTS_PER_ROOM: usize = 32;
 const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DRAFT_OP_HISTORY: usize = 256;
+const MAX_DRAFT_OP_HISTORY_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_PEERS_PER_ROOM: usize = 32;
+
+fn committed_draft_op_bytes(entry: &CommittedDraftOp) -> usize {
+    entry
+        .client_id
+        .len()
+        .saturating_add(32)
+        .saturating_add(
+            entry
+                .ops
+                .iter()
+                .map(|o| o.insert.len().saturating_add(32))
+                .sum::<usize>(),
+        )
+}
 const MAX_ROOM_ID_LEN: usize = 256;
 const MAX_TEXT_FIELD_LEN: usize = 128;
 const STALE_ROOM_DRAFT_TTL: Duration = Duration::from_secs(15 * 60);
@@ -1639,6 +1655,9 @@ impl CollabHub {
                     r_state
                         .drafts
                         .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+                    r_state
+                        .draft_op_history
+                        .retain(|uid, _| r_state.drafts.contains_key(uid));
                     peers_out.extend(r_state.peers.values().cloned());
                     drafts_out.extend(r_state.drafts.values().cloned());
                 }
@@ -1647,6 +1666,8 @@ impl CollabHub {
                 let r = inner.rooms.get_mut(&key).unwrap();
                 r.drafts
                     .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+                r.draft_op_history
+                    .retain(|uid, _| r.drafts.contains_key(uid));
                 (
                     r.peers.values().cloned().collect(),
                     r.drafts.values().cloned().collect(),
@@ -1762,6 +1783,40 @@ impl CollabHub {
         active_tool: Option<String>,
         allow_presence: bool,
     ) -> Result<(), (&'static str, String)> {
+        self.handle_presence_with_cursors_bounded(
+            conn_id,
+            room_id,
+            activity,
+            cursor_start,
+            cursor_end,
+            cursor_line,
+            cursor_col,
+            cursor_x,
+            cursor_y,
+            selected_ids,
+            active_tool,
+            allow_presence,
+            DEFAULT_MAX_PEERS_PER_ROOM,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_presence_with_cursors_bounded(
+        &self,
+        conn_id: &str,
+        room_id: &str,
+        activity: String,
+        cursor_start: Option<u32>,
+        cursor_end: Option<u32>,
+        cursor_line: Option<u32>,
+        cursor_col: Option<u32>,
+        cursor_x: Option<f64>,
+        cursor_y: Option<f64>,
+        selected_ids: Option<Vec<String>>,
+        active_tool: Option<String>,
+        allow_presence: bool,
+        max_peers_per_room: usize,
+    ) -> Result<(), (&'static str, String)> {
         if !allow_presence {
             return Ok(());
         }
@@ -1788,6 +1843,14 @@ impl CollabHub {
         };
         let key = (scope_key.clone(), room_id.to_string());
         if needs_auto_join {
+            let peer_limit = max_peers_per_room.clamp(2, 128);
+            if inner
+                .rooms
+                .get(&key)
+                .is_some_and(|r| !r.peers.contains_key(conn_id) && r.peers.len() >= peer_limit)
+            {
+                return Err(("room_full", "collaboration room peer limit reached".into()));
+            }
             if !inner.rooms.contains_key(&key) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
                 let lru_empty_key = inner
                     .rooms
@@ -1914,6 +1977,36 @@ impl CollabHub {
         op: Option<CollabTextOp>,
         allow_draft_sync: bool,
     ) -> Result<(), (&'static str, String)> {
+        self.handle_draft_update_with_op_bounded(
+            conn_id,
+            room_id,
+            project_id,
+            session_key,
+            text,
+            cursor_start,
+            cursor_end,
+            version,
+            op,
+            allow_draft_sync,
+            DEFAULT_MAX_PEERS_PER_ROOM,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_draft_update_with_op_bounded(
+        &self,
+        conn_id: &str,
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        text: String,
+        cursor_start: Option<u32>,
+        cursor_end: Option<u32>,
+        version: u64,
+        op: Option<CollabTextOp>,
+        allow_draft_sync: bool,
+        max_peers_per_room: usize,
+    ) -> Result<(), (&'static str, String)> {
         if !allow_draft_sync {
             return Err((
                 "disabled",
@@ -1970,6 +2063,14 @@ impl CollabHub {
 
         let key = (scope.partition_key(), room_id.clone());
         if needs_auto_join {
+            let peer_limit = max_peers_per_room.clamp(2, 128);
+            if inner
+                .rooms
+                .get(&key)
+                .is_some_and(|r| !r.peers.contains_key(conn_id) && r.peers.len() >= peer_limit)
+            {
+                return Err(("room_full", "collaboration room peer limit reached".into()));
+            }
             if !inner.rooms.contains_key(&key) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
                 let lru_empty_key = inner
                     .rooms
@@ -2011,6 +2112,8 @@ impl CollabHub {
         let draft_ttl = chrono::Duration::seconds(STALE_ROOM_DRAFT_TTL.as_secs() as i64);
         room.drafts
             .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+        room.draft_op_history
+            .retain(|uid, _| room.drafts.contains_key(uid));
 
         let has_op = op.is_some();
         let active_draft = room.drafts.get(&actor.user_id);
@@ -2183,8 +2286,15 @@ impl CollabHub {
                 client_id: actor.client_id.clone(),
                 ops: committed_ops.clone(),
             });
-            while hist.len() > MAX_DRAFT_OP_HISTORY {
-                hist.pop_front();
+            // Security (RUN-R7-M2): Enforce both count cap and 256 KiB per-user-per-room
+            // byte budget on `draft_op_history`, evicting oldest entries first.
+            let mut total_bytes: usize = hist.iter().map(committed_draft_op_bytes).sum();
+            while hist.len() > MAX_DRAFT_OP_HISTORY || total_bytes > MAX_DRAFT_OP_HISTORY_BYTES {
+                if let Some(evicted) = hist.pop_front() {
+                    total_bytes = total_bytes.saturating_sub(committed_draft_op_bytes(&evicted));
+                } else {
+                    break;
+                }
             }
         }
         if room.draft_versions.len() > MAX_DRAFTS_PER_ROOM * 2 {
@@ -2625,6 +2735,7 @@ fn prune_stale_rooms(inner: &mut HubInner) {
     for (room_key, uid) in evictions {
         if let Some(room) = inner.rooms.get_mut(&room_key) {
             room.drafts.remove(&uid);
+            room.draft_op_history.remove(&uid);
         }
     }
     inner
@@ -3018,6 +3129,69 @@ fn derive_companion_daemon_origin_url(raw: &str) -> Option<String> {
     None
 }
 
+/// Security (RUN-R7-C1): Only trust a synced `profile.devices[*].collab_endpoints` URL if it
+/// passes SSRF validation, has a clean origin (no path/query/fragment), and is either a private
+/// LAN/mesh/loopback address or explicitly owned by this daemon's local public/relay config.
+/// Arbitrary public HTTPS URLs injected via `profile.devices` must NEVER receive OIDC ID tokens.
+fn is_trusted_device_collab_endpoint(state: &AppState, raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || crate::extensions::validate_outbound_http_url(trimmed, &[]).is_err() {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || crate::net_routes::looks_like_mesh_host(&bare)
+    {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return crate::net_security::is_private_or_loopback_ip(ip)
+            && !crate::net_security::is_metadata_or_special_ip(ip);
+    }
+    // Public hostname: only trust if it matches an origin explicitly configured on this daemon.
+    let Some(cand_origin) = url_origin_key(trimmed) else {
+        return false;
+    };
+    let local_cfg = crate::infra_registry::get_local_infra_config(state);
+    if local_cfg
+        .public_url
+        .as_deref()
+        .and_then(url_origin_key)
+        .as_deref()
+        == Some(cand_origin.as_str())
+    {
+        return true;
+    }
+    let collab_cfg = get_collab_config(state);
+    collab_cfg
+        .relay_url
+        .as_deref()
+        .and_then(url_origin_key)
+        .as_deref()
+        == Some(cand_origin.as_str())
+}
+
 fn find_authorized_collab_peer_target(
     state: &AppState,
     target_url: &str,
@@ -3094,6 +3268,7 @@ fn find_authorized_collab_peer_target(
         if dev
             .collab_endpoints
             .iter()
+            .filter(|u| is_trusted_device_collab_endpoint(state, u))
             .filter_map(|u| url_origin_key(u))
             .any(|orig| orig == target_origin)
         {
@@ -3207,10 +3382,14 @@ fn secure_peer_url_candidates_for_target(
             if dev
                 .collab_endpoints
                 .iter()
+                .filter(|u| is_trusted_device_collab_endpoint(state, u))
                 .filter_map(|u| url_origin_key(u))
                 .any(|orig| orig == target_origin)
             {
                 for ep in &dev.collab_endpoints {
+                    if !is_trusted_device_collab_endpoint(state, ep) {
+                        continue;
+                    }
                     let clean = ep.trim().trim_end_matches('/').to_string();
                     if !clean.is_empty() && !raw.iter().any(|o| o.eq_ignore_ascii_case(&clean)) {
                         raw.push(clean);
@@ -3253,21 +3432,43 @@ fn format_missing_peer_token_error(
 /// collab hub without ever exposing long-lived credentials to the WebView.
 pub async fn api_collab_peer_ws_ticket(
     State(state): State<AppState>,
+    oidc: Option<Extension<VerifiedOidcIdentity>>,
     verified_op: Option<Extension<VerifiedOperatorAuth>>,
     Json(req): Json<PeerCollabWsTicketRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if state.config.auth_mode != InfraAuthMode::Disabled && verified_op.is_none() {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "ok": false,
-                "error": "verified authentication is required to broker a peer collab WS ticket"
-            })),
-        ));
+    if state.config.auth_mode != InfraAuthMode::Disabled {
+        if verified_op.is_none() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "verified authentication is required to broker a peer collab WS ticket"
+                })),
+            ));
+        }
+        // Security (RUN-R7-C1): Only Owner/Admin may broker a peer WS ticket using this
+        // daemon's vaulted Owner OIDC ID token or pairing token (reject Viewers with 403).
+        let collab_cfg = get_collab_config(&state);
+        let scope = resolve_daemon_collab_scope(&state, &collab_cfg);
+        let role = resolve_actor_role(
+            &state,
+            &scope,
+            oidc.as_ref().map(|e| &e.0),
+            verified_op.as_ref().map(|e| &e.0),
+        );
+        if !matches!(role, CollabRole::Owner | CollabRole::Admin) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "owner or admin role is required to broker a peer collab WS ticket"
+                })),
+            ));
+        }
     }
 
-    let clean_base = req.target_url.trim().trim_end_matches('/').to_string();
-    let parsed = reqwest::Url::parse(&clean_base).map_err(|_| {
+    let raw_target = req.target_url.trim();
+    let parsed = reqwest::Url::parse(raw_target).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "invalid target_url" })),
@@ -3276,13 +3477,23 @@ pub async fn api_collab_peer_ws_ticket(
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": "target_url must be a clean http:// or https:// base URL"
+                "error": "target_url must be a clean http:// or https:// origin URL without path, query, or fragment"
             })),
+        ));
+    }
+    let clean_base = parsed.origin().ascii_serialization();
+    if clean_base == "null" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid target_url origin" })),
         ));
     }
     let ticket_url = format!("{clean_base}/api/v1/collab/ws-ticket");
@@ -3326,14 +3537,30 @@ pub async fn api_collab_peer_ws_ticket(
             || !has_saved_pairing_token);
     if needs_secure_oidc_upgrade || base_blocked_in_webview {
         for candidate in secure_peer_url_candidates_for_target(&state, &target, &clean_base) {
-            // Candidates come ranked, IP forms first; only a name-for-name swap is pointless.
-            if candidate.eq_ignore_ascii_case(&clean_base)
-                || (base_blocked_in_webview
-                    && crate::net_routes::webview_blocks_plaintext(&candidate))
+            let Ok(cand_parsed) = reqwest::Url::parse(candidate.trim()) else {
+                continue;
+            };
+            if !matches!(cand_parsed.scheme(), "http" | "https")
+                || !cand_parsed.username().is_empty()
+                || cand_parsed.password().is_some()
+                || (cand_parsed.path() != "" && cand_parsed.path() != "/")
+                || cand_parsed.query().is_some()
+                || cand_parsed.fragment().is_some()
             {
                 continue;
             }
-            let alt_ticket = format!("{candidate}/api/v1/collab/ws-ticket");
+            let cand_origin = cand_parsed.origin().ascii_serialization();
+            if cand_origin == "null" {
+                continue;
+            }
+            // Candidates come ranked, IP forms first; only a name-for-name swap is pointless.
+            if cand_origin.eq_ignore_ascii_case(&clean_base)
+                || (base_blocked_in_webview
+                    && crate::net_routes::webview_blocks_plaintext(&cand_origin))
+            {
+                continue;
+            }
+            let alt_ticket = format!("{cand_origin}/api/v1/collab/ws-ticket");
             if crate::extensions::validate_outbound_http_url(&alt_ticket, &[]).is_err() {
                 continue;
             }
@@ -3342,7 +3569,7 @@ pub async fn api_collab_peer_ws_ticket(
             {
                 oidc_transport = Some(tr);
                 ticket_url = alt_ticket;
-                hub_url = Some(candidate);
+                hub_url = Some(cand_origin);
                 break;
             }
         }
@@ -3402,7 +3629,12 @@ pub async fn api_collab_peer_ws_ticket(
             ));
         }
 
-        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let body: Value = crate::peer_federation::read_bounded_json(
+            resp,
+            crate::peer_federation::MAX_PEER_TICKET_JSON_BYTES,
+        )
+        .await
+        .unwrap_or_else(|_| json!({}));
         if status.is_success() {
             if let Some(ticket) = body
                 .get("ticket")
@@ -3930,7 +4162,7 @@ async fn handle_collab_ws(
                                 active_tool,
                             } => {
                                 if let Err((code, message)) =
-                                    state.collab.handle_presence_with_cursors(
+                                    state.collab.handle_presence_with_cursors_bounded(
                                         &conn_id,
                                         &room_id,
                                         activity,
@@ -3943,6 +4175,7 @@ async fn handle_collab_ws(
                                         selected_ids,
                                         active_tool,
                                         cfg.allow_presence,
+                                        cfg.max_peers_per_room,
                                     )
                                 {
                                     if tx.try_send(CollabServerFrame::Error {
@@ -3964,7 +4197,7 @@ async fn handle_collab_ws(
                                 op,
                             } => {
                                 if let Err((code, message)) =
-                                    state.collab.handle_draft_update_with_op(
+                                    state.collab.handle_draft_update_with_op_bounded(
                                         &conn_id,
                                         room_id,
                                         project_id,
@@ -3975,6 +4208,7 @@ async fn handle_collab_ws(
                                         version,
                                         op,
                                         cfg.allow_draft_sync,
+                                        cfg.max_peers_per_room,
                                     )
                                 {
                                     if tx.try_send(CollabServerFrame::Error {
@@ -5598,6 +5832,7 @@ mod tests {
         let res = api_collab_peer_ws_ticket(
             State(state.clone()),
             None,
+            None,
             Json(PeerCollabWsTicketRequest {
                 target_url: peer_base.clone(),
                 infra_id: Some("homelab-test".into()),
@@ -5614,6 +5849,7 @@ mod tests {
         // Unregistered URL must fail closed with 403
         let forbidden = api_collab_peer_ws_ticket(
             State(state),
+            None,
             None,
             Json(PeerCollabWsTicketRequest {
                 target_url: "http://127.0.0.1:9".into(),
@@ -6499,5 +6735,203 @@ mod tests {
             build_peer_collab_ticket_client(None, "homelab").is_ok(),
             "None transport (non-OIDC) should build hardened LAN client"
         );
+    }
+
+    #[tokio::test]
+    async fn run_r7_c1_h1_peer_ws_ticket_blocks_viewer_path_ssrf_and_untrusted_device_https() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-run-r7-c1-{}",
+            Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            auth_mode: InfraAuthMode::Oidc,
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.primary_email = Some("owner@example.com".into());
+        profile.devices.push(metrodeck_protocol::SyncedDeviceRecord {
+            client_id: "poisoned-dev".into(),
+            device_name: "Poisoned".into(),
+            platform: "desktop".into(),
+            last_sync_at: Utc::now(),
+            collab_endpoints: vec!["https://attacker.evil.example".into()],
+        });
+        crate::account_sync::save_profile(&state, &mut profile).unwrap();
+
+        let owner = VerifiedOidcIdentity {
+            sub: "sub-owner".into(),
+            email: Some("owner@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let viewer = VerifiedOidcIdentity {
+            sub: "sub-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let op = VerifiedOperatorAuth { method: "oidc_jwt" };
+
+        // 1. Viewer OIDC caller MUST be rejected with 403 FORBIDDEN
+        let viewer_err = api_collab_peer_ws_ticket(
+            State(state.clone()),
+            Some(Extension(viewer)),
+            Some(Extension(op.clone())),
+            Json(PeerCollabWsTicketRequest {
+                target_url: "http://127.0.0.1:8420".into(),
+                infra_id: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(viewer_err.0, StatusCode::FORBIDDEN);
+
+        // 2. target_url with path / query / fragment MUST be rejected with 400 BAD_REQUEST
+        for bad_url in [
+            "http://127.0.0.1:8420/api/v1/system/restart#",
+            "http://127.0.0.1:8420/extra",
+            "http://127.0.0.1:8420?foo=bar",
+            "http://127.0.0.1:8420#frag",
+        ] {
+            let err = api_collab_peer_ws_ticket(
+                State(state.clone()),
+                Some(Extension(owner.clone())),
+                Some(Extension(op.clone())),
+                Json(PeerCollabWsTicketRequest {
+                    target_url: bad_url.into(),
+                    infra_id: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "expected 400 for {bad_url}");
+        }
+
+        // 3. Arbitrary public HTTPS URL injected in profile.devices[*].collab_endpoints MUST be rejected
+        let dev_err = api_collab_peer_ws_ticket(
+            State(state.clone()),
+            Some(Extension(owner)),
+            Some(Extension(op)),
+            Json(PeerCollabWsTicketRequest {
+                target_url: "https://attacker.evil.example".into(),
+                infra_id: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dev_err.0, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_r7_m2_draft_op_history_byte_budget_pruning_and_auto_join_peer_cap() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "owner_r7_m2".into(),
+        };
+
+        // 1. Enforce max_peers_per_room in BOTH auto-join paths (presence & draft_update)
+        let mut conns = Vec::new();
+        let mut _rxs = Vec::new();
+        for idx in 0..3 {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let (cid, _) = hub
+                .register_connection(
+                    scope.clone(),
+                    make_actor(&format!("user_{idx}"), &format!("dev_{idx}"), "Dev", CollabRole::Owner),
+                    tx,
+                )
+                .unwrap();
+            hub.join_room(&cid, "project:p1", 10, true).unwrap();
+            conns.push(cid);
+            _rxs.push(rx);
+        }
+        let draft_room = "draft:p1:sess_cap";
+        // First 2 peers join draft room (limit = 2)
+        hub.join_room(&conns[0], draft_room, 2, true).unwrap();
+        hub.join_room(&conns[1], draft_room, 2, true).unwrap();
+        // 3rd peer trying to auto-join via presence OR draft_update must hit room_full!
+        let pres_err = hub
+            .handle_presence_with_cursors_bounded(
+                &conns[2],
+                draft_room,
+                "typing".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(pres_err.0, "room_full");
+
+        let draft_err = hub
+            .handle_draft_update_with_op_bounded(
+                &conns[2],
+                draft_room.into(),
+                "p1".into(),
+                "sess_cap".into(),
+                "hello".into(),
+                None,
+                None,
+                1,
+                None,
+                true,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(draft_err.0, "room_full");
+
+        // 2. Enforce 256 KiB byte budget on draft_op_history (evicting oldest entries)
+        let chunk = "x".repeat(48 * 1024); // 48 KiB (< 64 KiB MAX_DRAFT_TEXT_BYTES)
+        for i in 1..=10u64 {
+            let text = format!("{chunk}{i}");
+            hub.handle_draft_update_with_op_bounded(
+                &conns[0],
+                draft_room.into(),
+                "p1".into(),
+                "sess_cap".into(),
+                text,
+                None,
+                None,
+                i,
+                Some(CollabTextOp {
+                    base_version: i - 1,
+                    index: 0,
+                    delete_count: if i == 1 { 0 } else { (48 * 1024) as u32 + 1 },
+                    insert: format!("{chunk}{i}"),
+                    client_op_id: Some(i),
+                }),
+                true,
+                8,
+            )
+            .unwrap();
+        }
+        {
+            let inner = hub.inner.lock().unwrap();
+            let room = inner
+                .rooms
+                .get(&(scope.partition_key(), draft_room.to_string()))
+                .unwrap();
+            let hist = room.draft_op_history.get("user_0").unwrap();
+            let total_bytes: usize = hist.iter().map(committed_draft_op_bytes).sum();
+            assert!(
+                total_bytes <= MAX_DRAFT_OP_HISTORY_BYTES,
+                "draft_op_history must stay within 256 KiB budget, got {total_bytes}"
+            );
+            assert!(hist.len() < 10, "oldest op history entries must be evicted");
+        }
     }
 }

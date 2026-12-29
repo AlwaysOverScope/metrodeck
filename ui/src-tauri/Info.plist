@@ -3,13 +3,16 @@
 <plist version="1.0">
 <dict>
 	<!--
-	  App Transport Security: daemons on a mesh VPN are reached over plaintext http/ws inside the
-	  encrypted tunnel. macOS lets the web view do that to IP literals but blocks it to host names,
-	  which left collab and terminals stuck reconnecting on MagicDNS names. Core prefers mesh IPs
-	  (net_routes::webview_blocks_plaintext); these exceptions cover mesh and LAN names too.
+	  App Transport Security: explicitly deny arbitrary plaintext loads, permit local LAN/loopback
+	  networking, and scope plaintext http/ws exceptions strictly to WireGuard mesh VPN domains
+	  (Tailscale MagicDNS & NetBird) because macOS ATS blocks raw CGNAT 100.64.0.0/10 IP literals
+	  (see crates/metrodeck-server/src/net_routes.rs::webview_blocks_plaintext). Whenever HTTPS is
+	  used on these domains, enforce TLS 1.2+ with forward secrecy.
 	-->
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<false/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 		<key>NSExceptionDomains</key>
@@ -20,6 +23,10 @@
 				<true/>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>
 				<true/>
+				<key>NSExceptionMinimumTLSVersion</key>
+				<string>TLSv1.2</string>
+				<key>NSExceptionRequiresForwardSecrecy</key>
+				<true/>
 			</dict>
 			<key>netbird.cloud</key>
 			<dict>
@@ -27,12 +34,20 @@
 				<true/>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>
 				<true/>
+				<key>NSExceptionMinimumTLSVersion</key>
+				<string>TLSv1.2</string>
+				<key>NSExceptionRequiresForwardSecrecy</key>
+				<true/>
 			</dict>
 			<key>netbird.selfhosted</key>
 			<dict>
 				<key>NSIncludesSubdomains</key>
 				<true/>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSExceptionMinimumTLSVersion</key>
+				<string>TLSv1.2</string>
+				<key>NSExceptionRequiresForwardSecrecy</key>
 				<true/>
 			</dict>
 		</dict>

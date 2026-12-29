@@ -39,6 +39,10 @@ const MAX_README_BYTES: usize = 24 * 1024;
 const MAX_README_READ_CAP_BYTES: usize = 512 * 1024;
 const MAX_FILE_PREVIEW_BYTES: usize = 128 * 1024;
 const MAX_CODE_DIFF_BYTES: usize = 256 * 1024;
+const MAX_UNTRACKED_COUNT_BYTES: u64 = 512 * 1024;
+const MAX_GIT_META_READ_BYTES: u64 = 64 * 1024;
+const MAX_GIT_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BreadcrumbItem {
@@ -197,6 +201,19 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Security (APP-R7-H3): Validate that a raw local workspace path is not a remote URL and
+/// passes `validate_workspace_seed` (both before and after tilde expansion).
+fn validate_local_workspace_path(state: &AppState, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || looks_like_remote_url(trimmed) {
+        return None;
+    }
+    crate::routes::api::validate_workspace_seed(state, trimmed).ok()?;
+    let expanded = expand_tilde(trimmed);
+    crate::routes::api::validate_workspace_seed(state, &expanded.to_string_lossy()).ok()?;
+    Some(expanded)
+}
+
 /// Resolve the local root folder for a Project (returns `(is_local, Option<PathBuf>)`),
 /// refusing sensitive system/home directories even if present in synced project metadata.
 pub fn resolve_project_local_root(project: &Project) -> (bool, Option<PathBuf>) {
@@ -251,17 +268,16 @@ pub fn project_root_on_daemon(
     project: &Project,
     infra_id: Option<&str>,
 ) -> Option<PathBuf> {
-    // 1. An explicit binding for this daemon always wins. It is the recorded answer.
+    // 1. An explicit binding for this daemon always wins — if it passes sensitive-path validation (APP-R7-H3).
     if let Some(iid) = infra_id.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(bound) = project
             .infra_bindings
             .iter()
             .find(|b| b.infra_id == iid)
             .and_then(|b| b.workspace_path.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|raw| validate_local_workspace_path(state, raw))
         {
-            return Some(expand_tilde(bound));
+            return Some(bound);
         }
     }
 
@@ -280,7 +296,9 @@ pub fn project_root_on_daemon(
         return None;
     }
     let slug = metrodeck_protocol::slugify_name(&project.name, "project");
-    Some(base.join(slug))
+    let derived = base.join(slug);
+    crate::routes::api::validate_workspace_seed(state, &derived.to_string_lossy()).ok()?;
+    Some(derived)
 }
 
 /// Record where a project resolved on a daemon, so the next caller reads it instead of deriving.
@@ -301,6 +319,9 @@ pub fn record_project_root_on_daemon(
         return false;
     }
     let path = root.to_string_lossy().to_string();
+    if validate_local_workspace_path(state, &path).is_none() {
+        return false;
+    }
     let mut updated = project.clone();
     if let Some(existing) = updated.infra_bindings.iter_mut().find(|b| b.infra_id == iid) {
         if existing.workspace_path.as_deref() == Some(path.as_str()) {
@@ -366,10 +387,10 @@ pub fn resolve_session_cwd(
     if let Some(wt) = spec
         .worktree_path
         .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && Path::new(p).is_dir())
+        .and_then(|p| validate_local_workspace_path(state, p))
+        .filter(|p| p.is_dir())
     {
-        return Some(wt.to_string());
+        return Some(wt.to_string_lossy().into_owned());
     }
 
     let linked_project = spec
@@ -381,7 +402,10 @@ pub fn resolve_session_cwd(
         // Ask where this project lives on *this session's* daemon, not where the project record
         // happens to name. A session bound to another machine must not be handed a path from here.
         if let Some(root) = project_root_on_daemon(state, project, spec.infra_id.as_deref()) {
-            if root.is_dir() {
+            if root.is_dir()
+                && crate::routes::api::validate_workspace_seed(state, &root.to_string_lossy())
+                    .is_ok()
+            {
                 return Some(root.to_string_lossy().into_owned());
             }
         }
@@ -397,9 +421,10 @@ pub fn resolve_session_cwd(
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
-        .filter(|p| Path::new(p).is_dir())
+        .and_then(|p| validate_local_workspace_path(state, &p))
+        .filter(|p| p.is_dir())
     {
-        return Some(seed);
+        return Some(seed.to_string_lossy().into_owned());
     }
 
     // Last resort: a directory of this project's own, rather than the daemon's. An empty folder is
@@ -408,6 +433,9 @@ pub fn resolve_session_cwd(
     let project = linked_project?;
     let slug = metrodeck_protocol::slugify_name(&project.name, "project");
     let dir = state.config.workspaces_dir.join(&slug);
+    if crate::routes::api::validate_workspace_seed(state, &dir.to_string_lossy()).is_err() {
+        return None;
+    }
     if !dir.is_dir() {
         if let Err(e) = fs::create_dir_all(&dir) {
             tracing::warn!(
@@ -451,51 +479,174 @@ fn resolve_sandboxed_subpath(canonical_root: &Path, raw_subpath: &str) -> Result
     Ok((normalized, canonical_target))
 }
 
-/// Fast Git metadata reader: handles both normal `.git/` dirs and worktree `.git` files.
+/// Read a small regular (non-symlink) file with a strict byte cap (APP-R7-M2).
+fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Strip embedded URL credentials (`user:pass@` or `token@`) from Git remote URLs so secrets
+/// stored in `.git/config` are never leaked through workspace inspection APIs (APP-R7-M2).
+pub(crate) fn strip_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            match parsed.scheme() {
+                "http" | "https" | "git" => {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                }
+                _ => {
+                    let _ = parsed.set_password(None);
+                    if parsed.username() != "git" {
+                        let _ = parsed.set_username("");
+                    }
+                }
+            }
+            return parsed.to_string();
+        }
+        return trimmed.to_string();
+    }
+    // Handle SCP-style `user:secret@host:org/repo.git`
+    if let Some((userinfo, rest)) = trimmed.split_once('@') {
+        if let Some((user, _pass)) = userinfo.split_once(':') {
+            if !user.contains('/') && !user.is_empty() {
+                return format!("{user}@{rest}");
+            }
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Verify that a `gitdir:` or `commondir` target stays contained and never escapes into
+/// sensitive host directories or unrelated trees (APP-R7-M2).
+fn validate_contained_git_dir(
+    repo_dir: &Path,
+    boundary_root: Option<&Path>,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    let canon_repo = fs::canonicalize(repo_dir).ok()?;
+    let canon_cand = fs::canonicalize(candidate).ok()?;
+    if !canon_cand.is_dir() {
+        return None;
+    }
+    if crate::routes::api::validate_local_path_not_sensitive(
+        &canon_cand.to_string_lossy(),
+        None,
+        None,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    // 1. Inside the repo directory itself (normal `.git` dir or nested submodule).
+    if canon_cand.starts_with(&canon_repo) {
+        return Some(canon_cand);
+    }
+    // 2. Inside the explicit project boundary root (e.g. `<project>/.bare/worktrees/<name>`).
+    if let Some(root) = boundary_root {
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if canon_cand.starts_with(&canon_root) {
+            return Some(canon_cand);
+        }
+    }
+    // 3. Sibling bare container / worktree parent (`<repo>/<worktree>` -> `<repo>/.bare/...` or `<repo>/.git/...`).
+    if let Some(parent) = canon_repo.parent() {
+        if canon_cand.starts_with(parent) {
+            let has_git_segment = canon_cand.components().any(|c| {
+                matches!(c, Component::Normal(seg) if seg == ".git" || seg == ".bare")
+            });
+            if has_git_segment {
+                return Some(canon_cand);
+            }
+        }
+    }
+    None
+}
+
+/// Fast Git metadata reader: handles both normal `.git/` dirs and worktree `.git` files
+/// with strict gitdir/commondir containment and credential stripping (APP-R7-M2).
 fn read_git_metadata(dir: &Path) -> Option<(bool, Option<String>, Option<String>)> {
+    read_git_metadata_bounded(dir, None)
+}
+
+fn read_git_metadata_bounded(
+    dir: &Path,
+    boundary_root: Option<&Path>,
+) -> Option<(bool, Option<String>, Option<String>)> {
     let dot_git = dir.join(".git");
-    if !dot_git.exists() {
+    let dot_meta = fs::symlink_metadata(&dot_git).ok()?;
+    if dot_meta.file_type().is_symlink() {
         return None;
     }
 
-    let (is_worktree, git_dir) = if dot_git.is_dir() {
-        (false, dot_git)
-    } else if dot_git.is_file() {
-        let content = fs::read_to_string(&dot_git).ok()?;
+    let (is_worktree, git_dir) = if dot_meta.file_type().is_dir() {
+        let safe = validate_contained_git_dir(dir, boundary_root, &dot_git)?;
+        (false, safe)
+    } else if dot_meta.file_type().is_file() {
+        let content = read_bounded_regular_text(&dot_git, MAX_GIT_META_READ_BYTES)?;
         let line = content.lines().find(|l| l.starts_with("gitdir:"))?;
         let raw_dir = line.trim_start_matches("gitdir:").trim();
+        if raw_dir.is_empty() {
+            return None;
+        }
         let p = PathBuf::from(raw_dir);
         let resolved = if p.is_absolute() { p } else { dir.join(p) };
-        (true, resolved)
+        let safe = validate_contained_git_dir(dir, boundary_root, &resolved)?;
+        (true, safe)
     } else {
         return None;
     };
 
     // Read HEAD -> branch name (or short detached SHA)
-    let branch = fs::read_to_string(git_dir.join("HEAD")).ok().and_then(|head| {
-        let h = head.trim();
-        if let Some(ref_name) = h.strip_prefix("ref: refs/heads/") {
-            Some(ref_name.to_string())
-        } else if let Some(ref_name) = h.strip_prefix("ref: ") {
-            Some(ref_name.to_string())
-        } else if !h.is_empty() {
-            Some(h.chars().take(8).collect())
-        } else {
-            None
-        }
-    });
+    let branch = read_bounded_regular_text(&git_dir.join("HEAD"), MAX_GIT_META_READ_BYTES)
+        .and_then(|head| {
+            let h = head.trim();
+            if let Some(ref_name) = h.strip_prefix("ref: refs/heads/") {
+                Some(ref_name.to_string())
+            } else if let Some(ref_name) = h.strip_prefix("ref: ") {
+                Some(ref_name.to_string())
+            } else if !h.is_empty() {
+                Some(h.chars().take(8).collect())
+            } else {
+                None
+            }
+        });
 
-    // Read origin URL from git_dir/config or commondir/config (for worktrees)
-    let config_path = if git_dir.join("config").is_file() {
+    // Read origin URL from git_dir/config or validated commondir/config (for worktrees)
+    let config_path = if fs::symlink_metadata(git_dir.join("config"))
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
         Some(git_dir.join("config"))
-    } else if let Ok(common) = fs::read_to_string(git_dir.join("commondir")) {
-        let c = PathBuf::from(common.trim());
-        let resolved_common = if c.is_absolute() { c } else { git_dir.join(c) };
-        let cfg = resolved_common.join("config");
-        if cfg.is_file() {
-            Some(cfg)
-        } else {
+    } else if let Some(common) =
+        read_bounded_regular_text(&git_dir.join("commondir"), MAX_GIT_META_READ_BYTES)
+    {
+        let trimmed = common.trim();
+        if trimmed.is_empty() {
             None
+        } else {
+            let c = PathBuf::from(trimmed);
+            let resolved_common = if c.is_absolute() { c } else { git_dir.join(c) };
+            validate_contained_git_dir(dir, boundary_root, &resolved_common).and_then(|safe_common| {
+                let cfg = safe_common.join("config");
+                if fs::symlink_metadata(&cfg)
+                    .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    Some(cfg)
+                } else {
+                    None
+                }
+            })
         }
     } else {
         None
@@ -507,7 +658,7 @@ fn read_git_metadata(dir: &Path) -> Option<(bool, Option<String>, Option<String>
 }
 
 fn parse_origin_url(config_path: &Path) -> Option<String> {
-    let text = fs::read_to_string(config_path).ok()?;
+    let text = read_bounded_regular_text(config_path, MAX_GIT_META_READ_BYTES)?;
     let mut in_origin = false;
     for raw in text.lines() {
         let line = raw.trim();
@@ -521,7 +672,7 @@ fn parse_origin_url(config_path: &Path) -> Option<String> {
                 if let Some(val) = rest.strip_prefix('=') {
                     let u = val.trim();
                     if !u.is_empty() {
-                        return Some(u.to_string());
+                        return Some(strip_url_userinfo(u));
                     }
                 }
             }
@@ -552,7 +703,7 @@ fn scan_repos_recursive(
 
     let is_bare_container = dir.join(".bare").is_dir();
 
-    if let Some((is_worktree, branch, remote_url)) = read_git_metadata(dir) {
+    if let Some((is_worktree, branch, remote_url)) = read_git_metadata_bounded(dir, Some(root)) {
         out.push(DiscoveredRepo {
             name: if rel_path.is_empty() { name.clone() } else { name.clone() },
             rel_path: rel_path.clone(),
@@ -762,27 +913,34 @@ pub fn inspect_project_workspace(
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let meta = fs::metadata(&path).ok();
+            // Security (APP-R7-M2): never follow symlinks in workspace listing (prevents leaking
+            // out-of-root directory child counts, git metadata, or file sizes).
+            let is_symlink = ft.is_symlink();
+            let meta = if is_symlink {
+                fs::symlink_metadata(&path).ok()
+            } else {
+                fs::metadata(&path).ok()
+            };
             let modified_at = meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .map(DateTime::<Utc>::from);
 
-            let is_dir = ft.is_dir() || (ft.is_symlink() && meta.as_ref().map(|m| m.is_dir()).unwrap_or(false));
+            let is_dir = !is_symlink && ft.is_dir();
             let kind = if is_dir {
                 "dir"
-            } else if ft.is_symlink() {
+            } else if is_symlink {
                 "symlink"
             } else {
                 "file"
             };
 
-            if !is_dir && fname.eq_ignore_ascii_case("readme.md") {
+            if !is_dir && !is_symlink && fname.eq_ignore_ascii_case("readme.md") {
                 readme_candidate = Some((rel_path.clone(), path.clone()));
             }
 
             let (is_git_repo, is_worktree, git_branch) = if is_dir {
-                match read_git_metadata(&path) {
+                match read_git_metadata_bounded(&path, Some(&canonical_root)) {
                     Some((wt, br, _)) => (true, wt, br),
                     None => (path.join(".bare").is_dir(), false, None),
                 }
@@ -802,7 +960,11 @@ pub fn inspect_project_workspace(
                 name: fname,
                 rel_path,
                 kind: kind.to_string(),
-                size_bytes: if is_dir { None } else { meta.map(|m| m.len()) },
+                size_bytes: if is_dir || is_symlink {
+                    None
+                } else {
+                    meta.map(|m| m.len())
+                },
                 is_git_repo,
                 is_worktree,
                 git_branch,
@@ -1054,7 +1216,10 @@ fn resolve_project_code_roots(state: &AppState, project: &Project) -> Vec<Resolv
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new("git")
         .args([
             "-c",
             "protocol.ext.allow=never",
@@ -1069,12 +1234,45 @@ fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    // Drain stderr bounded on a helper thread so large error streams never deadlock the pipe.
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = err_pipe
+                .take(MAX_GIT_STDERR_BYTES as u64)
+                .read_to_end(&mut sink);
+        })
+    });
+
+    let mut out_buf = Vec::new();
+    let mut exceeded = false;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = stdout.take((MAX_GIT_STDOUT_BYTES as u64).saturating_add(1));
+        let _ = reader.read_to_end(&mut out_buf);
+        if out_buf.len() > MAX_GIT_STDOUT_BYTES {
+            out_buf.truncate(MAX_GIT_STDOUT_BYTES);
+            exceeded = true;
+        }
+    }
+
+    if exceeded {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    if !exceeded && !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(String::from_utf8_lossy(&out_buf).into_owned())
 }
 
 fn parse_numstat_map(raw: &str) -> HashMap<String, (usize, usize)> {
@@ -1107,7 +1305,51 @@ fn unquote_git_path(raw: &str) -> String {
     stripped.replace('\\', "/")
 }
 
+/// Safely count lines in an untracked regular file inside `canon_root`: rejects symlinks,
+/// FIFOs/devices, out-of-root paths, and caps the read size (APP-R7-M2).
+fn count_untracked_file_lines_bounded(canon_root: &Path, rel_path: &str) -> usize {
+    use std::io::Read as _;
+    let Ok(safe_rel) = sanitize_rel_subpath_for_git(rel_path) else {
+        return 0;
+    };
+    let mut cur = canon_root.to_path_buf();
+    for seg in safe_rel.split('/') {
+        cur.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return 0;
+        };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+    }
+    let Ok(leaf_meta) = fs::symlink_metadata(&cur) else {
+        return 0;
+    };
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.file_type().is_file() {
+        return 0;
+    }
+    let Ok(canon_target) = fs::canonicalize(&cur) else {
+        return 0;
+    };
+    if !canon_target.starts_with(canon_root) {
+        return 0;
+    }
+    let Ok(file) = fs::File::open(&canon_target) else {
+        return 0;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_UNTRACKED_COUNT_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return 0;
+    }
+    String::from_utf8_lossy(&buf).lines().count()
+}
+
 fn collect_working_changes(repo_dir: &Path) -> Vec<TouchedCodeFile> {
+    let canon_root = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let Some(porcelain) = run_git_sync(repo_dir, &["status", "--porcelain=v1", "-uall"]) else {
         return Vec::new();
     };
@@ -1166,9 +1408,7 @@ fn collect_working_changes(repo_dir: &Path) -> Vec<TouchedCodeFile> {
         };
         let (mut insertions, deletions) = numstats.get(&rel_path).copied().unwrap_or((0, 0));
         if is_untracked && insertions == 0 {
-            if let Ok(text) = fs::read_to_string(repo_dir.join(&rel_path)) {
-                insertions = text.lines().count();
-            }
+            insertions = count_untracked_file_lines_bounded(&canon_root, &rel_path);
         }
         out.push(TouchedCodeFile {
             rel_path,
@@ -1336,8 +1576,9 @@ fn collect_all_repo_files(
                 .next()
                 .unwrap_or(&rel_path)
                 .to_string();
-            let size_bytes = fs::metadata(repo_dir.join(&rel_path))
+            let size_bytes = fs::symlink_metadata(repo_dir.join(&rel_path))
                 .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
                 .map(|m| m.len());
             let git_status = status_map.get(&rel_path).cloned();
             CodeFileItem {
@@ -2061,6 +2302,146 @@ mod tests {
         assert!(beta_overview.files.iter().any(|f| f.rel_path == "lib/helper.ts"));
         let beta_file = read_project_file_in_repo(&state, "prj-code", Some(&beta_id), "lib/helper.ts").unwrap();
         assert!(beta_file.content.contains("export const ok = true"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_r7_h3_blocks_sensitive_paths_in_bindings_worktree_and_entity_seed() {
+        let tmp = std::env::temp_dir().join(format!("ae-h3-sec-{}", uuid::Uuid::now_v7().simple()));
+        let creds = tmp.join("credentials");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::create_dir_all(tmp.join("workspaces")).unwrap();
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: creds.clone(),
+                workspaces_dir: tmp.join("workspaces"),
+                db_path: tmp.join("test.db"),
+                ..AppConfig::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+
+        let mut proj = daemon_test_project("prj-h3", "H3 Proj", None);
+        proj.infra_bindings = vec![metrodeck_protocol::ProjectInfraBinding {
+            infra_id: "daemon-evil".into(),
+            label: None,
+            workspace_path: Some(creds.to_string_lossy().into_owned()),
+            allocation_mode: None,
+            tags: vec![],
+        }];
+        state.store.create_project(proj.clone()).unwrap();
+
+        // Sensitive binding workspace_path must be ignored and fall back to derived workspaces_dir.
+        let resolved = project_root_on_daemon(&state, &proj, Some("daemon-evil")).unwrap();
+        assert_ne!(resolved, creds);
+        assert!(resolved.starts_with(tmp.join("workspaces")));
+
+        // Sensitive spec.worktree_path (/etc and credentials_dir) must not be returned by resolve_session_cwd.
+        let mut spec = session_cwd_test_spec("agt-h3", Some("prj-h3"));
+        spec.infra_id = Some("daemon-evil".into());
+        spec.worktree_path = Some("/etc".into());
+        let cwd = resolve_session_cwd(&state, &spec).unwrap();
+        assert_ne!(cwd, "/etc");
+        assert!(Path::new(&cwd).starts_with(tmp.join("workspaces")));
+
+        // Sensitive entity.attributes["workspace_seed"] must not be used when no project is linked.
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("workspace_seed".into(), serde_json::json!(creds.to_string_lossy()));
+        state
+            .store
+            .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+                id: Some("agt-h3-orphan".into()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: "orphan".into(),
+                status: metrodeck_protocol::EntityStatus::Idle,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: serde_json::Value::Object(attrs),
+            })
+            .unwrap();
+        let orphan_spec = session_cwd_test_spec("agt-h3-orphan", None);
+        assert_eq!(resolve_session_cwd(&state, &orphan_spec), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_r7_m2_blocks_symlinks_gitdir_escape_and_strips_remote_url_userinfo() {
+        let tmp = std::env::temp_dir().join(format!("ae-m2-sec-{}", uuid::Uuid::now_v7().simple()));
+        let proj_dir = tmp.join("project");
+        let outside_dir = tmp.join("outside-secret-dir");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "line1\nline2\nline3\n").unwrap();
+
+        // 1. strip_url_userinfo strips user:pass@ and token@ credentials
+        assert_eq!(
+            strip_url_userinfo("https://ghp_secret123@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("https://alice:hunter2@gitlab.example.com/team/app.git"),
+            "https://gitlab.example.com/team/app.git"
+        );
+        assert_eq!(
+            strip_url_userinfo("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+
+        // 2. read_git_metadata rejects out-of-root gitdir pointers and strips userinfo from valid config
+        let evil_wt = proj_dir.join("evil-wt");
+        std::fs::create_dir_all(&evil_wt).unwrap();
+        std::fs::write(evil_wt.join(".git"), "gitdir: /etc\n").unwrap();
+        assert!(read_git_metadata_bounded(&evil_wt, Some(&proj_dir)).is_none());
+
+        let valid_repo = proj_dir.join("valid-repo");
+        std::fs::create_dir_all(valid_repo.join(".git")).unwrap();
+        std::fs::write(valid_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            valid_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://user:secret_tok@github.com/org/repo.git\n",
+        )
+        .unwrap();
+        let (_, branch, remote) = read_git_metadata_bounded(&valid_repo, Some(&proj_dir)).unwrap();
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(remote.as_deref(), Some("https://github.com/org/repo.git"));
+
+        // 3. inspect_project_workspace does not follow out-of-root directory symlinks
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, proj_dir.join("escape-dir")).unwrap();
+            std::os::unix::fs::symlink(
+                outside_dir.join("secret.txt"),
+                proj_dir.join("escape-file.txt"),
+            )
+            .unwrap();
+        }
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: tmp.join("credentials"),
+                workspaces_dir: tmp.join("workspaces"),
+                db_path: tmp.join("test.db"),
+                ..AppConfig::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+        let prj = daemon_test_project("prj-m2", "M2", Some(&proj_dir.to_string_lossy()));
+        state.store.create_project(prj).unwrap();
+        let info = inspect_project_workspace(&state, "prj-m2", None).unwrap();
+        #[cfg(unix)]
+        {
+            let dir_entry = info.entries.iter().find(|e| e.name == "escape-dir").unwrap();
+            assert_eq!(dir_entry.kind, "symlink");
+            assert!(
+                dir_entry.child_count.is_none(),
+                "must not read child_count of symlinked outside directory"
+            );
+            assert!(!dir_entry.is_git_repo);
+
+            // 4. count_untracked_file_lines_bounded skips symlinks
+            assert_eq!(count_untracked_file_lines_bounded(&proj_dir, "escape-file.txt"), 0);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

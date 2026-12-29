@@ -9,6 +9,7 @@ members = [
     "crates/metrodeck-host",
     "crates/metrodeck-tools-bridge",
     "crates/metrodeck-clawtree",
+    "crates/metrodeck-pty",
     "crates/metrodeck-server",
     "crates/metrodeck-cli",
     # Extensible host-side tool SDK, built-in providers & CLI
@@ -25,7 +26,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.29"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["AlwaysOverScope / MetroDeck contributors"]
@@ -39,6 +40,7 @@ metrodeck-policy = { path = "crates/metrodeck-policy" }
 metrodeck-host = { path = "crates/metrodeck-host" }
 metrodeck-tools-bridge = { path = "crates/metrodeck-tools-bridge" }
 metrodeck-clawtree = { path = "crates/metrodeck-clawtree" }
+metrodeck-pty = { path = "crates/metrodeck-pty" }
 metrodeck-server = { path = "crates/metrodeck-server" }
 mdt-sdk = { path = "crates/mdt-sdk" }
 mdt-invoice = { path = "crates/mdt-invoice" }

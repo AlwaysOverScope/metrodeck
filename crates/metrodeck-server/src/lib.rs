@@ -24,6 +24,8 @@ pub mod engine;
 pub mod mcp;
 pub mod orchestrator;
 pub mod privacy;
+pub mod pty_backend;
+pub mod pty_migration;
 pub mod queue_supervisor;
 pub mod recovery;
 pub mod resource_guard;
@@ -58,6 +60,7 @@ pub mod storage_sync;
 
 // Multi-machine homelab fleet, compute catalog/kill switch, rotating infra leases, peer federation, and WSL/Windows interop
 pub mod compute;
+pub mod compute_cleanup;
 pub mod infra_leases;
 pub mod infra_registry;
 pub mod interop;

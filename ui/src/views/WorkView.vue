@@ -7010,8 +7010,8 @@ function flushDraftSync(
     clearRemoteDraftTyping(sessionKey);
     dirtyOfflineDraftKeys.delete(sessionKey);
     const ot = collabOtSessions.get(sessionKey);
-    const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
-    collabDraftVersions[sessionKey] = nextVer;
+    const nextVer = Math.max(collabDraftVersions.get(sessionKey) ?? 0, ot?.serverVersion ?? 0) + 1;
+    collabDraftVersions.set(sessionKey, nextVer);
     // Keep ot.serverVersion at the last server-confirmed version (never locally bump ahead of the
     // server, which would cause the next peer edit to be dropped as `version <= serverVersion`).
     ot?.handleClear(ot.serverVersion);
@@ -7143,7 +7143,7 @@ watch(promptText, (val) => {
 // --- Optional WebSocket Realtime Collaboration (Google-Docs OT Prompt Drafts & Live Multi-Cursors) ---
 const activeCollabDraftRoom = ref<string | null>(null);
 const activeCollabProjectRoom = ref<string | null>(null);
-const collabDraftVersions: Record<string, number> = {};
+const collabDraftVersions = new Map<string, number>();
 const collabOtSessions = new Map<string, CollabDraftOtSession>();
 /**
  * Tracks session keys that the user explicitly edited locally while collab was disconnected.
@@ -7259,9 +7259,7 @@ function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey
 function resetCollabDraftVersions() {
   clearCollabAckFallbackTimer();
   hubSupportsDraftAck = false;
-  for (const k of Object.keys(collabDraftVersions)) {
-    delete collabDraftVersions[k];
-  }
+  collabDraftVersions.clear();
   for (const [key, sess] of collabOtSessions.entries()) {
     const curText =
       selectedKey.value === key ? promptText.value : (draftCache[key] ?? '');
@@ -7301,8 +7299,8 @@ function sendCollabDraftOpNow(payload: {
   // which may already contain unsent `pendingOps` — otherwise a server diff fallback would bake
   // `pendingOps` into `ack.text`, and `handleAck` would re-apply `pendingOps` a second time (doubling!).
   const opConsistentText = ot ? applyTextOp(ot.syncedText, liveOp) : payload.text;
-  const nextVer = Math.max(collabDraftVersions[payload.sessionKey] ?? 0, liveOp.base_version) + 1;
-  collabDraftVersions[payload.sessionKey] = nextVer;
+  const nextVer = Math.max(collabDraftVersions.get(payload.sessionKey) ?? 0, liveOp.base_version) + 1;
+  collabDraftVersions.set(payload.sessionKey, nextVer);
   const el = selectedKey.value === payload.sessionKey ? composerEl.value : null;
   const rawCursorStart =
     typeof el?.selectionStart === 'number' ? el.selectionStart : opConsistentText.length;
@@ -7509,7 +7507,7 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   clearCollabAckFallbackTimer();
   const ot = collabOtSessions.get(sessionKey);
   if (!ot) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ack.version);
+    collabDraftVersions.set(sessionKey, Math.max(collabDraftVersions.get(sessionKey) ?? 0, ack.version));
     return;
   }
   const isSelected = selectedKey.value === sessionKey;
@@ -7518,7 +7516,7 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const { nextOpToSend, reconciledText, reconciledOps } = ot.handleAck(ack);
-  collabDraftVersions[sessionKey] = ot.serverVersion;
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
 
   if (reconciledText !== null) {
     persistMergedCollabDraft(sessionKey, reconciledText);
@@ -7557,7 +7555,10 @@ function applyIncomingCollabDraft(
   const sessionKey = incoming.session_key;
   if (!sessionKey) return;
   if (incoming.updated_by.client_id === collab.effectiveClientId) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
+    collabDraftVersions.set(
+      sessionKey,
+      Math.max(collabDraftVersions.get(sessionKey) ?? 0, incoming.version)
+    );
     const existingOt = collabOtSessions.get(sessionKey);
     if (existingOt && opts?.fromSnapshot) {
       existingOt.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
@@ -7584,7 +7585,7 @@ function applyIncomingCollabDraft(
       return;
     }
     const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
-    collabDraftVersions[sessionKey] = ot.serverVersion;
+    collabDraftVersions.set(sessionKey, ot.serverVersion);
     dirtyOfflineDraftKeys.delete(sessionKey);
     if (!hydrated.changed) return;
     persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
@@ -7610,7 +7611,7 @@ function applyIncomingCollabDraft(
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const merged = ot.handleRemoteBroadcast(incoming);
-  collabDraftVersions[sessionKey] = ot.serverVersion;
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
   dirtyOfflineDraftKeys.delete(sessionKey);
 
   // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
@@ -7664,7 +7665,7 @@ function applyIncomingCollabDraftClear(payload: {
   const sessionKey = payload.sessionKey;
   if (!sessionKey) return;
   const res = reconcileIncomingDraftClear({
-    localVersion: collabDraftVersions[sessionKey] ?? 0,
+    localVersion: collabDraftVersions.get(sessionKey) ?? 0,
     incomingVersion: payload.version,
     clearedByUserId: payload.clearedBy.user_id,
     clearedByClientId: payload.clearedBy.client_id,
@@ -7672,7 +7673,7 @@ function applyIncomingCollabDraftClear(payload: {
     selfClientId: collab.effectiveClientId,
   });
   if (res.action === 'clear_local') {
-    collabDraftVersions[sessionKey] = res.version;
+    collabDraftVersions.set(sessionKey, res.version);
     collabOtSessions.get(sessionKey)?.handleClear(res.version);
     dirtyOfflineDraftKeys.delete(sessionKey);
     draftCache[sessionKey] = '';
@@ -7732,7 +7733,7 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       // evicted, hub restarted, or another device cleared/sent it). Reset stale version tracking.
       // Only auto-publish local text if it was genuinely edited offline on this visible window —
       // never resurrect a stale pre-sleep draft from a sleeping/waking laptop!
-      collabDraftVersions[sessionKey] = 0;
+      collabDraftVersions.set(sessionKey, 0);
       const ot = getCollabOtSession(sessionKey, '');
       const shouldPublish = shouldAutoPublishLocalDraftOnSnapshot({
         localText: localVal,

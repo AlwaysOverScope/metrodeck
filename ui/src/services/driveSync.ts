@@ -26,6 +26,13 @@ export interface DeviceSessionRecord {
   accessExpiresAt: number; // ms epoch
   refreshExpiresAt: number; // ms epoch
   clientId: string;
+  /** Optional daemon instance_id verified from `/health` to prevent cross-instance token re-association. */
+  instanceId?: string;
+}
+
+export interface LoadDeviceSessionOptions {
+  /** Verified `/health` `instance_id` of `serverUrl` when re-associating across sibling endpoints. */
+  expectedInstanceId?: string | null;
 }
 
 export type CloudRefreshOutcome = 'ok' | 'transient_error' | 'revoked' | 'no_refresh_token';
@@ -106,31 +113,57 @@ function saveDeviceSessionMap(map: Record<string, DeviceSessionRecord>): void {
   void durableStorage.setMetaValue(DEVICE_SESSIONS_KEY, map).catch(() => {});
 }
 
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const h = new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
 export function loadDeviceSession(
   serverUrl: string,
-  fallbackUrls?: readonly string[]
+  fallbackUrls?: readonly string[],
+  opts?: LoadDeviceSessionOptions
 ): DeviceSessionRecord | null {
   const origin = normalizeServerOrigin(serverUrl);
   if (!origin) return null;
   const map = loadDeviceSessionMap();
-  const direct = map[origin];
+  const hasExpectedInstance = opts !== undefined && 'expectedInstanceId' in opts;
+  const expectedInstance = opts?.expectedInstanceId?.trim() || '';
+
+  const direct = Object.prototype.hasOwnProperty.call(map, origin) ? map[origin] : undefined;
   if (direct && direct.accessToken && direct.refreshToken) {
+    if (expectedInstance && direct.instanceId && direct.instanceId !== expectedInstance) {
+      return null;
+    }
     return direct;
   }
-  if (fallbackUrls && fallbackUrls.length > 0) {
+  if (fallbackUrls && fallbackUrls.length > 0 && isSafeBearerEndpoint(serverUrl)) {
+    const targetIsLoopback = isLoopbackOrigin(origin);
     for (const candidate of fallbackUrls) {
       const altOrigin = normalizeServerOrigin(candidate);
       if (!altOrigin || altOrigin === origin) continue;
-      const alt = map[altOrigin];
-      if (alt && alt.accessToken && alt.refreshToken) {
-        const reassociated: DeviceSessionRecord = {
-          ...alt,
-          serverOrigin: origin,
-        };
-        map[origin] = reassociated;
-        saveDeviceSessionMap(map);
-        return reassociated;
+      // Never re-associate between loopback and non-loopback origins.
+      if (isLoopbackOrigin(altOrigin) !== targetIsLoopback) continue;
+      const alt = Object.prototype.hasOwnProperty.call(map, altOrigin) ? map[altOrigin] : undefined;
+      if (!alt || !alt.accessToken || !alt.refreshToken) continue;
+      // When instance identity is known on either side, require an exact match before
+      // re-associating a rotating device session onto a different origin.
+      if (alt.instanceId) {
+        if (hasExpectedInstance) {
+          if (!expectedInstance || alt.instanceId !== expectedInstance) continue;
+        }
       }
+      const reassociated: DeviceSessionRecord = {
+        ...alt,
+        serverOrigin: origin,
+        ...(expectedInstance ? { instanceId: expectedInstance } : {}),
+      };
+      map[origin] = reassociated;
+      saveDeviceSessionMap(map);
+      return reassociated;
     }
   }
   return null;
@@ -213,13 +246,18 @@ export async function enrollDeviceSession(
   oidcBearerToken: string,
   clientId: string,
   deviceName: string,
-  fallbackUrls?: readonly string[]
+  fallbackUrls?: readonly string[],
+  instanceId?: string | null
 ): Promise<DeviceSessionRecord | null> {
   const base = serverUrl.trim().replace(/\/+$/, '');
   const tok = oidcBearerToken.trim();
   if (!base || !tok || !isSafeBearerEndpoint(base)) return null;
   // Already have a healthy non-expiring device session for this server (or a sibling LAN/Tailscale endpoint)
-  const existing = loadDeviceSession(base, fallbackUrls);
+  const existing = loadDeviceSession(
+    base,
+    fallbackUrls,
+    instanceId !== undefined ? { expectedInstanceId: instanceId } : undefined
+  );
   if (existing && existing.refreshExpiresAt - Date.now() > 7 * 24 * 3600 * 1000) {
     return existing;
   }
@@ -247,6 +285,7 @@ export async function enrollDeviceSession(
     const data = (await resp.json().catch(() => null)) as {
       ok?: boolean;
       session_id?: string;
+      instance_id?: string;
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
@@ -256,6 +295,10 @@ export async function enrollDeviceSession(
     } | null;
     if (!data?.ok || !data.access_token || !data.refresh_token) return null;
     const now = Date.now();
+    const resolvedInstanceId =
+      (typeof data.instance_id === 'string' && data.instance_id.trim()) ||
+      (typeof instanceId === 'string' && instanceId.trim()) ||
+      undefined;
     const rec: DeviceSessionRecord = {
       serverOrigin: normalizeServerOrigin(base),
       sessionId: data.session_id || '',
@@ -266,6 +309,7 @@ export async function enrollDeviceSession(
         ? data.refresh_expires_at * 1000
         : now + (data.refresh_expires_in ?? 30 * 86400) * 1000,
       clientId,
+      ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
     };
     saveDeviceSession(base, rec);
     return rec;
@@ -360,6 +404,7 @@ export async function refreshDeviceSession(
           ? data.refresh_expires_at * 1000
           : ts + (data.refresh_expires_in ?? 30 * 86400) * 1000,
         clientId: clientId || current.clientId,
+        ...(current.instanceId ? { instanceId: current.instanceId } : {}),
       };
       saveDeviceSession(base, next);
       return next;

@@ -257,6 +257,17 @@ mod desktop {
         windows_system_root().join("System32").join(rel)
     }
 
+    #[cfg(unix)]
+    pub(super) fn resolve_unix_bin(candidates: &[&str], fallback: &str) -> PathBuf {
+        for candidate in candidates {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from(fallback)
+    }
+
     fn allow_nonloopback_bind() -> bool {
         std::env::var("METRODECK_ALLOW_NONLOOPBACK_BIND")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1175,15 +1186,17 @@ mod desktop {
         #[cfg(unix)]
         {
             if let Some(pid) = pid {
-                let _ = Command::new("kill").arg(pid.to_string()).output();
+                let kill_bin = resolve_unix_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
+                let _ = Command::new(kill_bin).arg(pid.to_string()).output();
             }
+            let pkill_bin = resolve_unix_bin(&["/usr/bin/pkill", "/bin/pkill"], "pkill");
             if let Some(bin) = installed_binary_path() {
-                let _ = Command::new("pkill")
+                let _ = Command::new(&pkill_bin)
                     .args(["-f", &format!("^{}( |$)", regex_escape(&bin.to_string_lossy()))])
                     .output();
             }
             if let Some(bundled) = bundled_binary_path() {
-                let _ = Command::new("pkill")
+                let _ = Command::new(&pkill_bin)
                     .args(["-f", &format!("^{}( |$)", regex_escape(&bundled.to_string_lossy()))])
                     .output();
             }
@@ -1247,7 +1260,7 @@ mod desktop {
 
     #[cfg(target_os = "macos")]
     fn gui_domain() -> String {
-        let uid = Command::new("id")
+        let uid = Command::new("/usr/bin/id")
             .arg("-u")
             .output()
             .ok()
@@ -1386,10 +1399,10 @@ mod desktop {
             stop_app_managed(cfg);
             thread::sleep(Duration::from_millis(400));
             let domain = gui_domain();
-            let _ = Command::new("launchctl")
+            let _ = Command::new("/bin/launchctl")
                 .args(["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])
                 .output();
-            let out = Command::new("launchctl")
+            let out = Command::new("/bin/launchctl")
                 .args(["bootstrap", &domain])
                 .arg(&plist)
                 .output()
@@ -1413,8 +1426,9 @@ mod desktop {
                 .map_err(|e| format!("write systemd unit failed: {e}"))?;
             stop_app_managed(cfg);
             thread::sleep(Duration::from_millis(400));
-            let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).output();
-            let out = Command::new("systemctl")
+            let systemctl_bin = resolve_unix_bin(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl");
+            let _ = Command::new(&systemctl_bin).args(["--user", "daemon-reload"]).output();
+            let out = Command::new(&systemctl_bin)
                 .args(["--user", "enable", "--now", SYSTEMD_UNIT])
                 .output()
                 .map_err(|e| format!("systemctl failed: {e}"))?;
@@ -1553,7 +1567,7 @@ mod desktop {
     pub fn remove_host_service() {
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("launchctl")
+            let _ = Command::new("/bin/launchctl")
                 .args(["bootout", &format!("{}/{LAUNCH_AGENT_LABEL}", gui_domain())])
                 .output();
             if let Some(p) = launch_agent_path() {
@@ -1562,7 +1576,8 @@ mod desktop {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = Command::new("systemctl")
+            let systemctl_bin = resolve_unix_bin(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl");
+            let _ = Command::new(systemctl_bin)
                 .args(["--user", "disable", "--now", SYSTEMD_UNIT])
                 .output();
             if let Ok(home) = std::env::var("HOME") {
@@ -1585,7 +1600,7 @@ mod desktop {
     fn kick_host_service() -> bool {
         #[cfg(target_os = "macos")]
         {
-            return Command::new("launchctl")
+            return Command::new("/bin/launchctl")
                 .args(["kickstart", "-k", &format!("{}/{LAUNCH_AGENT_LABEL}", gui_domain())])
                 .output()
                 .map(|o| o.status.success())
@@ -1593,7 +1608,8 @@ mod desktop {
         }
         #[cfg(target_os = "linux")]
         {
-            return Command::new("systemctl")
+            let systemctl_bin = resolve_unix_bin(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl");
+            return Command::new(systemctl_bin)
                 .args(["--user", "restart", SYSTEMD_UNIT])
                 .output()
                 .map(|o| o.status.success())
@@ -1652,13 +1668,14 @@ mod desktop {
         if cfg.host_mode {
             #[cfg(target_os = "macos")]
             {
-                let _ = Command::new("launchctl")
+                let _ = Command::new("/bin/launchctl")
                     .args(["bootout", &format!("{}/{LAUNCH_AGENT_LABEL}", gui_domain())])
                     .output();
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = Command::new("systemctl").args(["--user", "stop", SYSTEMD_UNIT]).output();
+                let systemctl_bin = resolve_unix_bin(&["/usr/bin/systemctl", "/bin/systemctl"], "systemctl");
+                let _ = Command::new(systemctl_bin).args(["--user", "stop", SYSTEMD_UNIT]).output();
             }
             #[cfg(target_os = "windows")]
             {
@@ -1707,7 +1724,7 @@ mod desktop {
 
             // A crash (non-zero exit) must be restarted by launchd (KeepAlive SuccessfulExit=false).
             let pattern = format!("^{}( |$)", regex_escape(&bin.to_string_lossy()));
-            let _ = Command::new("pkill").args(["-9", "-f", &pattern]).output();
+            let _ = Command::new("/usr/bin/pkill").args(["-9", "-f", &pattern]).output();
             thread::sleep(Duration::from_millis(1500));
             assert!(
                 wait_for_health(&cfg.bind_addr, Duration::from_secs(15)).is_some(),
@@ -2138,7 +2155,8 @@ mod desktop {
             stop_app_managed(cfg);
             thread::sleep(Duration::from_millis(300));
             if probe_health(&cfg.bind_addr).0 {
-                let _ = Command::new("pkill")
+                let pkill_bin = resolve_unix_bin(&["/usr/bin/pkill", "/bin/pkill"], "pkill");
+                let _ = Command::new(pkill_bin)
                     .args(["-f", "[m]etrodeck-daemon"])
                     .output();
             }
@@ -2944,18 +2962,33 @@ pub fn open_daemon_logs() -> Result<(), String> {
         if !path.exists() {
             let _ = std::fs::write(&path, "");
         }
-        let opener: std::path::PathBuf = if cfg!(target_os = "macos") {
-            std::path::PathBuf::from("open")
-        } else if cfg!(target_os = "windows") {
-            desktop::windows_root_exe("explorer.exe")
-        } else {
-            std::path::PathBuf::from("xdg-open")
-        };
-        std::process::Command::new(opener)
-            .arg(&path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("open logs failed: {e}"))
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg("--")
+                .arg(&path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("open logs failed: {e}"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new(desktop::windows_root_exe("explorer.exe"))
+                .arg(&path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("open logs failed: {e}"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let opener = desktop::resolve_unix_bin(&["/usr/bin/xdg-open", "/bin/xdg-open"], "xdg-open");
+            std::process::Command::new(opener)
+                .arg("--")
+                .arg(&path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("open logs failed: {e}"))
+        }
     }
     #[cfg(mobile)]
     {

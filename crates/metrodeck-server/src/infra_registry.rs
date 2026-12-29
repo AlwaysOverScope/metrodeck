@@ -100,6 +100,22 @@ pub(crate) fn load_local_infra_pairing_token(state: &AppState) -> Option<String>
         .filter(|s| !s.is_empty())
 }
 
+/// Security (NET-R7-L1): Generate 256-bit CSPRNG pairing tokens via `ring::rand::SystemRandom`
+/// instead of predictable timestamp-based UUIDv7 values.
+fn generate_csprng_pairing_token() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| "CSPRNG failure generating pairing token".to_string())?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("aei_{hex}"))
+}
+
 fn load_or_generate_local_pairing_token(state: &AppState, rotate: bool) -> Result<(String, String), String> {
     let path = local_infra_token_path(state);
     if !rotate {
@@ -110,7 +126,7 @@ fn load_or_generate_local_pairing_token(state: &AppState, rotate: bool) -> Resul
             }
         }
     }
-    let raw = format!("aei_{}", uuid::Uuid::now_v7().simple());
+    let raw = generate_csprng_pairing_token()?;
     write_vault_secret(&path, &raw)?;
     Ok((raw.clone(), mask_token(&raw)))
 }
@@ -504,6 +520,10 @@ pub struct TailscaleSummary {
     pub active: bool,
     pub dns_name: Option<String>,
     pub ip: Option<String>,
+    /// True ONLY when verified directly by the Tailscale CLI (`BackendState == "Running"`),
+    /// NEVER via the CGNAT interface fallback (NET-R7-H1).
+    #[serde(skip)]
+    pub cli_verified: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -990,6 +1010,7 @@ fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
                     active: true,
                     dns_name: None,
                     ip: Some(ts_ip),
+                    cli_verified: false,
                 },
                 false,
             );
@@ -1032,12 +1053,14 @@ fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
                 .find(|s| !s.contains(':'))
                 .map(String::from)
         });
+    let cli_running = backend_state == "Running";
     (
         TailscaleSummary {
             installed: true,
-            active: backend_state == "Running" || ip.is_some(),
+            active: cli_running || ip.is_some(),
             dns_name,
             ip,
+            cli_verified: cli_running,
         },
         false,
     )
@@ -3540,9 +3563,12 @@ async fn fetch_remote_infra_info_with_client(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("invalid info json: {e}"))
+    crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("invalid info json: {e}"))
 }
 
 async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
@@ -3568,9 +3594,12 @@ async fn fetch_remote_infra_telemetry_with_client(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("invalid telemetry json: {e}"))
+    crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("invalid telemetry json: {e}"))
 }
 
 fn extract_url_host_lower(raw: &str) -> Option<String> {
@@ -3611,9 +3640,10 @@ fn is_private_lan_or_mesh_host_str(host_lower: &str) -> bool {
     false
 }
 
-/// Security (SRV-R6-H1): Filter endpoints advertised by an unauthenticated `/infra/v1/info`
-/// probe so a hostile or compromised endpoint cannot inject metadata IPs, loopback targets,
-/// or unrelated cross-origin public hosts, and can never evict the operator-configured origin.
+/// Security (SRV-R6-H1 / NET-R7-C1): Filter endpoints advertised by an unauthenticated
+/// `/infra/v1/info` probe so a hostile or compromised endpoint cannot inject metadata IPs,
+/// loopback targets, or cross-origin public/HTTPS hosts (even `*.ts.net` / `*.netbird.*`),
+/// and can never outrank operator-configured origins.
 fn filter_safe_probed_endpoints(
     configured_endpoint: &str,
     existing_endpoints: &[InfraEndpointCandidate],
@@ -3635,6 +3665,15 @@ fn filter_safe_probed_endpoints(
         }
     }
 
+    // Operator-configured origins always retain priority over newly discovered cross-host IPs.
+    let cross_host_priority_floor = existing_endpoints
+        .iter()
+        .map(|e| e.priority)
+        .max()
+        .unwrap_or(10)
+        .saturating_add(10)
+        .max(25);
+
     let mut out = Vec::new();
     for mut ep in discovered {
         let clean_url = ep.url.trim().trim_end_matches('/').to_string();
@@ -3647,19 +3686,37 @@ fn filter_safe_probed_endpoints(
         if is_loopback_host_str(&cand_host) && !cfg_is_loopback {
             continue;
         }
+        let cand_is_https = clean_url.to_ascii_lowercase().starts_with("https://");
         let same_known_host = allowed_hosts.contains(&cand_host);
-        let allowed_mesh_discovery = cfg_is_private_or_mesh
-            && is_tailscale_or_netbird_host_str(&cand_host);
-        if !same_known_host && !allowed_mesh_discovery {
+        // Restrict cross-origin discovery strictly to non-HTTPS literal mesh IP addresses
+        // (CGNAT 100.64.0.0/10 or Tailscale ULA fd7a:115c:a1e0::/48) when the configured origin
+        // is itself a non-loopback private/mesh host (never arbitrary hostnames like `*.ts.net`
+        // / `*.netbird.*`, never new cross-origin HTTPS, and never arbitrary RFC1918 LAN IPs
+        // injected onto a loopback or different-host infra).
+        let is_literal_mesh_ip = cand_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => {
+                    crate::net_routes::in_cgnat(v4)
+                        && !crate::net_security::is_metadata_or_special_v4(v4)
+                }
+                std::net::IpAddr::V6(v6) => crate::net_routes::in_tailscale_ula_v6(v6),
+            });
+        let allowed_cross_host_mesh_ip =
+            !cfg_is_loopback && cfg_is_private_or_mesh && !cand_is_https && is_literal_mesh_ip;
+        if !same_known_host && !allowed_cross_host_mesh_ip {
             continue;
         }
         // Prevent HTTPS -> non-mesh plaintext HTTP downgrade on cross-host discovery
         if cfg_is_https
-            && !clean_url.to_ascii_lowercase().starts_with("https://")
+            && !cand_is_https
             && !is_tailscale_or_netbird_host_str(&cand_host)
             && !cfg_is_loopback
         {
             continue;
+        }
+        if !same_known_host {
+            ep.priority = ep.priority.max(cross_host_priority_floor);
         }
         ep.url = clean_url;
         out.push(ep);
@@ -3672,6 +3729,9 @@ fn filter_safe_probed_endpoints(
 ///   (HTTPS, loopback, or active Tailscale WireGuard tunnel) over plain-HTTP LAN, matching
 ///   `peer_federation::pick_peer_endpoint` so authenticated follow-ups (`/telemetry`, `/environments`)
 ///   succeed instead of being refused on plain LAN HTTP.
+/// - Security (NET-R7-H3): Pre-validates every candidate URL with `validate_outbound_http_url`
+///   and resolves a DNS-pinned OIDC client via `resolve_verified_infra_client_and_mode` per
+///   candidate (zero DNS TOCTOU, never sends OIDC tokens over unverified/unpinned transport).
 /// - If the best-ranked route responds first, returns immediately; otherwise waits a short 250ms
 ///   grace window for a higher-ranked route, then aborts any hanging LAN sockets.
 /// - Records the winning URL in `RESOLVED_INFRA_ENDPOINTS` without mutating the synced `spec.endpoint`.
@@ -3680,22 +3740,27 @@ pub(crate) async fn probe_remote_infra_endpoints(
     token: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<(String, Value), String> {
-    let candidates = collect_infra_probe_candidates(spec);
+    let candidates: Vec<String> = collect_infra_probe_candidates(spec)
+        .into_iter()
+        .filter(|u| crate::extensions::validate_outbound_http_url(u, &[]).is_ok())
+        .collect();
     if candidates.is_empty() {
-        return Err("no endpoint candidates configured for infra".into());
+        return Err("no valid endpoint candidates configured for infra".into());
     }
     let client = crate::net_security::build_lan_http_client(timeout, false)?;
     let needs_secure_oidc = effective_infra_auth_mode(spec) == InfraAuthMode::Oidc;
     if candidates.len() == 1 {
         let ep = candidates.into_iter().next().unwrap();
-        let eff_tok = if needs_secure_oidc
-            && !crate::peer_federation::is_secure_oidc_peer_transport(&ep).await
-        {
-            None
+        let (eff_client, eff_tok) = if needs_secure_oidc {
+            match resolve_verified_infra_client_and_mode(spec, &ep, timeout).await {
+                Ok((Some(pinned), true)) => (pinned, token),
+                Ok((None, true)) => (client.clone(), token),
+                _ => (client.clone(), None),
+            }
         } else {
-            token
+            (client.clone(), token)
         };
-        let info = fetch_remote_infra_info_with_client(&client, &ep, eff_tok).await?;
+        let info = fetch_remote_infra_info_with_client(&eff_client, &ep, eff_tok).await?;
         remember_resolved_infra_endpoint(&spec.id, &ep);
         return Ok((ep, info));
     }
@@ -3705,18 +3770,18 @@ pub(crate) async fn probe_remote_infra_endpoints(
     for (idx, url) in candidates.into_iter().enumerate() {
         let c = client.clone();
         let tok = token_owned.clone();
+        let spec_clone = spec.clone();
         set.spawn(async move {
-            let secure = if needs_secure_oidc {
-                crate::peer_federation::is_secure_oidc_peer_transport(&url).await
+            let (eff_client, secure, eff_tok) = if needs_secure_oidc {
+                match resolve_verified_infra_client_and_mode(&spec_clone, &url, timeout).await {
+                    Ok((Some(pinned), true)) => (pinned, true, tok.as_deref()),
+                    Ok((None, true)) => (c, true, tok.as_deref()),
+                    _ => (c, false, None),
+                }
             } else {
-                true
+                (c, true, tok.as_deref())
             };
-            let eff_tok = if needs_secure_oidc && !secure {
-                None
-            } else {
-                tok.as_deref()
-            };
-            let res = fetch_remote_infra_info_with_client(&c, &url, eff_tok).await;
+            let res = fetch_remote_infra_info_with_client(&eff_client, &url, eff_tok).await;
             (idx, secure, url, res)
         });
     }
@@ -4909,7 +4974,12 @@ pub async fn api_list_infra_environments(
         })));
     }
 
-    let raw: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+    let raw: Value = crate::peer_federation::read_bounded_json(
+        resp,
+        crate::peer_federation::MAX_PEER_LIST_JSON_BYTES,
+    )
+    .await
+    .unwrap_or_else(|_| json!([]));
     let envs = if let Some(arr) = raw.as_array() {
         arr.clone()
     } else if let Some(arr) = raw.get("environments").and_then(|v| v.as_array()) {
@@ -5049,10 +5119,12 @@ pub async fn remote_infra_provision_session(
                 infra.name
             ));
         }
-        let env_val: Value = env_resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid remote environment response: {e}"))?;
+        let env_val: Value = crate::peer_federation::read_bounded_json(
+            env_resp,
+            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+        )
+        .await
+        .map_err(|e| format!("invalid remote environment response: {e}"))?;
         let created_id = env_val
             .get("id")
             .and_then(|v| v.as_str())
@@ -5100,11 +5172,13 @@ pub async fn remote_infra_provision_session(
     }
 
     let remote_sess_id = match sess_resp {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from)),
+        Ok(r) if r.status().is_success() => crate::peer_federation::read_bounded_json::<Value>(
+            r,
+            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from)),
         Ok(r) if trimmed_existing.is_some() => {
             let code = r.status();
             let text = r.text().await.unwrap_or_default();
@@ -5745,7 +5819,12 @@ async fn run_install_infra_ssh(
         if let Some(existing_tok) = load_infra_token(&state, &id) {
             Some(existing_tok)
         } else {
-            let tok = format!("aei_{}", uuid::Uuid::now_v7().simple());
+            let tok = generate_csprng_pairing_token().map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             save_infra_token(&state, &id, &tok).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -7183,54 +7262,80 @@ pub async fn collect_stack_topology(
             && matches!(infra.health, HealthState::Healthy | HealthState::Warning)
             && !infra.endpoint.trim().is_empty()
         {
-            if let Some(ref client) = http_client {
+            if let Some(ref base_client) = http_client {
                 let active_base = get_resolved_infra_endpoint(&infra.id)
                     .unwrap_or_else(|| infra.endpoint.trim_end_matches('/').to_string());
                 let url = format!("{}/infra/v1/environments", active_base.trim_end_matches('/'));
-                let mut req = client.get(&url);
-                if let Some(tok) = resolve_infra_auth_token(state, infra) {
-                    req = req.bearer_auth(tok);
-                }
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(raw) = resp.json::<Value>().await {
-                            let arr = raw
-                                .as_array()
-                                .cloned()
-                                .or_else(|| {
-                                    raw.get("environments")
-                                        .and_then(|v| v.as_array())
+                if crate::extensions::validate_outbound_http_url(&url, &[]).is_ok() {
+                    if let Ok((pinned_client, transport_verified)) =
+                        resolve_verified_infra_client_and_mode(
+                            infra,
+                            &url,
+                            std::time::Duration::from_secs(3),
+                        )
+                        .await
+                    {
+                        let client = pinned_client.as_ref().unwrap_or(base_client);
+                        let mut req = client.get(&url);
+                        if let Some(tok) = resolve_infra_auth_token_with_verified_transport(
+                            state,
+                            infra,
+                            false,
+                            transport_verified,
+                        )
+                        .await
+                        {
+                            req = req.bearer_auth(tok);
+                        }
+                        if let Ok(resp) = req.send().await {
+                            if resp.status().is_success() {
+                                if let Ok(raw) = crate::peer_federation::read_bounded_json::<Value>(
+                                    resp,
+                                    crate::peer_federation::MAX_PEER_LIST_JSON_BYTES,
+                                )
+                                .await
+                                {
+                                    let arr = raw
+                                        .as_array()
                                         .cloned()
-                                })
-                                .unwrap_or_default();
-                            for env_val in arr {
-                                let env_id = env_val
-                                    .get("id")
-                                    .or_else(|| env_val.get("environment_id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let sessions_on_env = env_val
-                                    .get("active_sessions")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or_else(|| {
-                                        if !env_id.is_empty() && active_env_ids.contains(env_id.as_str()) {
-                                            1
-                                        } else {
-                                            0
+                                        .or_else(|| {
+                                            raw.get("environments")
+                                                .and_then(|v| v.as_array())
+                                                .cloned()
+                                        })
+                                        .unwrap_or_default();
+                                    for env_val in arr {
+                                        let env_id = env_val
+                                            .get("id")
+                                            .or_else(|| env_val.get("environment_id"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let sessions_on_env = env_val
+                                            .get("active_sessions")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or_else(|| {
+                                                if !env_id.is_empty()
+                                                    && active_env_ids.contains(env_id.as_str())
+                                                {
+                                                    1
+                                                } else {
+                                                    0
+                                                }
+                                            });
+                                        if sessions_on_env == 0 {
+                                            let vm_entry = json!({
+                                                "infra_id": infra.id,
+                                                "infra_name": infra.name,
+                                                "environment_id": env_id,
+                                                "environment": env_val,
+                                            });
+                                            station_free_vms.push(vm_entry.clone());
+                                            free_vms.push(vm_entry);
                                         }
-                                    });
-                                if sessions_on_env == 0 {
-                                    let vm_entry = json!({
-                                        "infra_id": infra.id,
-                                        "infra_name": infra.name,
-                                        "environment_id": env_id,
-                                        "environment": env_val,
-                                    });
-                                    station_free_vms.push(vm_entry.clone());
-                                    free_vms.push(vm_entry);
+                                        live_envs.push(env_val);
+                                    }
                                 }
-                                live_envs.push(env_val);
                             }
                         }
                     }
@@ -7374,7 +7479,12 @@ pub async fn api_install_infra_provider(
     }
 
     let pairing_token = if effective_auth_mode == InfraAuthMode::PairingToken {
-        Some(format!("aei_{}", uuid::Uuid::now_v7().simple()))
+        Some(generate_csprng_pairing_token().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?)
     } else {
         None
     };
@@ -7572,12 +7682,25 @@ pub async fn api_infra_power_action(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.post(format!("{base}/infra/v1/power/{clean_action}"));
+    let url = format!("{base}/infra/v1/power/{clean_action}");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.post(&url);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7587,10 +7710,18 @@ pub async fn api_infra_power_action(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .post(format!("{base}/infra/v1/power/{clean_action}"))
+                .post(&url)
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
@@ -7598,7 +7729,12 @@ pub async fn api_infra_power_action(
         }
     }
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": status.is_success() }));
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "ok": status.is_success() }));
     if !status.is_success() {
         return Err((StatusCode::BAD_GATEWAY, Json(body)));
     }
@@ -7616,11 +7752,25 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.get(format!("{base}/infra/v1/config"));
+    let url = format!("{base}/infra/v1/config");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(6),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.get(&url);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7630,17 +7780,30 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .get(format!("{base}/infra/v1/config"))
+                .get(&url)
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
         }
     }
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     Ok(Json(body))
 }
 
@@ -7655,11 +7818,25 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.put(format!("{base}/infra/v1/config")).json(&payload);
+    let url = format!("{base}/infra/v1/config");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(8),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.put(&url).json(&payload);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7669,10 +7846,18 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .put(format!("{base}/infra/v1/config"))
+                .put(&url)
                 .json(&payload)
                 .bearer_auth(&fresh_tok)
                 .send()
@@ -7680,7 +7865,12 @@ pub async fn api_put_infra_remote_config(
                 .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
         }
     }
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     Ok(Json(body))
 }
 
@@ -7810,7 +8000,12 @@ async fn trigger_peer_daemon_system_update(
     {
         return None;
     }
-    let check_body = check_resp.json::<Value>().await.unwrap_or(Value::Null);
+    let check_body = crate::peer_federation::read_bounded_json::<Value>(
+        check_resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     if !check_status.is_success() {
         let status_label = if check_status == reqwest::StatusCode::UNAUTHORIZED
             || check_status == reqwest::StatusCode::FORBIDDEN
@@ -7943,7 +8138,12 @@ async fn trigger_peer_daemon_system_update(
                 }
                 Ok(r) => {
                     let st = r.status();
-                    let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                    let body = crate::peer_federation::read_bounded_json::<Value>(
+                        r,
+                        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                    )
+                    .await
+                    .unwrap_or(Value::Null);
                     let err = body
                         .get("error")
                         .and_then(Value::as_str)
@@ -8002,7 +8202,12 @@ async fn trigger_peer_daemon_system_update(
     {
         Ok(resp) => {
             let st = resp.status();
-            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let body = crate::peer_federation::read_bounded_json::<Value>(
+                resp,
+                crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+            )
+            .await
+            .unwrap_or(Value::Null);
             if st.is_success() {
                 let target_label = available_version
                     .map(|v| format!("v{}", v.trim_start_matches(['v', 'V'])))
@@ -8390,7 +8595,12 @@ async fn trigger_infra_http_update_internal(
                 {
                     let status_code = resp.status();
                     if status_code.is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
+                        if let Ok(val) = crate::peer_federation::read_bounded_json::<Value>(
+                            resp,
+                            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                        )
+                        .await
+                        {
                             let status_str =
                                 val.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             let updated =
@@ -8432,7 +8642,12 @@ async fn trigger_infra_http_update_internal(
                     } else if status_code == reqwest::StatusCode::UNAUTHORIZED
                         || status_code == reqwest::StatusCode::FORBIDDEN
                     {
-                        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                        let body = crate::peer_federation::read_bounded_json::<Value>(
+                            resp,
+                            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                        )
+                        .await
+                        .unwrap_or(Value::Null);
                         let raw_err = body
                             .get("error")
                             .and_then(Value::as_str)
@@ -12730,6 +12945,162 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         let Json(local_status) = api_get_local_infra(State(state.clone())).await;
         assert!(local_status.get("updating").and_then(|v| v.as_bool()).is_some());
         assert!(local_status.get("update_state").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn net_r7_c1_filter_safe_probed_endpoints_blocks_cross_origin_https_mesh_and_priority_upgrade() {
+        let existing = vec![InfraEndpointCandidate {
+            kind: InfraEndpointKind::Lan,
+            url: "http://192.168.1.50:8430".into(),
+            priority: 10,
+        }];
+        let discovered = vec![
+            // Attacker attempts to inject cross-origin HTTPS endpoints via .ts.net / .netbird.*
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "https://attacker.tail1234.ts.net:443".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url: "https://evil.netbird.cloud".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url: "https://evil.netbird.attacker.com".into(),
+                priority: 1,
+            },
+            // Arbitrary RFC1918 LAN IP on a different host must NOT be injected via unauthenticated probe
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://10.1.0.5:8430".into(),
+                priority: 1,
+            },
+            // Legitimate CGNAT mesh IP discovery is allowed but MUST NOT outrank operator-configured origin
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://100.86.10.5:8430".into(),
+                priority: 1,
+            },
+        ];
+        let filtered =
+            filter_safe_probed_endpoints("http://192.168.1.50:8430", &existing, discovered);
+        assert_eq!(filtered.len(), 1, "only literal mesh IP discovery should survive: {filtered:?}");
+        assert_eq!(filtered[0].url, "http://100.86.10.5:8430");
+        assert!(
+            filtered[0].priority > existing[0].priority,
+            "cross-host discovered IP must NEVER outrank operator-configured origin"
+        );
+
+        // Loopback-configured origins must never ingest cross-host LAN or mesh IPs
+        let loopback_filtered = filter_safe_probed_endpoints(
+            "http://127.0.0.1:8420",
+            &[],
+            vec![
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://10.1.0.5:8420".into(),
+                    priority: 10,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Tailscale,
+                    url: "http://100.86.10.5:8420".into(),
+                    priority: 20,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://127.0.0.1:8420".into(),
+                    priority: 10,
+                },
+            ],
+        );
+        assert_eq!(loopback_filtered.len(), 1);
+        assert_eq!(loopback_filtered[0].url, "http://127.0.0.1:8420");
+    }
+
+    #[test]
+    fn net_r7_l1_csprng_pairing_token_has_256_bit_hex_entropy() {
+        let t1 = generate_csprng_pairing_token().unwrap();
+        let t2 = generate_csprng_pairing_token().unwrap();
+        assert!(t1.starts_with("aei_"));
+        assert_eq!(t1.len(), 4 + 64, "token must be aei_ + 64 hex chars (256 bits)");
+        assert!(t1[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[tokio::test]
+    async fn net_r7_h3_power_and_remote_config_fail_closed_on_insecure_oidc_and_imds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-net-r7-h3-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        let insecure_oidc = ManagedInfraSpec {
+            id: "infra-insecure-oidc".into(),
+            name: "PlainOidc".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.1.77:8430".into(),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(insecure_oidc).unwrap();
+
+        let pwr_err = api_infra_power_action(
+            State(state.clone()),
+            AxumPath(("infra-insecure-oidc".into(), "reboot".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pwr_err.0, StatusCode::FORBIDDEN);
+
+        let get_err = api_get_infra_remote_config(
+            State(state.clone()),
+            AxumPath("infra-insecure-oidc".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(get_err.0, StatusCode::FORBIDDEN);
+
+        let put_err = api_put_infra_remote_config(
+            State(state.clone()),
+            AxumPath("infra-insecure-oidc".into()),
+            Json(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(put_err.0, StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

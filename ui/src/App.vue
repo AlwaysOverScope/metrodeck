@@ -793,6 +793,9 @@ onMounted(async () => {
                   `Attaching to ${new URL(safeTarget).host}.`,
                   tokens.provider
                 );
+                if (normalizeOriginOrUrl(safeTarget) !== normalizeOriginOrUrl(settings.serverUrl)) {
+                  settings.clearAuthToken();
+                }
                 settings.setServerUrl(safeTarget);
                 settings.authToken = authBearer;
                 settings.setupComplete = true;
@@ -1057,6 +1060,9 @@ onMounted(async () => {
                 boot.winningInfra?.name || safeWinnerUrl,
                 provider
               );
+              if (normalizeOriginOrUrl(safeWinnerUrl) !== normalizeOriginOrUrl(settings.serverUrl)) {
+                settings.clearAuthToken();
+              }
               settings.setServerUrl(safeWinnerUrl);
               settings.authToken = oidcIdToken || token || '';
               settings.setupComplete = true;
@@ -1123,8 +1129,15 @@ onMounted(async () => {
             email || hostUrl || 'Finalizing workspace session.',
             provider
           );
-          if (hostUrl) settings.setServerUrl(hostUrl);
-          if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
+          const nextOAuthToken = oidcIdToken || token || '';
+          if (hostUrl) {
+            if (normalizeOriginOrUrl(hostUrl) !== normalizeOriginOrUrl(settings.serverUrl)) {
+              // Never carry previous server credentials onto a different origin.
+              settings.clearAuthToken();
+            }
+            settings.setServerUrl(hostUrl);
+          }
+          if (nextOAuthToken) settings.authToken = nextOAuthToken;
           settings.setupComplete = true;
           settings.setSimulatedOffline(false);
           if (settings.serverUrl && !settings.serverUrl.includes('127.0.0.1')) {
@@ -1164,8 +1177,13 @@ onMounted(async () => {
         triggerHaptic('deny');
         return;
       }
+      const isCrossOriginPairing =
+        normalizeOriginOrUrl(parsed.url) !== normalizeOriginOrUrl(settings.serverUrl);
       // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
       if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
+        if (isCrossOriginPairing) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(parsed.url);
         triggerHaptic('warning');
         app.addToast(
@@ -1175,6 +1193,10 @@ onMounted(async () => {
         );
         await router.replace('/connect');
         return;
+      }
+      if (isCrossOriginPairing) {
+        // Clear any previous server's bearer/pairing/device token BEFORE switching origins!
+        settings.clearAuthToken();
       }
       settings.setServerUrl(parsed.url);
       if (parsed.token) settings.authToken = parsed.token;

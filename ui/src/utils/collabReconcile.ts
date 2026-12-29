@@ -171,7 +171,10 @@ export function buildCollabWsUrl(opts: {
   authToken?: string | null;
   wsTicket?: string | null;
   attachToken?: boolean;
+  /** Treat an auto-elected `daemon_relay` target identically to explicit `relay` mode. */
+  isRelayTarget?: boolean;
 }): string | null {
+  const effectiveRelay = opts.mode === 'relay' || opts.isRelayTarget === true;
   const rawBase =
     opts.mode === 'relay'
       ? (opts.customRelayUrl ?? '').trim()
@@ -204,7 +207,7 @@ export function buildCollabWsUrl(opts: {
   }
 
   if (
-    opts.mode === 'relay' &&
+    effectiveRelay &&
     parsed.protocol !== 'wss:' &&
     !isLoopbackHost(parsed.hostname) &&
     !isTailscaleMeshHost(parsed.hostname)
@@ -221,13 +224,16 @@ export function buildCollabWsUrl(opts: {
 
   const ticket = (opts.wsTicket ?? '').trim();
   const token = (opts.authToken ?? '').trim();
-  if (opts.mode !== 'relay') {
+  if (!effectiveRelay) {
     if (ticket) {
       parsed.searchParams.delete('token');
       parsed.searchParams.set('ticket', ticket);
     } else if (opts.attachToken && token) {
       parsed.searchParams.set('token', token);
     }
+  } else {
+    parsed.searchParams.delete('token');
+    parsed.searchParams.delete('ticket');
   }
   return parsed.toString();
 }
@@ -398,6 +404,16 @@ export interface CollabPresenceEntryLike {
   activity: string;
 }
 
+function isSafeMapKey(key: string | null | undefined): key is string {
+  return (
+    typeof key === 'string' &&
+    key.length > 0 &&
+    key !== '__proto__' &&
+    key !== 'constructor' &&
+    key !== 'prototype'
+  );
+}
+
 /**
  * Merges a `room_snapshot` frame into the store's `roomPeers` and `roomDrafts` maps.
  *
@@ -406,6 +422,11 @@ export interface CollabPresenceEntryLike {
  * its own `room_id` (and pruning stale `draft:<project_id>:*` entries no longer present in the
  * snapshot) keeps the entire project's sidebar drafts & presence synchronized without having to
  * join every individual session room.
+ *
+ * Security invariants:
+ * - Uses null-prototype maps and `Object.prototype.hasOwnProperty.call` so `__proto__`/`constructor`
+ *   keys can never crash or pollute prototypes.
+ * - Rejects cross-room entries outside `roomId` / `draft:<project_id>:*` on `project:*` snapshots.
  */
 export function applyRoomSnapshotToMaps<
   TPeer extends CollabPresenceEntryLike,
@@ -422,20 +443,32 @@ export function applyRoomSnapshotToMaps<
 } {
   const { roomId, peers, drafts, currentPeers, currentDrafts } = opts;
 
+  if (!isSafeMapKey(roomId)) {
+    return { nextPeers: currentPeers, nextDrafts: currentDrafts };
+  }
+
   if (roomId.startsWith('project:')) {
     const projectId = roomId.slice('project:'.length);
     const draftPrefix = `draft:${projectId}:`;
 
-    const nextPeers: Record<string, TPeer[]> = {};
+    const nextPeers: Record<string, TPeer[]> = Object.create(null);
     for (const [key, value] of Object.entries(currentPeers)) {
-      if (key !== roomId && !key.startsWith(draftPrefix)) {
+      if (isSafeMapKey(key) && key !== roomId && !key.startsWith(draftPrefix)) {
         nextPeers[key] = value;
       }
     }
     nextPeers[roomId] = [];
     for (const peer of peers) {
       const targetRoom = peer.room_id || roomId;
-      if (!nextPeers[targetRoom]) nextPeers[targetRoom] = [];
+      if (
+        !isSafeMapKey(targetRoom) ||
+        (targetRoom !== roomId && !targetRoom.startsWith(draftPrefix))
+      ) {
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextPeers, targetRoom)) {
+        nextPeers[targetRoom] = [];
+      }
       // Deduplicate by client_id within each target room
       nextPeers[targetRoom] = nextPeers[targetRoom].filter(
         (existing) => existing.actor.client_id !== peer.actor.client_id
@@ -443,33 +476,53 @@ export function applyRoomSnapshotToMaps<
       nextPeers[targetRoom].push(peer);
     }
 
-    const nextDrafts: Record<string, Record<string, TDraft>> = {};
+    const nextDrafts: Record<string, Record<string, TDraft>> = Object.create(null);
     for (const [key, value] of Object.entries(currentDrafts)) {
-      if (key !== roomId && !key.startsWith(draftPrefix)) {
+      if (isSafeMapKey(key) && key !== roomId && !key.startsWith(draftPrefix)) {
         nextDrafts[key] = value;
       }
     }
     for (const draft of drafts) {
       const targetRoom = draft.room_id || roomId;
-      if (!nextDrafts[targetRoom]) nextDrafts[targetRoom] = {};
+      if (
+        !isSafeMapKey(targetRoom) ||
+        (targetRoom !== roomId && !targetRoom.startsWith(draftPrefix))
+      ) {
+        continue;
+      }
+      const userId = draft.updated_by?.user_id;
+      if (!isSafeMapKey(userId)) continue;
+      if (!Object.prototype.hasOwnProperty.call(nextDrafts, targetRoom)) {
+        nextDrafts[targetRoom] = Object.create(null);
+      }
       if (draft.text) {
-        nextDrafts[targetRoom][draft.updated_by.user_id] = draft;
+        nextDrafts[targetRoom][userId] = draft;
       }
     }
 
     return { nextPeers, nextDrafts };
   }
 
-  const draftMap: Record<string, TDraft> = {};
+  const draftMap: Record<string, TDraft> = Object.create(null);
   for (const d of drafts) {
-    if (d.text) {
-      draftMap[d.updated_by.user_id] = d;
+    const userId = d.updated_by?.user_id;
+    if (d.text && isSafeMapKey(userId)) {
+      draftMap[userId] = d;
     }
   }
-  return {
-    nextPeers: { ...currentPeers, [roomId]: [...peers] },
-    nextDrafts: { ...currentDrafts, [roomId]: draftMap },
-  };
+  const nextPeers: Record<string, TPeer[]> = Object.create(null);
+  for (const [key, value] of Object.entries(currentPeers)) {
+    if (isSafeMapKey(key)) nextPeers[key] = value;
+  }
+  nextPeers[roomId] = [...peers];
+
+  const nextDrafts: Record<string, Record<string, TDraft>> = Object.create(null);
+  for (const [key, value] of Object.entries(currentDrafts)) {
+    if (isSafeMapKey(key)) nextDrafts[key] = value;
+  }
+  nextDrafts[roomId] = draftMap;
+
+  return { nextPeers, nextDrafts };
 }
 
 /**

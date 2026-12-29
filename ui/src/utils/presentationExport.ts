@@ -10,6 +10,8 @@ import {
   buildHtmlSlideSrcdoc,
   escapeHtml,
   getThemeTokens,
+  sanitizeSlideBackground,
+  sanitizeSlideColor,
   stripHtmlToPlainText,
   type PresentationDeck,
   type PresentationSlide,
@@ -994,8 +996,8 @@ export async function exportPresentationToPdf(
 // ============================================================================
 
 function renderStructuredSlideHtml(slide: PresentationSlide, theme: PresentationThemeTokens): string {
-  const accent = slide.accent?.trim() || theme.accent;
-  const bg = slide.background?.trim() || theme.bgGradient;
+  const accent = sanitizeSlideColor(slide.accent) ?? theme.accent;
+  const bg = sanitizeSlideBackground(slide.background) ?? theme.bgGradient;
   const styleAttr = `style="--slide-accent:${escapeHtml(accent)};background:${escapeHtml(bg)};"`;
 
   if (slide.layout === 'title' || slide.layout === 'section') {

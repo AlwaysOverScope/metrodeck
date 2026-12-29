@@ -318,6 +318,368 @@ pub fn endpoint_origin_changed(old_url: Option<&str>, new_url: Option<&str>) -> 
     }
 }
 
+/// Validate a single `conversation_id` path segment (UUID or safe slug) before joining
+/// against transcript, brain, or subagent directories. Rejects empty strings, `.` / `..`,
+/// path separators, NUL/control chars, whitespace, and excessive length.
+pub(crate) fn validate_conversation_id(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() || raw.len() > 160 || raw != raw.trim() {
+        return Err("conversation_id must be 1..=160 non-whitespace characters".into());
+    }
+    if raw == "." || raw == ".." || raw.starts_with('.') || raw.contains("..") {
+        return Err("conversation_id cannot start with '.' or contain '..'".into());
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("conversation_id contains disallowed path or control characters".into());
+    }
+    Ok(raw)
+}
+
+/// Percent-encode a URL query parameter value (RFC 3986 unreserved characters preserved).
+pub(crate) fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Collect daemon control-plane secret env var names, vault tokens, forge tokens, and unrelated
+/// AI provider keys that must be scrubbed from spawned agent subprocesses (RUN-R7-M1).
+pub(crate) fn collect_agent_scrub_env_keys(
+    ambient_keys: &[String],
+    runtime: &metrodeck_protocol::AgentRuntime,
+    preserve_host_env: bool,
+) -> Vec<String> {
+    use metrodeck_protocol::AgentRuntime;
+
+    let mut keys: Vec<String> = vec![
+        "AE_PAIRING_TOKEN".into(),
+        "METRODECK_PAIRING_TOKEN".into(),
+        "MDT_PAIRING_TOKEN".into(),
+        "MDT_HUB_REFRESH_TOKEN".into(),
+        "AE_LOOPBACK_TOKEN".into(),
+        "METRODECK_LOOPBACK_TOKEN".into(),
+        "AE_OIDC_CLIENT_SECRET".into(),
+        "AE_GOOGLE_CLIENT_SECRET".into(),
+        "AE_GITHUB_CLIENT_SECRET".into(),
+        "AE_GITLAB_CLIENT_SECRET".into(),
+        // Vault & secrets-provider credentials should never leak into agent subprocesses
+        "OP_SERVICE_ACCOUNT_TOKEN".into(),
+        "BWS_ACCESS_TOKEN".into(),
+        "BW_SESSION".into(),
+        "VAULT_TOKEN".into(),
+        "INFISICAL_TOKEN".into(),
+        // Forge tokens are injected explicitly via resolved git credentials when authorized
+        "GH_TOKEN".into(),
+        "GITHUB_TOKEN".into(),
+        "GITLAB_TOKEN".into(),
+        "GITLAB_ACCESS_TOKEN".into(),
+    ];
+
+    // Dynamically scrub any daemon-scoped *_CLIENT_SECRET / *_SECRET / *_REFRESH_TOKEN / *_PAIRING_TOKEN
+    for k in ambient_keys {
+        let upper = k.to_ascii_uppercase();
+        let is_daemon_prefix = upper.starts_with("AE_")
+            || upper.starts_with("METRODECK_")
+            || upper.starts_with("MDT_");
+        let is_sensitive_suffix = upper.ends_with("_CLIENT_SECRET")
+            || upper.ends_with("_PAIRING_TOKEN")
+            || upper.ends_with("_REFRESH_TOKEN")
+            || (is_daemon_prefix && upper.ends_with("_SECRET"));
+        if is_daemon_prefix && is_sensitive_suffix && !keys.iter().any(|e| e == k) {
+            keys.push(k.clone());
+        }
+    }
+
+    // Scrub unrelated AI provider keys (or all AI provider keys when not using host-native auth)
+    if !preserve_host_env {
+        for k in [
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            keys.push(k.into());
+        }
+    } else {
+        let unrelated: &[&str] = match runtime {
+            AgentRuntime::Claude => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"],
+            AgentRuntime::Agy => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+            AgentRuntime::Codex => &["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AgentRuntime::Custom(_) => &[
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "OPENAI_API_KEY",
+            ],
+        };
+        for k in unrelated {
+            keys.push((*k).into());
+        }
+    }
+
+    keys
+}
+
+/// Scrub daemon control-plane secrets, vault credentials, forge tokens, and unrelated provider
+/// API keys from a spawned agent `tokio::process::Command` BEFORE applying its isolated env map.
+pub(crate) fn scrub_agent_child_env(
+    cmd: &mut tokio::process::Command,
+    runtime: &metrodeck_protocol::AgentRuntime,
+    preserve_host_env: bool,
+) {
+    let ambient: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    for key in collect_agent_scrub_env_keys(&ambient, runtime, preserve_host_env) {
+        cmd.env_remove(key);
+    }
+}
+
+pub(crate) const PEER_WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub(crate) const PEER_WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub(crate) const PEER_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PEER_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PEER_WS_AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const PEER_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const PEER_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Validate an outbound peer WebSocket HTTP(S) URL, enforce OIDC transport policy (fail closed),
+/// and resolve pinned `SocketAddr`s ONCE so connecting never performs a second DNS lookup
+/// (defeating DNS-rebinding SSRF / OIDC token theft: PR242-R7-C1 & TRM-R8-C1).
+pub(crate) async fn resolve_pinned_peer_ws_addrs(
+    http_url: &str,
+    peer_auth_mode: metrodeck_protocol::InfraAuthMode,
+    configured_auth_mode: metrodeck_protocol::InfraAuthMode,
+    peer_name: &str,
+) -> Result<(reqwest::Url, Vec<SocketAddr>, bool), String> {
+    use metrodeck_protocol::InfraAuthMode;
+
+    let parsed = crate::extensions::validate_outbound_http_url(http_url, &[])
+        .map_err(|e| format!("blocked peer WebSocket URL for '{peer_name}': {e}"))?;
+    let is_tls = parsed.scheme() == "https";
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("peer WebSocket URL for '{peer_name}' is missing a host"))?;
+    let bare_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_tls { 443 } else { 80 });
+    let ssrf_checker = SsrfBlockingResolver::allow_lan();
+
+    let resolve_once = || async {
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            ssrf_checker.check_ip(ip)?;
+            return Ok::<Vec<SocketAddr>, String>(vec![SocketAddr::new(ip, port)]);
+        }
+        let resolved: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((bare_host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| format!("DNS lookup timed out for peer '{peer_name}'"))?
+        .map_err(|e| format!("DNS lookup failed for peer '{peer_name}': {e}"))?
+        .collect();
+        if resolved.is_empty() {
+            return Err(format!("DNS lookup returned no addresses for peer '{peer_name}'"));
+        }
+        for addr in &resolved {
+            ssrf_checker.check_ip(addr.ip())?;
+        }
+        Ok(resolved)
+    };
+
+    if peer_auth_mode == InfraAuthMode::Oidc {
+        if configured_auth_mode != InfraAuthMode::Oidc {
+            return Err(format!(
+                "refusing OIDC peer WebSocket to '{peer_name}' without explicit OIDC configuration"
+            ));
+        }
+        let Some(transport) =
+            crate::peer_federation::resolve_secure_oidc_peer_transport(http_url).await
+        else {
+            return Err(format!(
+                "refusing OIDC peer WebSocket to '{peer_name}' over insecure or unverified transport"
+            ));
+        };
+        match transport {
+            crate::peer_federation::ValidatedOidcTransport::PinnedMesh { addrs, .. } => {
+                if addrs.is_empty() {
+                    return Err(format!(
+                        "pinned mesh transport for peer '{peer_name}' resolved zero addresses"
+                    ));
+                }
+                let mut pinned = Vec::with_capacity(addrs.len());
+                for a in addrs {
+                    ssrf_checker.check_ip(a.ip())?;
+                    pinned.push(SocketAddr::new(a.ip(), port));
+                }
+                Ok((parsed, pinned, is_tls))
+            }
+            crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback => {
+                let addrs = resolve_once().await?;
+                if !is_tls && addrs.iter().any(|a| !a.ip().is_loopback()) {
+                    return Err(format!(
+                        "refusing plaintext OIDC peer WebSocket to '{peer_name}' on non-loopback IP"
+                    ));
+                }
+                Ok((parsed, addrs, is_tls))
+            }
+        }
+    } else {
+        let addrs = resolve_once().await?;
+        Ok((parsed, addrs, is_tls))
+    }
+}
+
+/// Build a `ws://` or `wss://` URL string from a validated `http://` or `https://` `reqwest::Url`.
+fn http_url_to_ws_string(parsed: &reqwest::Url) -> Result<String, String> {
+    let mut ws = parsed.clone();
+    let ws_scheme = match parsed.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        other => return Err(format!("unsupported peer WebSocket scheme '{other}'")),
+    };
+    ws.set_scheme(ws_scheme)
+        .map_err(|_| format!("failed converting peer URL scheme to {ws_scheme}"))?;
+    Ok(ws.into())
+}
+
+/// Shared hardened peer WebSocket connector used by BOTH `vm_terminal.rs` and `tmux.rs`:
+/// - Validates outbound URL via `validate_outbound_http_url` and `SsrfBlockingResolver::allow_lan`
+/// - Resolves `ValidatedOidcTransport` ONCE and fails closed on insecure OIDC transport or missing token
+/// - Dials the pinned `SocketAddr` directly via `tokio::net::TcpStream` under a 10s timeout
+/// - Upgrades via `tokio_tungstenite::client_async_tls_with_config` with bounded `WebSocketConfig`
+pub(crate) async fn connect_hardened_peer_ws(
+    state: &crate::state::AppState,
+    peer: &crate::peer_federation::PeerDaemon,
+    ws_path_and_query: &str,
+    max_message_bytes: usize,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    use metrodeck_protocol::InfraAuthMode;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+    let base = peer.base_url.trim().trim_end_matches('/');
+    let http_url = format!("{base}{ws_path_and_query}");
+
+    let (parsed, pinned_addrs, is_tls) = resolve_pinned_peer_ws_addrs(
+        &http_url,
+        peer.auth_mode,
+        peer.configured_auth_mode,
+        &peer.infra_name,
+    )
+    .await?;
+    let ws_url = http_url_to_ws_string(&parsed)?;
+
+    let mut token = crate::peer_federation::resolve_peer_auth_token(state, peer, false).await;
+    if peer.auth_mode != InfraAuthMode::Disabled && token.is_none() {
+        return Err(format!(
+            "refusing unauthenticated peer WebSocket to '{}' (missing required {:?} credential)",
+            peer.infra_name, peer.auth_mode
+        ));
+    }
+
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(max_message_bytes);
+    ws_config.max_frame_size = Some(max_message_bytes);
+
+    for attempt in 0..2 {
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("invalid peer WebSocket URL: {e}"))?;
+        if let Some(ref tok) = token {
+            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .map_err(|e| format!("invalid peer auth header: {e}"))?;
+            req.headers_mut().insert(AUTHORIZATION, val);
+        }
+
+        let dial_and_upgrade = async {
+            let mut last_tcp_err: Option<String> = None;
+            let mut connected_tcp = None;
+            for addr in &pinned_addrs {
+                match tokio::net::TcpStream::connect(*addr).await {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        connected_tcp = Some(stream);
+                        break;
+                    }
+                    Err(e) => {
+                        last_tcp_err = Some(e.to_string());
+                    }
+                }
+            }
+            let tcp = connected_tcp.ok_or_else(|| {
+                tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    last_tcp_err.unwrap_or_else(|| "no pinned peer address reachable".into()),
+                ))
+            })?;
+            let connector = if is_tls {
+                None
+            } else {
+                Some(tokio_tungstenite::Connector::Plain)
+            };
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_config), connector)
+                .await
+        };
+
+        match tokio::time::timeout(PEER_WS_CONNECT_TIMEOUT, dial_and_upgrade).await {
+            Ok(Ok((stream, _))) => return Ok(stream),
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
+                if resp.status().as_u16() == 401
+                    && attempt == 0
+                    && peer.auth_mode == InfraAuthMode::Oidc =>
+            {
+                let fresh =
+                    crate::peer_federation::resolve_peer_auth_token(state, peer, true).await;
+                if fresh.is_some() && fresh != token {
+                    token = fresh;
+                    continue;
+                }
+                return Err(format!(
+                    "peer '{}' rejected WebSocket auth (401 Unauthorized)",
+                    peer.infra_name
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "failed to connect to peer '{}' WebSocket stream: {e}",
+                    peer.infra_name
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "peer '{}' did not answer WebSocket connect within {}s",
+                    peer.infra_name,
+                    PEER_WS_CONNECT_TIMEOUT.as_secs()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to authenticate WebSocket stream on peer '{}'",
+        peer.infra_name
+    ))
+}
+
 /// Validate a single URL path segment (e.g. GitHub owner, repo name, namespace, mount name).
 /// Rejects path traversal, slashes, query/fragment injection, percent-encoding, and control chars.
 pub fn validate_url_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str, String> {
@@ -1033,5 +1395,175 @@ mod tests {
         let nl_tv = "-rw-r--r-- user/group 10 2026-12-09 10:00 a\n../evil\n";
         let nl_tz = "a\n../evil\n";
         assert!(validate_tar_listing_outputs(nl_tv, nl_tz, 1024).is_err());
+    }
+
+    #[test]
+    fn conversation_id_validation_blocks_path_traversal_and_control_chars() {
+        assert_eq!(
+            validate_conversation_id("0d71055d-83ce-4dca-96f8-60f0a36bfde4").unwrap(),
+            "0d71055d-83ce-4dca-96f8-60f0a36bfde4"
+        );
+        assert_eq!(validate_conversation_id("conv_1.2-abc").unwrap(), "conv_1.2-abc");
+
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            ".hidden",
+            "../etc/passwd",
+            "a/../b",
+            "a/b",
+            r"a\b",
+            "cid\0null",
+            "cid\nnewline",
+            "cid with space",
+            "C:evil",
+            "cid?x=1",
+            "cid#frag",
+            &"a".repeat(161),
+        ] {
+            assert!(
+                validate_conversation_id(bad).is_err(),
+                "must reject unsafe conversation_id '{bad:?}'"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_encode_query_value_blocks_query_param_injection() {
+        assert_eq!(
+            percent_encode_query_value("prj_123-abc"),
+            "prj_123-abc"
+        );
+        assert_eq!(
+            percent_encode_query_value("prj_1&local_only=false#frag"),
+            "prj_1%26local_only%3Dfalse%23frag"
+        );
+        assert_eq!(
+            percent_encode_query_value("prj%26local_only%3Dfalse"),
+            "prj%2526local_only%253Dfalse"
+        );
+    }
+
+    #[test]
+    fn agent_env_scrubbing_always_removes_daemon_secrets_and_unrelated_tokens() {
+        use metrodeck_protocol::AgentRuntime;
+
+        let ambient = vec![
+            "AE_PAIRING_TOKEN".into(),
+            "METRODECK_PAIRING_TOKEN".into(),
+            "MDT_HUB_REFRESH_TOKEN".into(),
+            "AE_CUSTOM_CLIENT_SECRET".into(),
+            "METRODECK_SIGNING_SECRET".into(),
+            "PATH".into(),
+            "HOME".into(),
+        ];
+
+        // host-native Claude: keeps ANTHROPIC_API_KEY, scrubs daemon secrets + forge + Gemini/OpenAI
+        let claude_native = collect_agent_scrub_env_keys(&ambient, &AgentRuntime::Claude, true);
+        assert!(claude_native.iter().any(|k| k == "AE_PAIRING_TOKEN"));
+        assert!(claude_native.iter().any(|k| k == "METRODECK_PAIRING_TOKEN"));
+        assert!(claude_native.iter().any(|k| k == "MDT_HUB_REFRESH_TOKEN"));
+        assert!(claude_native.iter().any(|k| k == "AE_CUSTOM_CLIENT_SECRET"));
+        assert!(claude_native.iter().any(|k| k == "METRODECK_SIGNING_SECRET"));
+        assert!(claude_native.iter().any(|k| k == "GH_TOKEN"));
+        assert!(claude_native.iter().any(|k| k == "OPENAI_API_KEY"));
+        assert!(claude_native.iter().any(|k| k == "GEMINI_API_KEY"));
+        assert!(!claude_native.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+
+        // Isolated Claude: scrubs ANTHROPIC_API_KEY too
+        let claude_iso = collect_agent_scrub_env_keys(&ambient, &AgentRuntime::Claude, false);
+        assert!(claude_iso.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+        assert!(claude_iso.iter().any(|k| k == "AE_PAIRING_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn pinned_peer_ws_connector_blocks_ssrf_and_fails_closed_on_insecure_oidc() {
+        use metrodeck_protocol::InfraAuthMode;
+
+        // Metadata / SSRF / non-http schemes must be blocked regardless of auth mode
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[fd00:ec2::254]/api/v1/terminals/t1/ws",
+            "http://[::ffff:169.254.169.254]:8420/api/v1/terminals/t1/ws",
+            "http://user:pass@127.0.0.1:8420/api/v1/terminals/t1/ws",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                resolve_pinned_peer_ws_addrs(
+                    bad_url,
+                    InfraAuthMode::Disabled,
+                    InfraAuthMode::Disabled,
+                    "test-peer",
+                )
+                .await
+                .is_err(),
+                "must block SSRF/unsafe peer WS URL: {bad_url}"
+            );
+        }
+
+        // Plaintext LAN HTTP peer with OIDC auth MUST fail closed (never fail open to ws://)
+        let err = resolve_pinned_peer_ws_addrs(
+            "http://192.168.1.50:8420/api/v1/terminals/t1/ws",
+            InfraAuthMode::Oidc,
+            InfraAuthMode::Oidc,
+            "lan-oidc-peer",
+        )
+        .await
+        .expect_err("plaintext LAN OIDC peer WS must fail closed");
+        assert!(err.contains("insecure") || err.contains("refusing"), "got: {err}");
+
+        // OIDC mode advertised by peer without explicit local OIDC config MUST fail closed
+        let err = resolve_pinned_peer_ws_addrs(
+            "https://peer.example.com:8420/api/v1/terminals/t1/ws",
+            InfraAuthMode::Oidc,
+            InfraAuthMode::PairingToken,
+            "downgraded-peer",
+        )
+        .await
+        .expect_err("unconfigured OIDC peer WS must fail closed");
+        assert!(err.contains("explicit OIDC"), "got: {err}");
+
+        // Loopback disabled peer succeeds and pins exact SocketAddr
+        let (_, addrs, is_tls) = resolve_pinned_peer_ws_addrs(
+            "http://127.0.0.1:8429/api/v1/terminals/t1/ws",
+            InfraAuthMode::Disabled,
+            InfraAuthMode::Disabled,
+            "local-peer",
+        )
+        .await
+        .expect("loopback disabled peer WS should resolve");
+        assert!(!is_tls);
+        assert_eq!(addrs, vec!["127.0.0.1:8429".parse::<SocketAddr>().unwrap()]);
+
+        // connect_hardened_peer_ws must fail closed when OIDC or PairingToken peer has no credential
+        let tmp = std::env::temp_dir().join(format!("mdt-ws-failclosed-{}", uuid::Uuid::new_v4()));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let oidc_peer = crate::peer_federation::PeerDaemon {
+            infra_id: "peer-oidc-no-tok".into(),
+            infra_name: "peer-oidc-no-tok".into(),
+            base_url: "http://127.0.0.1:8429".into(),
+            hosts: vec![],
+            auth_mode: InfraAuthMode::Oidc,
+            configured_auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: None,
+        };
+        let res = connect_hardened_peer_ws(
+            &state,
+            &oidc_peer,
+            "/api/v1/terminals/t1/ws?cols=80&rows=24",
+            PEER_WS_MAX_MESSAGE_BYTES,
+        )
+        .await;
+        assert!(res.is_err(), "OIDC peer WS without credential must fail closed");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

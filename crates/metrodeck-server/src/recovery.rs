@@ -464,9 +464,7 @@ pub fn claude_transcript_path(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
-        return None;
-    }
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     let projects = claude_dir.join("projects");
     let file = format!("{conv_id}.jsonl");
     if let Some(dir) = cwd {
@@ -621,9 +619,9 @@ fn any_claude_transcript_in_cwd(claude_dir: &Path, cwd: Option<&Path>) -> bool {
 
 /// Check if an AGY conversation exists inside an isolated `HOME`.
 pub fn agy_conversation_exists(home: &Path, conv_id: &str) -> bool {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
         return false;
-    }
+    };
     let base = home.join(".gemini").join("antigravity-cli");
     base.join("conversations")
         .join(format!("{conv_id}.db"))
@@ -672,18 +670,31 @@ pub async fn discover_agy_conversation_id_from_tmux(
     isolated_home: &Path,
     current: Option<&str>,
 ) -> Option<String> {
-    let out = crate::tmux::tmux_command()
-        .args(["list-panes", "-t", &format!("={sess_name}"), "-F", "#{pane_pid}"])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut root_pids: Vec<u32> = Vec::new();
+    if crate::pty_backend::is_pty_enabled_or_running() {
+        if let Some(info) = crate::pty_backend::PtyPool::global()
+            .session_info(sess_name)
+            .await
+        {
+            if let Some(pid) = info.pid.filter(|p| *p > 0) {
+                root_pids.push(pid);
+            }
+        }
     }
-    let root_pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .collect();
+    if root_pids.is_empty() {
+        let out = crate::tmux::tmux_command()
+            .args(["list-panes", "-t", &format!("={sess_name}"), "-F", "#{pane_pid}"])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        root_pids = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .collect();
+    }
     if root_pids.is_empty() {
         return None;
     }
@@ -724,7 +735,9 @@ pub async fn discover_agy_conversation_id_from_tmux(
             } else {
                 None
             };
-            if let Some(cid) = id.filter(|s| !s.is_empty()) {
+            if let Some(cid) = id
+                .and_then(|s| crate::net_security::validate_conversation_id(s).ok())
+            {
                 open.push((fd_num, cid.to_string()));
             }
         }
@@ -794,6 +807,7 @@ fn ensure_claude_transcript_in_profile(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     if let Some(existing) = claude_transcript_path(target_claude_dir, cwd, conv_id) {
         return Some(existing);
     }
@@ -842,6 +856,9 @@ fn ensure_agy_conversation_in_profile(
     target_home: &Path,
     conv_id: &str,
 ) -> bool {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
+        return false;
+    };
     if agy_conversation_exists(target_home, conv_id) {
         return true;
     }
@@ -1472,9 +1489,38 @@ fn auto_recover_enabled() -> bool {
 // Background Supervisor: Live Metadata Harvester + Auto-Recovery + Idle Reaper
 // -----------------------------------------------------------------------------
 
+/// Extract the effective binary basename from a `metrodeck-pty` argv (skipping `env -u VAR`).
+fn pty_argv_effective_command(argv: &[String]) -> String {
+    let mut i = 0;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        let base = std::path::Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok);
+        if i == 0 && base == "env" {
+            i += 1;
+            continue;
+        }
+        if tok == "-u" || tok == "--unset" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.contains('=') {
+            i += 1;
+            continue;
+        }
+        return base.to_string();
+    }
+    argv.first()
+        .and_then(|s| std::path::Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
     let mut map = HashMap::new();
-    let Ok(out) = crate::tmux::tmux_command()
+    if let Ok(out) = crate::tmux::tmux_command()
         .args([
             "list-panes",
             "-a",
@@ -1483,47 +1529,72 @@ pub async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
         ])
         .output()
         .await
-    else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut parts = line.split('\t');
-        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        // Keep the primary (first) pane per session so extra background panes never mask it.
-        if map.contains_key(name) {
-            continue;
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split('\t');
+                let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // Keep the primary (first) pane per session so extra background panes never mask it.
+                if map.contains_key(name) {
+                    continue;
+                }
+                let attached = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let activity_secs = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let pane_dead = parts.next().map(str::trim) == Some("1");
+                let pane_pid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let current_command = parts.next().map(str::trim).unwrap_or("").to_string();
+                map.insert(
+                    name.to_string(),
+                    LivePaneSnapshot {
+                        attached,
+                        activity_secs,
+                        pane_dead,
+                        pane_pid,
+                        current_command,
+                        is_unauth_shell: false,
+                    },
+                );
+            }
         }
-        let attached = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let activity_secs = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let pane_dead = parts.next().map(str::trim) == Some("1");
-        let pane_pid = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let current_command = parts.next().map(str::trim).unwrap_or("").to_string();
-        map.insert(
-            name.to_string(),
-            LivePaneSnapshot {
-                attached,
-                activity_secs,
-                pane_dead,
-                pane_pid,
-                current_command,
-                is_unauth_shell: false,
-            },
-        );
     }
+
+    // Merge live sessions hosted in `metrodeck-pty` (taking precedence over any legacy tmux
+    // session of the same name during cutover).
+    if crate::pty_backend::is_pty_enabled_or_running() {
+        if let Ok(pty_sessions) = crate::pty_backend::PtyPool::global().list_sessions().await {
+            for s in pty_sessions {
+                let activity_secs = s
+                    .last_output_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.timestamp().max(0) as u64)
+                    .unwrap_or_else(now_secs);
+                map.insert(
+                    s.id.clone(),
+                    LivePaneSnapshot {
+                        attached: s.attached_clients as u32,
+                        activity_secs,
+                        pane_dead: !s.alive,
+                        pane_pid: s.pid.unwrap_or(0),
+                        current_command: pty_argv_effective_command(&s.argv),
+                        is_unauth_shell: false,
+                    },
+                );
+            }
+        }
+    }
+
     map
 }
 
@@ -1823,10 +1894,12 @@ async fn reap_stray_tmux_pane_for_acp_session(
         tmux_session = %sess_name,
         "reaping stray tmux pane duplicating a live ACP session on the same conversation id"
     );
-    let _ = crate::tmux::tmux_command()
-        .args(["kill-session", "-t", &format!("={sess_name}")])
-        .output()
-        .await;
+    let _ = crate::tmux::kill_session_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await;
     let _ = state.store.append_event(
         "agent.stray_tmux_pane_reaped",
         Some(spec.entity_id.clone()),
@@ -2015,10 +2088,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     );
                     if kill_existing_pane {
                         invalidate_tmux_conv_env_cache(&sess_name);
-                        let _ = crate::tmux::tmux_command()
-                            .args(["kill-session", "-t", &format!("={sess_name}")])
-                            .output()
-                            .await;
+                        let _ = crate::tmux::kill_session_for(
+                            &sess_name,
+                            spec.execution_target,
+                            spec.execution_distro.as_deref(),
+                        )
+                        .await;
                     }
                     match crate::tmux::ensure_tmux_session_detailed(state, &spec.entity_id).await {
                         Ok(res) => {
@@ -2158,12 +2233,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
             let spec_updated = spec.updated_at.timestamp().max(0) as u64;
             let last_seen = live.activity_secs.max(spec_updated);
             if last_seen > 0 && now.saturating_sub(last_seen) >= reap_secs {
-                let kill_ok = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &format!("={sess_name}")])
-                    .output()
-                    .await
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let kill_ok = crate::tmux::kill_session_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await;
                 if kill_ok {
                     invalidate_tmux_conv_env_cache(&sess_name);
                     tracing::info!(
@@ -2478,12 +2553,11 @@ pub async fn api_tmux_recover_one(
         // Harvest latest conversation_id & mode BEFORE killing so rebuild preserves everything.
         harvest_live_session(&state, &spec, &sess_name).await;
         crate::tmux::mark_tmux_session_unconfigured(&sess_name);
-        let _ = crate::tmux::tmux_command_for(
+        let _ = crate::tmux::kill_session_for(
+            &sess_name,
             spec.execution_target,
             spec.execution_distro.as_deref(),
         )
-        .args(["kill-session", "-t", &format!("={sess_name}")])
-        .output()
         .await;
     }
 
@@ -2608,12 +2682,11 @@ pub async fn api_reconnect_agent_mcp(
     let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
     harvest_live_session(&state, &spec, &sess_name).await;
     crate::tmux::mark_tmux_session_unconfigured(&sess_name);
-    let _ = crate::tmux::tmux_command_for(
+    let _ = crate::tmux::kill_session_for(
+        &sess_name,
         spec.execution_target,
         spec.execution_distro.as_deref(),
     )
-    .args(["kill-session", "-t", &format!("={sess_name}")])
-    .output()
     .await;
 
     match crate::tmux::ensure_tmux_session_detailed(&state, &id).await {
@@ -2683,12 +2756,11 @@ pub async fn api_tmux_recover_all(
         reset_crash_tracker(&spec.entity_id);
         if matches!(health, PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell) {
             crate::tmux::mark_tmux_session_unconfigured(&sess_name);
-            let _ = crate::tmux::tmux_command_for(
+            let _ = crate::tmux::kill_session_for(
+                &sess_name,
                 spec.execution_target,
                 spec.execution_distro.as_deref(),
             )
-            .args(["kill-session", "-t", &format!("={sess_name}")])
-            .output()
             .await;
         }
         match crate::tmux::ensure_tmux_session_detailed(&state, &spec.entity_id).await {
@@ -3561,6 +3633,7 @@ mod tests {
             hosts: vec!["127.0.0.1".into()],
             auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
             configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
         };
         crate::peer_federation::record_remote_session_route(&remote_id, &peer);
 
@@ -3777,5 +3850,19 @@ for raw in sys.stdin:
             Some(&pane),
             Some(1_700_000_100)
         ));
+    }
+
+    #[test]
+    fn recovery_rejects_path_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-recovery-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for bad in ["", ".", "..", "../secret", r"..\secret", "a/b", "cid\0x"] {
+            assert!(claude_transcript_path(&tmp, None, bad).is_none());
+            assert!(!agy_conversation_exists(&tmp, bad));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

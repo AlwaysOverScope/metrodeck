@@ -194,6 +194,50 @@ function isPrivateOrMeshHttpHost(host: string): boolean {
   return false;
 }
 
+function isMeshVpnOrLoopbackHttpHost(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!clean) return false;
+  if (isCloudMetadataHost(clean)) return false;
+  if (clean === 'localhost' || clean.endsWith('.localhost') || clean === '127.0.0.1' || clean === '::1') {
+    return true;
+  }
+  if (
+    clean.endsWith('.ts.net') ||
+    clean.endsWith('.netbird.cloud') ||
+    clean.endsWith('.netbird.selfhosted')
+  ) {
+    return true;
+  }
+  const ipv4 = parseIpv4Octets(clean);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / NetBird WireGuard
+    return false;
+  }
+  if (clean.startsWith('fd7a:115c:a1e0:')) return true;
+  return false;
+}
+
+/**
+ * Stricter credential-safety check for unverified probes & automatic OIDC transmission:
+ * allows ONLY `https://` (non-metadata), loopback `http://`, or WireGuard-encrypted mesh VPN
+ * `http://` (Tailscale / NetBird) — NEVER plaintext RFC1918 LAN `http://`.
+ */
+export function isEncryptedOrMeshEndpoint(url: string): boolean {
+  const raw = url.trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (isCloudMetadataHost(parsed.hostname)) return false;
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol !== 'http:') return false;
+    return isMeshVpnOrLoopbackHttpHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Returns true when an endpoint is safe to receive a `Bearer` token:
  * - Any `https://` endpoint (TLS-encrypted), except cloud metadata IPs
@@ -373,7 +417,9 @@ async function probeSingleEndpoint(
   }
   const publicHeaders: Record<string, string> = { Accept: 'application/json' };
   const authHeaders: Record<string, string> = { Accept: 'application/json' };
-  if (bearerToken?.trim() && isSafeBearerEndpoint(base)) {
+  // Never send Authorization: Bearer to plaintext RFC1918 LAN http:// on an unverified
+  // /infra/v1/info fallback probe — only attach Bearer on HTTPS, loopback, or WireGuard mesh VPN.
+  if (bearerToken?.trim() && isEncryptedOrMeshEndpoint(base)) {
     authHeaders.Authorization = `Bearer ${bearerToken.trim()}`;
   }
 
@@ -685,12 +731,8 @@ function classifyEndpointKind(url: string): InfraEndpointKind {
   if (isLocalhostUrl(url)) return 'localhost';
   try {
     const parsed = new URL(url.includes('://') ? url : `http://${url}`);
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      host.endsWith('.netbird.cloud') ||
-      host.endsWith('.netbird.selfhosted') ||
-      host.includes('.netbird.')
-    ) {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (host.endsWith('.netbird.cloud') || host.endsWith('.netbird.selfhosted')) {
       return 'netbird';
     }
     if (
@@ -703,9 +745,6 @@ function classifyEndpointKind(url: string): InfraEndpointKind {
     if (parsed.protocol === 'https:') return 'public';
     return 'lan';
   } catch {
-    if (url.includes('.netbird.')) return 'netbird';
-    if (url.includes('.ts.net')) return 'tailscale';
-    if (url.startsWith('https://')) return 'public';
     return 'lan';
   }
 }

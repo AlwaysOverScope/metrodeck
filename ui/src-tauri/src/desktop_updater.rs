@@ -571,7 +571,7 @@ fn verify_staged_installer_signature(path: &Path) -> Result<(), String> {
             .unwrap_or(false);
         if running_in_app_bundle {
             let status = Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
+                .args(["--verify", "--deep", "--strict", "--"])
                 .arg(path)
                 .status()
                 .map_err(|e| format!("Failed running macOS codesign verification: {e}"))?;
@@ -581,6 +581,26 @@ fn verify_staged_installer_signature(path: &Path) -> Result<(), String> {
                     "macOS codesign verification failed for {}; refusing to open unverified installer",
                     path.display()
                 ));
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let info = Command::new("/usr/bin/codesign")
+                    .args(["-dv", "--verbose=2", "--"])
+                    .arg(path)
+                    .output()
+                    .map_err(|e| format!("Failed inspecting macOS codesign authority: {e}"))?;
+                let stderr = String::from_utf8_lossy(&info.stderr);
+                let has_dev_id = info.status.success()
+                    && stderr
+                        .lines()
+                        .any(|line| line.trim().starts_with("Authority=Developer ID Application:"));
+                if !has_dev_id {
+                    let _ = fs::remove_file(path);
+                    return Err(format!(
+                        "macOS installer {} is not signed with an Apple Developer ID Application certificate; refusing to open unverified installer",
+                        path.display()
+                    ));
+                }
             }
         }
         return Ok(());
@@ -1047,7 +1067,8 @@ pub async fn apply_desktop_app_update(
                 }
                 Err(reason) => reason,
             };
-            Command::new("open")
+            Command::new("/usr/bin/open")
+                .arg("--")
                 .arg(&final_path)
                 .spawn()
                 .map_err(|e| format!("Verified v{ver} DMG at {}, but failed to open it: {e}", final_path.display()))?;
@@ -1066,7 +1087,12 @@ pub async fn apply_desktop_app_update(
 
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
-            let _ = Command::new("xdg-open").arg(&staging_dir).spawn();
+            let xdg_open = if Path::new("/usr/bin/xdg-open").is_file() {
+                Path::new("/usr/bin/xdg-open")
+            } else {
+                Path::new("xdg-open")
+            };
+            let _ = Command::new(xdg_open).arg("--").arg(&staging_dir).spawn();
             let _ = app;
             Ok(DesktopAppApplyResult {
                 ok: true,

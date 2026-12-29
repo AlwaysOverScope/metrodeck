@@ -15,8 +15,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use metrodeck_protocol::{
-    AgentRuntime, CreateAgentCapsuleRequest, DispatchSubagentPoolRequest, EntityStatus,
-    PromptAgentRequest, RegisterSubagentPoolRequest, RestoreAgentCapsuleRequest,
+    AgentRuntime, AgentSecurityProfile, CreateAgentCapsuleRequest, DispatchSubagentPoolRequest,
+    EntityStatus, PromptAgentRequest, RegisterSubagentPoolRequest, RestoreAgentCapsuleRequest,
     SaveSubagentPoolNotesRequest, SpawnAgentRequest, SubagentPoolDispatchRecord,
     SubagentPoolMember, SubagentPoolState, SubagentResidencyMode, SubagentResumeMode,
     SubagentWorkspaceMode, UpdateSubagentPoolRequest, WorktreeMode,
@@ -25,12 +25,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::capsules::{capture_agent_capsule, restore_agent_capsule};
+use crate::capsules::{capture_agent_capsule, is_privileged_role, restore_agent_capsule};
 use crate::infra_registry::get_or_create_local_machine_infra_id;
 use crate::state::AppState;
 
 const MAX_RECENT_DISPATCHES: usize = 20;
 const POOL_SUPERVISOR_INTERVAL_SECS: u64 = 30;
+pub const MAX_SUBAGENT_POOL_PER_PROJECT: usize = 16;
+pub const MAX_SUBAGENT_POOL_GLOBAL: usize = 64;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 
@@ -305,6 +307,27 @@ pub async fn register_subagent_pool_member(
     state: &AppState,
     req: RegisterSubagentPoolRequest,
 ) -> Result<SubagentPoolMember, String> {
+    register_subagent_pool_member_inner(state, req, false, None).await
+}
+
+/// Hardened registration entrypoint for MCP / non-operator callers:
+/// - Rejects custom runtimes, privileged roles (`admin`, `global_orchestrator`, `orchestrator`,
+///   `coordinator`, `root`, `superuser`), `AgentSecurityProfile::Spicy`, and `AlwaysWarm`.
+/// - Caps autonomy at the caller's own session security profile (never escalating `Isolated` -> `Guarded`).
+pub async fn register_subagent_pool_member_from_mcp(
+    state: &AppState,
+    req: RegisterSubagentPoolRequest,
+    caller_profile: Option<AgentSecurityProfile>,
+) -> Result<SubagentPoolMember, String> {
+    register_subagent_pool_member_inner(state, req, true, caller_profile).await
+}
+
+async fn register_subagent_pool_member_inner(
+    state: &AppState,
+    mut req: RegisterSubagentPoolRequest,
+    from_mcp: bool,
+    caller_profile: Option<AgentSecurityProfile>,
+) -> Result<SubagentPoolMember, String> {
     let name = req.name.trim();
     if name.is_empty() {
         return Err("subagent pool name is required".into());
@@ -314,10 +337,65 @@ pub async fn register_subagent_pool_member(
     } else {
         req.role.trim().to_string()
     };
+
+    if from_mcp {
+        if matches!(req.runtime, AgentRuntime::Custom(_)) {
+            return Err("custom runtimes are not permitted via MCP subagent_pool_register".into());
+        }
+        if is_privileged_role(&role) {
+            return Err(format!(
+                "permission denied: privileged role '{role}' cannot be registered via MCP subagent_pool_register"
+            ));
+        }
+        if req.security_profile == AgentSecurityProfile::Spicy {
+            return Err(
+                "permission denied: security_profile 'spicy' (YOLO) is not permitted via MCP subagent_pool_register"
+                    .into(),
+            );
+        }
+        if caller_profile == Some(AgentSecurityProfile::Isolated)
+            && req.security_profile != AgentSecurityProfile::Isolated
+        {
+            req.security_profile = AgentSecurityProfile::Isolated;
+        }
+        if req.residency_mode == SubagentResidencyMode::AlwaysWarm {
+            return Err(
+                "permission denied: residency_mode 'always_warm' is not permitted via MCP subagent_pool_register; use 'warm_ttl' or 'on_demand'"
+                    .into(),
+            );
+        }
+    }
+
     let pool_id = match req.pool_id.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(custom) => sanitize_pool_id(custom)?,
         None => sanitize_pool_id(&format!("pool-{}-{}", name, &Uuid::new_v4().simple().to_string()[..6]))?,
     };
+
+    let target_project_id = req.project_id.clone().filter(|s| !s.trim().is_empty());
+    let existing = state.store.get_subagent_pool_member(&pool_id).ok();
+    if existing.is_none() {
+        let all_members = state
+            .store
+            .list_subagent_pool_members(None)
+            .map_err(|e| format!("list subagent pool members: {e}"))?;
+        if all_members.len() >= MAX_SUBAGENT_POOL_GLOBAL {
+            return Err(format!(
+                "subagent pool global capacity limit reached (max {MAX_SUBAGENT_POOL_GLOBAL} members)"
+            ));
+        }
+        if let Some(ref pid) = target_project_id {
+            let proj_count = all_members
+                .iter()
+                .filter(|m| m.project_id.as_deref() == Some(pid.as_str()))
+                .count();
+            if proj_count >= MAX_SUBAGENT_POOL_PER_PROJECT {
+                return Err(format!(
+                    "subagent pool per-project capacity limit reached for project '{pid}' (max {MAX_SUBAGENT_POOL_PER_PROJECT} members)"
+                ));
+            }
+        }
+    }
+
     let scratch_dir = subagent_scratch_work_dir(state, &pool_id)?;
     let _ = std::fs::create_dir_all(&scratch_dir);
 
@@ -444,13 +522,21 @@ pub async fn dispatch_subagent_pool_member(
         cleared_entries = clear_scratch_dir_in_place(&scratch_root, &scratch_work)?;
     }
 
-    let target_project_id = req
+    let req_project_id = req
         .project_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| member.project_id.clone());
+        .map(str::to_string);
+    if let (Some(member_pid), Some(req_pid)) = (member.project_id.as_deref(), req_project_id.as_deref()) {
+        if member_pid != req_pid {
+            return Err(format!(
+                "cross-project dispatch denied: pool member '{}' belongs to project '{}' and cannot dispatch to '{}'",
+                member.pool_id, member_pid, req_pid
+            ));
+        }
+    }
+    let target_project_id = req_project_id.or_else(|| member.project_id.clone());
 
     let target_cwd: PathBuf = match req.workspace_mode {
         SubagentWorkspaceMode::CleanScratch => scratch_work.clone(),
@@ -473,8 +559,19 @@ pub async fn dispatch_subagent_pool_member(
         || member.state == SubagentPoolState::Busy
     {
         if let Some(aid) = member.active_agent_id.clone() {
-            reused_warm = true;
-            aid
+            // Never reuse a warm session whose bound project_id differs from this dispatch's project_id.
+            let project_matches = state
+                .store
+                .get_agent_session(&aid)
+                .ok()
+                .map(|s| s.project_id == target_project_id)
+                .unwrap_or(false);
+            if project_matches {
+                reused_warm = true;
+                aid
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         }
@@ -1187,6 +1284,217 @@ mod tests {
         let outside = tmp.join("outside-dir");
         std::fs::create_dir_all(&outside).unwrap();
         assert!(clear_scratch_dir_in_place(&root, &outside).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn make_reg_req(name: &str, role: &str, project_id: Option<&str>) -> RegisterSubagentPoolRequest {
+        RegisterSubagentPoolRequest {
+            pool_id: None,
+            name: name.into(),
+            role: role.into(),
+            description: String::new(),
+            capabilities: vec![],
+            runtime: AgentRuntime::Claude,
+            transport: AgentTransport::Tmux,
+            security_profile: AgentSecurityProfile::Guarded,
+            model: None,
+            effort: None,
+            project_id: project_id.map(String::from),
+            infra_id: None,
+            integration_id: None,
+            mcp_ids: vec![],
+            residency_mode: SubagentResidencyMode::WarmTtl,
+            warm_ttl_secs: 900,
+            auto_clear_scratch: true,
+            cold_resume_turn_threshold: 40,
+            initial_handoff_notes: None,
+            seed_from_agent_id: None,
+            seed_from_capsule_id: None,
+        }
+    }
+
+    fn make_dispatch_req(prompt: &str, project_id: Option<&str>) -> DispatchSubagentPoolRequest {
+        DispatchSubagentPoolRequest {
+            prompt: prompt.into(),
+            requested_by_agent_id: None,
+            project_id: project_id.map(String::from),
+            resume_mode: SubagentResumeMode::Auto,
+            workspace_mode: SubagentWorkspaceMode::CleanScratch,
+            clear_scratch_before_dispatch: None,
+            delivery_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cap_r8_c3_m3_pool_registration_caps_and_mcp_restrictions() {
+        let tmp = std::env::temp_dir().join(format!("mdt-pool-r8-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. MCP registration rejects privileged roles
+        for bad_role in [
+            "admin",
+            "global_orchestrator",
+            "global-orchestrator",
+            "orchestrator",
+            "coordinator",
+            "root",
+            "superuser",
+            "ADMIN",
+        ] {
+            let res = register_subagent_pool_member_from_mcp(
+                &state,
+                make_reg_req("Escalator", bad_role, Some("proj_1")),
+                Some(AgentSecurityProfile::Guarded),
+            )
+            .await;
+            assert!(res.is_err(), "MCP must reject privileged role {bad_role}");
+        }
+
+        // 2. MCP registration rejects Spicy and AlwaysWarm
+        let mut spicy_req = make_reg_req("SpicyOne", "specialist", Some("proj_1"));
+        spicy_req.security_profile = AgentSecurityProfile::Spicy;
+        assert!(register_subagent_pool_member_from_mcp(
+            &state,
+            spicy_req,
+            Some(AgentSecurityProfile::Guarded),
+        )
+        .await
+        .is_err());
+
+        let mut warm_req = make_reg_req("WarmHog", "specialist", Some("proj_1"));
+        warm_req.residency_mode = SubagentResidencyMode::AlwaysWarm;
+        assert!(register_subagent_pool_member_from_mcp(
+            &state,
+            warm_req,
+            Some(AgentSecurityProfile::Guarded),
+        )
+        .await
+        .is_err());
+
+        // 3. Isolated MCP caller requesting Guarded is capped down to Isolated
+        let mut iso_req = make_reg_req("CappedWorker", "specialist", Some("proj_iso"));
+        iso_req.residency_mode = SubagentResidencyMode::OnDemand;
+        let capped = register_subagent_pool_member_from_mcp(
+            &state,
+            iso_req,
+            Some(AgentSecurityProfile::Isolated),
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped.security_profile, AgentSecurityProfile::Isolated);
+
+        // 4. Operator HTTP path still allows AlwaysWarm
+        let mut op_req = make_reg_req("OperatorWarm", "specialist", Some("proj_op"));
+        op_req.residency_mode = SubagentResidencyMode::AlwaysWarm;
+        let op_warm = register_subagent_pool_member(&state, op_req).await.unwrap();
+        assert_eq!(op_warm.residency_mode, SubagentResidencyMode::AlwaysWarm);
+
+        // 5. Per-project cap (MAX_SUBAGENT_POOL_PER_PROJECT = 16) enforced
+        for i in 0..MAX_SUBAGENT_POOL_PER_PROJECT {
+            register_subagent_pool_member(
+                &state,
+                make_reg_req(&format!("Spec {i}"), "specialist", Some("proj_cap")),
+            )
+            .await
+            .unwrap();
+        }
+        let over_proj = register_subagent_pool_member(
+            &state,
+            make_reg_req("Spec Overflow", "specialist", Some("proj_cap")),
+        )
+        .await;
+        assert!(over_proj.is_err(), "17th member in same project must fail");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cap_r8_h2_dispatch_rejects_cross_project_and_never_reuses_other_project_warm_session() {
+        let tmp = std::env::temp_dir().join(format!("mdt-pool-h2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Project-scoped member refuses dispatch to another project
+        let mut pa_req = make_reg_req("Proj A Spec", "specialist", Some("proj_a"));
+        pa_req.pool_id = Some("pool-proj-a".into());
+        let m = register_subagent_pool_member(&state, pa_req).await.unwrap();
+        let cross = dispatch_subagent_pool_member(
+            &state,
+            &m.pool_id,
+            make_dispatch_req("steal proj_b", Some("proj_b")),
+        )
+        .await;
+        assert!(cross.is_err());
+
+        // 2. Global member with a warm session in proj_a must NOT reuse that warm session for proj_b
+        let now = Utc::now();
+        let warm_aid = "agt_warm_proj_a";
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: warm_aid.into(),
+                name: "Global Warm".into(),
+                runtime: AgentRuntime::Claude,
+                transport: AgentTransport::Tmux,
+                role: "specialist".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_wa".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj_a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some(warm_aid.into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+        let mut g_req = make_reg_req("Global Spec", "specialist", None);
+        g_req.pool_id = Some("pool-global".into());
+        let mut global_m = register_subagent_pool_member(&state, g_req).await.unwrap();
+        global_m.active_agent_id = Some(warm_aid.into());
+        global_m.state = SubagentPoolState::WarmIdle;
+        state.store.upsert_subagent_pool_member(&global_m).unwrap();
+
+        let res = dispatch_subagent_pool_member(
+            &state,
+            &global_m.pool_id,
+            make_dispatch_req("work on proj_b", Some("proj_b")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["reused_warm"], false, "must NOT reuse proj_a warm session for proj_b");
+        assert_ne!(res["agent_id"].as_str(), Some(warm_aid));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
