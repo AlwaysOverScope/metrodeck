@@ -204,6 +204,10 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim'). The host container daemon pulls the image automatically before starting the isolated container, even when container network egress is disabled (--network=none)."
                     },
+                    "cleanup_image": {
+                        "type": "boolean",
+                        "description": "When true with container isolation and an explicit container_image, remove that container image from the host after the job finishes (without --force so active jobs are unaffected) to avoid polluting test hosts."
+                    },
                     "timeout_secs": {
                         "type": "integer",
                         "description": "Max execution timeout in seconds (5..=3600, default 600)."
@@ -281,7 +285,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_container_engine",
-            "description": "Inspect, provision, start, stop, or tear down a MetroDeck-managed container engine (e.g. Colima + Docker on macOS) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' is read-only; 'setup', 'start', 'stop', and 'teardown' require operator approval via operator_fleet_request_access(access_tier='container_engine_setup', infra_id=..., reason=...).",
+            "description": "Inspect, provision, start, stop, tear down, or clean up cached images on a MetroDeck-managed container engine (Docker Desktop, WSL 2 Docker, Colima, Podman) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' and 'list_images' are read-only; 'remove_image' (alias 'delete_image') and 'prune_images' work with either 'isolated_build' or 'container_engine_setup' access so test jobs can clean up images they pulled; 'setup', 'start', 'stop', and 'teardown' require 'container_engine_setup' access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,8 +295,12 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "action": {
                         "type": "string",
-                        "enum": ["status", "setup", "start", "stop", "teardown"],
-                        "description": "Action to perform (default 'status'). 'setup' installs docker & colima via Homebrew on macOS (outside sandbox-exec) if missing and starts the 'metrodeck' Colima VM."
+                        "enum": ["status", "setup", "start", "stop", "teardown", "list_images", "remove_image", "prune_images"],
+                        "description": "Action to perform (default 'status'). Use 'list_images' to inspect cached images, 'remove_image' (with 'image') to delete a specific OCI image without --force, or 'prune_images' to remove dangling/untagged image layers."
+                    },
+                    "image": {
+                        "type": "string",
+                        "description": "Target OCI container image name/tag/digest to delete when action='remove_image' (e.g. 'rust:1.85-slim')."
                     },
                     "cpus": {
                         "type": "integer",
@@ -5600,6 +5608,10 @@ async fn execute_mcp_tool_direct(
                 .get("container_image")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let cleanup_image = args
+                .get("cleanup_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
             let max_cpus = args.get("max_cpus").and_then(|v| v.as_f64());
             let max_memory_mb = args.get("max_memory_mb").and_then(|v| v.as_u64());
@@ -5655,6 +5667,7 @@ async fn execute_mcp_tool_direct(
                 sync_archive_path,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image,
             };
             if sync_dry_run {
                 if let Err((status, err)) =
@@ -5789,9 +5802,14 @@ async fn execute_mcp_tool_direct(
                 "start" => metrodeck_protocol::ContainerEngineAction::Start,
                 "stop" => metrodeck_protocol::ContainerEngineAction::Stop,
                 "teardown" => metrodeck_protocol::ContainerEngineAction::Teardown,
+                "list_images" => metrodeck_protocol::ContainerEngineAction::ListImages,
+                "remove_image" | "delete_image" => {
+                    metrodeck_protocol::ContainerEngineAction::RemoveImage
+                }
+                "prune_images" => metrodeck_protocol::ContainerEngineAction::PruneImages,
                 other => {
                     return mcp_tool_err(format!(
-                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown'"
+                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown', 'list_images', 'remove_image', 'prune_images'"
                     ));
                 }
             };
@@ -5809,6 +5827,12 @@ async fn execute_mcp_tool_direct(
                     .map(|n| n as u32),
                 profile: args
                     .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                image: args
+                    .get("image")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
