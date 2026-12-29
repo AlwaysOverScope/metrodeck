@@ -3761,6 +3761,50 @@ impl Store {
         Ok(())
     }
 
+    /// Insert a new agent capsule only if `capsule_id` does not already exist.
+    /// Returns `Ok(true)` if inserted, `Ok(false)` if a capsule with the same ID already exists.
+    pub fn insert_agent_capsule_if_absent(
+        &self,
+        manifest: &metrodeck_protocol::AgentCapsuleManifest,
+        payload_blob: &[u8],
+    ) -> StoreResult<bool> {
+        let now = Utc::now().to_rfc3339();
+        let kind_s = serde_json::to_string(&manifest.kind)?;
+        let runtime_s = serde_json::to_string(&manifest.session.runtime)?;
+        let manifest_json = serde_json::to_string(manifest)?;
+        let replication_json = serde_json::to_string(&manifest.replication)?;
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "INSERT OR IGNORE INTO agent_capsules (
+                capsule_id, kind, pool_id, source_agent_id, project_id, label,
+                runtime, security_profile, harness_version, adapter_id, adapter_version,
+                payload_sha256, size_bytes, manifest_json, payload_blob, replication_json,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                manifest.capsule_id,
+                kind_s,
+                manifest.pool_id,
+                manifest.session.source_agent_id,
+                manifest.session.project_id,
+                manifest.label,
+                runtime_s,
+                manifest.session.security_profile.as_str(),
+                manifest.harness.harness_version,
+                manifest.harness.adapter_id,
+                manifest.harness.adapter_version as i64,
+                manifest.payload_sha256,
+                payload_blob.len() as i64,
+                manifest_json,
+                payload_blob,
+                replication_json,
+                manifest.created_at.to_rfc3339(),
+                now,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
     pub fn get_agent_capsule_manifest(
         &self,
         capsule_id: &str,
