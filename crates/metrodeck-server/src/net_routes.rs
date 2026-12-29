@@ -214,6 +214,55 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     Some(MeshTunnel::new(product, &iface.name, ip, net))
 }
 
+/// Processes that carry a running Tailscale tunnel on macOS. Only the open-source CLI build runs
+/// `tailscaled` with a socket; the Tailscale apps run the tunnel in a network extension instead:
+/// the standalone app as `io.tailscale.ipn.macsys.network-extension`, the App Store app as
+/// `io.tailscale.ipn.macos.network-extension` (older App Store builds: `IPNExtension`).
+/// Missing one makes a live Tailscale route look untrusted, and peers stop syncing over it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TAILSCALE_PROCESSES: &[&str] = &[
+    "tailscaled",
+    "io.tailscale.ipn.macsys.network-extension",
+    "io.tailscale.ipn.macos.network-extension",
+    "IPNExtension",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_NETBIRD_PROCESSES: &[&str] = &[
+    "netbird",
+    "netbirdd",
+    "netbird-ui",
+    "io.netbird.client.network-extension",
+];
+
+/// Escapes POSIX ERE metacharacters for `pgrep -f` matching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_posix_ere(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(ch, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds `(flag, pattern)` for macOS `pgrep`.
+///
+/// Darwin's `kinfo_proc.kp_proc.p_comm` is truncated to `MAXCOMLEN - 1` (15 bytes), so
+/// `pgrep -x` can NEVER match long System/Network Extension binary names like
+/// `io.tailscale.ipn.macsys.network-extension` (41 bytes). Use `-x` for short exact names
+/// (`<= 15` bytes) and anchored `-f` for longer executable names.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_pgrep_flag_and_pattern(proc_name: &str) -> (&'static str, String) {
+    if proc_name.len() <= 15 {
+        ("-x", proc_name.to_string())
+    } else {
+        ("-f", format!("(^|/){}($| )", escape_posix_ere(proc_name)))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn macos_pgrep_bin() -> &'static str {
     if std::path::Path::new("/usr/bin/pgrep").is_file() {
@@ -225,8 +274,9 @@ fn macos_pgrep_bin() -> &'static str {
 
 #[cfg(target_os = "macos")]
 fn is_macos_daemon_running(proc_name: &str) -> bool {
+    let (flag, pattern) = macos_pgrep_flag_and_pattern(proc_name);
     std::process::Command::new(macos_pgrep_bin())
-        .args(["-x", proc_name])
+        .args([flag, &pattern])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -235,8 +285,6 @@ fn is_macos_daemon_running(proc_name: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_macos_process_matching(pattern: &str) -> bool {
-    // macOS `pgrep -x` matches BSD `p_comm` (truncated to 15 chars), so long System Extension
-    // binary names like `io.tailscale.ipn.macsys.network-extension` require `-f`.
     std::process::Command::new(macos_pgrep_bin())
         .args(["-f", pattern])
         .stdout(std::process::Stdio::null())
@@ -251,21 +299,16 @@ fn installed_products() -> InstalledProducts {
     // Security (NET-R7-H1): Require active daemon socket or running daemon/extension process
     // corroboration rather than merely checking whether `/Applications/*.app` exists on disk.
     // Cover all macOS Tailscale distributions: Homebrew/OSS (`tailscaled`), Mac App Store
-    // (`IPNExtension`), and Standalone `.dmg`/`.pkg` System Extension
-    // (`io.tailscale.ipn.macsys.network-extension`).
+    // (`io.tailscale.ipn.macos.network-extension` / `IPNExtension`), and Standalone `.dmg`/`.pkg`
+    // System Extension (`io.tailscale.ipn.macsys.network-extension`).
     let tailscale = Path::new("/var/run/tailscaled.socket").exists()
         || Path::new("/var/run/tailscale/tailscaled.sock").exists()
-        || is_macos_daemon_running("tailscaled")
-        || is_macos_daemon_running("IPNExtension")
-        || is_macos_daemon_running("Tailscale")
-        || is_macos_process_matching("io.tailscale.ipn.macsys.network-extension")
-        || is_macos_process_matching("io.tailscale.ipn");
+        || MACOS_TAILSCALE_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.tailscale\\.ipn");
     let netbird = Path::new("/var/run/netbird.sock").exists()
-        || is_macos_daemon_running("netbird")
-        || is_macos_daemon_running("netbirdd")
-        || is_macos_daemon_running("netbird-ui")
-        || is_macos_process_matching("io.netbird.client")
-        || is_macos_process_matching("NetBird.app/Contents/MacOS");
+        || MACOS_NETBIRD_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.netbird\\.client")
+        || is_macos_process_matching("NetBird\\.app/Contents/MacOS");
     let zerotier = Path::new("/Library/Application Support/ZeroTier/One/zerotier-one.pid").exists()
         || is_macos_daemon_running("zerotier-one");
     let wireguard = std::fs::read_dir("/var/run/wireguard")
@@ -275,7 +318,7 @@ fn installed_products() -> InstalledProducts {
                 .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sock"))
         })
         || is_macos_daemon_running("wireguard-go")
-        || is_macos_process_matching("WireGuardNetworkExtension");
+        || is_macos_daemon_running("WireGuardNetworkExtension");
     InstalledProducts {
         tailscale,
         netbird,
@@ -1133,6 +1176,34 @@ mod tests {
         assert_eq!(ts_ula.product, MeshProduct::Tailscale);
         let mac_zt = classify_interface(&iface("feth1234", [10, 147, 17, 5], 24), InstalledProducts { zerotier: true, ..NONE }).unwrap();
         assert_eq!(mac_zt.product, MeshProduct::Zerotier);
+    }
+
+    #[test]
+    fn every_macos_tailscale_app_counts_as_a_running_tailscale() {
+        for name in [
+            "tailscaled",
+            "io.tailscale.ipn.macsys.network-extension",
+            "io.tailscale.ipn.macos.network-extension",
+            "IPNExtension",
+        ] {
+            assert!(MACOS_TAILSCALE_PROCESSES.contains(&name), "{name} is not recognised");
+        }
+        // Names > 15 chars MUST use `-f` (full argv) on macOS because Darwin `p_comm` truncates
+        // at 15 bytes (`MAXCOMLEN - 1`), making `pgrep -x` fail for System/Network Extensions.
+        assert_eq!(macos_pgrep_flag_and_pattern("tailscaled"), ("-x", "tailscaled".into()));
+        assert_eq!(macos_pgrep_flag_and_pattern("IPNExtension"), ("-x", "IPNExtension".into()));
+        let (flag, pat) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macsys.network-extension");
+        assert_eq!(flag, "-f");
+        assert_eq!(pat, r"(^|/)io\.tailscale\.ipn\.macsys\.network-extension($| )");
+        let (flag2, pat2) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macos.network-extension");
+        assert_eq!(flag2, "-f");
+        assert_eq!(pat2, r"(^|/)io\.tailscale\.ipn\.macos\.network-extension($| )");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_is_not_running_is_not_reported() {
+        assert!(!is_macos_daemon_running("metrodeck-no-such-process-for-test"));
     }
 
     #[test]
