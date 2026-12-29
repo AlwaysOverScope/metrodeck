@@ -22,7 +22,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -38,6 +38,11 @@ pub const WINDOWS_HOST_ID: &str = "windows-host";
 pub const WSL_HOST_PREFIX: &str = "wsl:";
 const PEER_TERMINAL_PREFIX: &str = "peer__";
 const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
+const MAX_PEER_TERMINAL_ROUTES: usize = 2048;
+const MAX_TERMINALS_PER_PEER: usize = 256;
+const MAX_PEER_TERMINALS_CONCURRENCY: usize = 8;
+const MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES: usize = 256;
+const MAX_ATTACHED_FRAME_BYTES: usize = 64 * 1024;
 const PERSISTED_VM_TERMINALS_SETTING_KEY: &str = "persisted_vm_terminals";
 const VM_TERMINAL_TMUX_PREFIX: &str = "ae-term-";
 
@@ -281,20 +286,35 @@ fn remove_persisted_terminals_for_project(
     removed
 }
 
+pub(crate) fn validate_remote_terminal_id(remote_term_id: &str) -> bool {
+    !remote_term_id.is_empty()
+        && remote_term_id.len() <= 128
+        && !remote_term_id.contains("__")
+        && !remote_term_id.starts_with(PEER_TERMINAL_PREFIX)
+        && remote_term_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn validate_peer_infra_id(infra_id: &str) -> bool {
+    !infra_id.is_empty()
+        && infra_id.len() <= 128
+        && !infra_id.contains("__")
+        && infra_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 pub(crate) fn encode_peer_terminal_id(infra_id: &str, remote_term_id: &str) -> String {
     format!("{PEER_TERMINAL_PREFIX}{infra_id}__{remote_term_id}")
 }
 
 fn parse_peer_terminal_id(id: &str) -> Option<(String, String)> {
     let rest = id.strip_prefix(PEER_TERMINAL_PREFIX)?;
-    let (infra_id, remote_id) = rest.rsplit_once("__")?;
-    let is_safe = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    };
-    if is_safe(infra_id) && is_safe(remote_id) {
+    // Security (PR242-R7-H2): Reject ambiguous multi-`__` IDs by using `split_once("__")`
+    // and disallowing `__` in BOTH `infra_id` and `remote_id`.
+    let (infra_id, remote_id) = rest.split_once("__")?;
+    if validate_peer_infra_id(infra_id) && validate_remote_terminal_id(remote_id) {
         Some((infra_id.to_string(), remote_id.to_string()))
     } else {
         None
@@ -417,6 +437,9 @@ impl LiveVmTerminal {
 #[derive(Clone, Default)]
 pub struct VmTerminalManager {
     sessions: Arc<Mutex<HashMap<String, Arc<LiveVmTerminal>>>>,
+    /// Hub-side route map `hub_term_id -> (infra_id, remote_term_id)` (PR242-R7-H2) so peer
+    /// terminal routing never relies on ambiguous delimiter splitting and blocks cross-peer hijacks.
+    peer_routes: Arc<Mutex<HashMap<String, (String, String)>>>,
     shutting_down: Arc<AtomicBool>,
 }
 
@@ -424,7 +447,61 @@ impl VmTerminalManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            peer_routes: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn record_peer_route(
+        &self,
+        hub_term_id: &str,
+        infra_id: &str,
+        remote_term_id: &str,
+    ) -> bool {
+        if !validate_remote_terminal_id(remote_term_id)
+            || infra_id.trim().is_empty()
+            || infra_id.len() > 128
+            || infra_id
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control() || c.is_whitespace())
+        {
+            return false;
+        }
+        let mut map = self
+            .peer_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((existing_infra, _)) = map.get(hub_term_id) {
+            if existing_infra != infra_id {
+                return false;
+            }
+        }
+        if map.len() >= MAX_PEER_TERMINAL_ROUTES && !map.contains_key(hub_term_id) {
+            // Evict a batch of entries to keep memory strictly bounded.
+            let drop_keys: Vec<String> = map.keys().take(MAX_PEER_TERMINAL_ROUTES / 4).cloned().collect();
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+        map.insert(
+            hub_term_id.to_string(),
+            (infra_id.to_string(), remote_term_id.to_string()),
+        );
+        true
+    }
+
+    pub(crate) fn resolve_peer_route(&self, hub_term_id: &str) -> Option<(String, String)> {
+        if let Ok(map) = self.peer_routes.lock() {
+            if let Some(route) = map.get(hub_term_id) {
+                return Some(route.clone());
+            }
+        }
+        parse_peer_terminal_id(hub_term_id)
+    }
+
+    pub(crate) fn remove_peer_route(&self, hub_term_id: &str) {
+        if let Ok(mut map) = self.peer_routes.lock() {
+            map.remove(hub_term_id);
         }
     }
 
@@ -944,12 +1021,18 @@ impl VmTerminalManager {
             hosts.into_iter().find(|h| h.id == requested_host_id)
         };
 
-        // Bridge ManagedInfra targets directly into SSH terminals when host_id refers to an Infra
+        // Bridge ManagedInfra targets directly into SSH terminals when host_id refers to an Infra.
+        // Security (PR242-R7-M2): Strip any `infra:` prefix before looking up `get_managed_infra`,
+        // and fail closed when a non-local `requested_host_id` is offline or unknown instead of
+        // silently falling back to spawning a local shell on the hub.
         let mut infra_name_fallback: Option<String> = None;
         let mut infra_ssh_secret_id: Option<String> = None;
         let mut matched_infra: Option<metrodeck_protocol::ManagedInfraSpec> = None;
+        let lookup_infra_id = requested_host_id
+            .strip_prefix("infra:")
+            .unwrap_or(&requested_host_id);
         if host_spec.is_none() && !is_virtual_host {
-            if let Ok(inf) = state.store.get_managed_infra(&requested_host_id) {
+            if let Ok(inf) = state.store.get_managed_infra(lookup_infra_id) {
                 infra_name_fallback = Some(inf.name.clone());
                 infra_ssh_secret_id = inf.metadata.get("ssh_secret_id").cloned();
                 if explicit_ssh.is_none() {
@@ -966,6 +1049,11 @@ impl VmTerminalManager {
                     ));
                 }
                 matched_infra = Some(inf);
+            } else if !is_local_terminal_host_id(&requested_host_id) && explicit_ssh.is_none() {
+                return Err(format!(
+                    "Target host '{}' is unknown or currently offline (refusing to fall back to a local hub shell).",
+                    requested_host_id
+                ));
             }
         }
 
@@ -1993,6 +2081,22 @@ fn merge_peer_terminals_with_last_known(
         known_infras.contains(infra_id) && now.saturating_duration_since(*seen_at) <= PEER_TERMINALS_GRACE
     });
 
+    // Security (PR242-R7-L2): Bound total `peer_terminals_last_known` entries across all keys.
+    if guard.len() > MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES {
+        guard.retain(|_, (seen_at, _)| now.saturating_duration_since(*seen_at) <= PEER_TERMINALS_GRACE);
+        if guard.len() > MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES {
+            let mut by_age: Vec<(PeerTerminalsLastKnownKey, Instant)> = guard
+                .iter()
+                .map(|(k, (at, _))| (k.clone(), *at))
+                .collect();
+            by_age.sort_by_key(|(_, at)| *at);
+            let excess = guard.len() - MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES;
+            for (old_key, _) in by_age.into_iter().take(excess) {
+                guard.remove(&old_key);
+            }
+        }
+    }
+
     for ((p, pk, _), (_, list)) in guard.iter() {
         if p == db_path && pk == project_key {
             out.extend(list.iter().cloned());
@@ -2015,9 +2119,19 @@ fn parse_peer_terminals_response(
         return None;
     }
     let arr = body.get("terminals")?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    let mut out = Vec::with_capacity(arr.len().min(MAX_TERMINALS_PER_PEER));
+    for item in arr.iter().take(MAX_TERMINALS_PER_PEER) {
         if let Ok(t) = serde_json::from_value::<VmTerminalSession>(item.clone()) {
+            // Security (PR242-R7-H2): Reject peer-returned terminal IDs containing `__`,
+            // path traversal, or control/query chars before rewriting/routing.
+            if !validate_remote_terminal_id(&t.id) {
+                tracing::warn!(
+                    infra_id = %infra_id,
+                    remote_term_id = %t.id,
+                    "ignoring peer terminal with unsafe remote ID"
+                );
+                continue;
+            }
             out.push(rewrite_peer_terminal_meta(t, infra_id, infra_name));
         }
     }
@@ -2042,6 +2156,15 @@ fn peer_terminals_cache_timestamp(
     Some(now)
 }
 
+fn build_peer_terminals_list_path(project_key: &str) -> String {
+    if project_key.is_empty() {
+        "/api/v1/terminals?local_only=true".to_string()
+    } else {
+        let encoded = crate::net_security::percent_encode_query_value(project_key);
+        format!("/api/v1/terminals?local_only=true&project_id={encoded}")
+    }
+}
+
 /// Fetch live terminals from all reachable peer daemons with **per-peer** bounded timeouts
 /// (matching `peer_federation::fetch_federated_agents`) so one sleeping/unreachable peer NEVER
 /// cancels or wipes out healthy peers' terminals, and retain last-known terminals per peer for
@@ -2051,11 +2174,7 @@ async fn fetch_peer_terminals_bounded(
     project_id: Option<&str>,
 ) -> (Vec<VmTerminalSession>, bool) {
     let project_key = project_id.map(str::trim).unwrap_or("").to_string();
-    let query_path = if project_key.is_empty() {
-        "/api/v1/terminals?local_only=true".to_string()
-    } else {
-        format!("/api/v1/terminals?local_only=true&project_id={project_key}")
-    };
+    let query_path = build_peer_terminals_list_path(&project_key);
 
     let all_infras = state.store.list_managed_infras().unwrap_or_default();
     let known_infras: HashSet<String> = all_infras.iter().map(|i| i.id.clone()).collect();
@@ -2077,31 +2196,50 @@ async fn fetch_peer_terminals_bounded(
         return (merged, has_remote_infras);
     }
 
-    let futs = peers.into_iter().map(|peer| {
-        let st = state.clone();
-        let path = query_path.clone();
-        async move {
-            let res = tokio::time::timeout(
-                PEER_TERMINALS_PER_PEER_TIMEOUT,
-                crate::peer_federation::proxy_peer_get(&st, &peer, &path),
-            )
-            .await;
-            match res {
-                Ok(Ok(body)) => match parse_peer_terminals_response(
-                    &body,
-                    &peer.infra_id,
-                    &peer.infra_name,
-                ) {
-                    Some(rewritten) => (Some((peer.infra_id, rewritten)), false),
-                    None => (None, true),
-                },
-                Ok(Err(_)) => (None, true),
-                Err(_) => (None, true),
+    let results: Vec<_> = futures_util::stream::iter(peers)
+        .map(|peer| {
+            let st = state.clone();
+            let path = query_path.clone();
+            async move {
+                let res = tokio::time::timeout(
+                    PEER_TERMINALS_PER_PEER_TIMEOUT,
+                    crate::peer_federation::proxy_peer_get(&st, &peer, &path),
+                )
+                .await;
+                match res {
+                    Ok(Ok(body)) => match parse_peer_terminals_response(
+                        &body,
+                        &peer.infra_id,
+                        &peer.infra_name,
+                    ) {
+                        Some(rewritten) => {
+                            let mut accepted = Vec::with_capacity(rewritten.len());
+                            for term in rewritten {
+                                let remote_id = term
+                                    .id
+                                    .strip_prefix(&format!("{PEER_TERMINAL_PREFIX}{}__", peer.infra_id))
+                                    .unwrap_or("")
+                                    .to_string();
+                                if st.vm_terminals.record_peer_route(
+                                    &term.id,
+                                    &peer.infra_id,
+                                    &remote_id,
+                                ) {
+                                    accepted.push(term);
+                                }
+                            }
+                            (Some((peer.infra_id, accepted)), false)
+                        }
+                        None => (None, true),
+                    },
+                    Ok(Err(_)) => (None, true),
+                    Err(_) => (None, true),
+                }
             }
-        }
-    });
-
-    let results = futures_util::future::join_all(futs).await;
+        })
+        .buffer_unordered(MAX_PEER_TERMINALS_CONCURRENCY)
+        .collect()
+        .await;
     let mut fresh = HashMap::new();
     let mut had_failure = false;
     for (entry, failed) in results {
@@ -2263,11 +2401,34 @@ pub async fn api_create_terminal(
                             if let Ok(remote_term) =
                                 serde_json::from_value::<VmTerminalSession>(term_val)
                             {
+                                if !validate_remote_terminal_id(&remote_term.id) {
+                                    return Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(json!({
+                                            "ok": false,
+                                            "error": "peer daemon returned an unsafe terminal id"
+                                        })),
+                                    ));
+                                }
+                                let remote_id = remote_term.id.clone();
                                 let rewritten = rewrite_peer_terminal_meta(
                                     remote_term,
                                     &peer.infra_id,
                                     &peer.infra_name,
                                 );
+                                if !state.vm_terminals.record_peer_route(
+                                    &rewritten.id,
+                                    &peer.infra_id,
+                                    &remote_id,
+                                ) {
+                                    return Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(json!({
+                                            "ok": false,
+                                            "error": "peer terminal route collision rejected"
+                                        })),
+                                    ));
+                                }
                                 invalidate_peer_terminals_cache_for_db(&state.config.db_path);
                                 let _ = state.store.append_event(
                                     "terminal.created",
@@ -2328,7 +2489,7 @@ pub async fn api_close_terminal(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<Value> {
-    if let Some((infra_id, remote_id)) = parse_peer_terminal_id(&id) {
+    if let Some((infra_id, remote_id)) = state.vm_terminals.resolve_peer_route(&id) {
         let closed = if let Some(peer) =
             crate::peer_federation::find_peer_for_target_infra(&state, &infra_id).await
         {
@@ -2342,6 +2503,9 @@ pub async fn api_close_terminal(
         } else {
             false
         };
+        if closed {
+            state.vm_terminals.remove_peer_route(&id);
+        }
         invalidate_peer_terminals_cache_for_db(&state.config.db_path);
         if closed {
             let _ = state.store.append_event(
@@ -2413,8 +2577,35 @@ pub async fn api_terminal_ws(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<VmTerminalWsQuery>,
+    oidc: Option<Extension<crate::auth::VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<crate::auth::VerifiedOperatorAuth>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_terminal_ws(socket, state, id, q.cols, q.rows))
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required for terminal WebSocket"
+            })),
+        )
+            .into_response();
+    }
+    let auth_identity = oidc.map(|e| e.0);
+    let pairing_hash = if auth_identity.is_none()
+        && state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+    {
+        crate::auth::current_pairing_token_hash(&state)
+    } else {
+        None
+    };
+    ws.max_message_size(crate::net_security::PEER_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(crate::net_security::PEER_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_terminal_ws(socket, state, id, q.cols, q.rows, auth_identity, pairing_hash)
+        })
+        .into_response()
 }
 
 async fn connect_peer_terminal_ws(
@@ -2429,58 +2620,17 @@ async fn connect_peer_terminal_ws(
     >,
     String,
 > {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
-
-    let base = peer.base_url.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base.to_string()
-    };
-    let ws_url = format!("{ws_base}/api/v1/terminals/{remote_id}/ws?cols={cols}&rows={rows}");
-
-    let mut token = crate::peer_federation::resolve_peer_auth_token(state, peer, false).await;
-    for attempt in 0..2 {
-        let mut req = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| format!("invalid peer terminal WS URL: {e}"))?;
-        if let Some(ref tok) = token {
-            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
-                .map_err(|e| format!("invalid peer auth header: {e}"))?;
-            req.headers_mut().insert(AUTHORIZATION, val);
-        }
-        match tokio_tungstenite::connect_async(req).await {
-            Ok((stream, _)) => return Ok(stream),
-            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
-                if resp.status().as_u16() == 401 && attempt == 0 =>
-            {
-                let fresh =
-                    crate::peer_federation::resolve_peer_auth_token(state, peer, true).await;
-                if fresh.is_some() && fresh != token {
-                    token = fresh;
-                    continue;
-                }
-                return Err(format!(
-                    "peer '{}' rejected terminal WebSocket auth (401 Unauthorized)",
-                    peer.infra_name
-                ));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "failed to connect to peer '{}' terminal stream: {e}",
-                    peer.infra_name
-                ));
-            }
-        }
+    if !validate_remote_terminal_id(remote_id) {
+        return Err("invalid remote terminal ID".into());
     }
-    Err(format!(
-        "failed to authenticate terminal stream on peer '{}'",
-        peer.infra_name
-    ))
+    let ws_path_and_query = format!("/api/v1/terminals/{remote_id}/ws?cols={cols}&rows={rows}");
+    crate::net_security::connect_hardened_peer_ws(
+        state,
+        peer,
+        &ws_path_and_query,
+        crate::net_security::PEER_WS_MAX_MESSAGE_BYTES,
+    )
+    .await
 }
 
 async fn relay_peer_terminal_ws(
@@ -2490,8 +2640,19 @@ async fn relay_peer_terminal_ws(
     remote_id: String,
     cols: u16,
     rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
 ) {
     use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
 
     let Some(peer) = crate::peer_federation::find_peer_for_target_infra(&state, &infra_id).await
     else {
@@ -2521,87 +2682,179 @@ async fn relay_peer_terminal_ws(
 
     let peer_infra_id = peer.infra_id.clone();
     let peer_infra_name = peer.infra_name.clone();
-    let upstream_to_client = tokio::spawn(async move {
-        while let Some(Ok(msg)) = peer_rx.next().await {
-            match msg {
-                PeerMsg::Binary(bin) => {
-                    if client_tx.send(Message::Binary(bin.to_vec().into())).await.is_err() {
-                        break;
-                    }
+    let mut saw_attached = false;
+    let mut last_activity = Instant::now();
+
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
+    let mut ping_interval = tokio::time::interval(crate::net_security::PEER_WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
                 }
-                PeerMsg::Text(txt) => {
-                    let s = txt.as_str();
-                    let outgoing = if s.starts_with('{') {
-                        if let Ok(mut v) = serde_json::from_str::<Value>(s) {
-                            if v.get("type").and_then(|t| t.as_str()) == Some("attached") {
-                                if let Some(term_val) = v.get("terminal").cloned() {
-                                    if let Ok(term) =
-                                        serde_json::from_value::<VmTerminalSession>(term_val)
-                                    {
-                                        let rewritten = rewrite_peer_terminal_meta(
-                                            term,
-                                            &peer_infra_id,
-                                            &peer_infra_name,
-                                        );
-                                        if let Ok(rw) = serde_json::to_value(rewritten) {
-                                            v["terminal"] = rw;
+                if last_activity.elapsed() > crate::net_security::PEER_WS_IDLE_TIMEOUT {
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                let c_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    client_tx.send(Message::Ping(b"ae-term".to_vec().into())),
+                )
+                .await;
+                let p_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    peer_tx.send(PeerMsg::Ping(b"ae-term".to_vec().into())),
+                )
+                .await;
+                if !matches!(c_ping, Ok(Ok(()))) || !matches!(p_ping, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            maybe_peer = peer_rx.next() => {
+                let Some(Ok(msg)) = maybe_peer else {
+                    break;
+                };
+                last_activity = Instant::now();
+                let out = match msg {
+                    PeerMsg::Binary(bin) => Message::Binary(bin.to_vec().into()),
+                    PeerMsg::Text(txt) => {
+                        let s = txt.as_str();
+                        let outgoing = if !saw_attached
+                            && s.len() <= MAX_ATTACHED_FRAME_BYTES
+                            && s.starts_with('{')
+                        {
+                            saw_attached = true;
+                            if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+                                if v.get("type").and_then(|t| t.as_str()) == Some("attached") {
+                                    if let Some(term_val) = v.get("terminal").cloned() {
+                                        if let Ok(term) =
+                                            serde_json::from_value::<VmTerminalSession>(term_val)
+                                        {
+                                            if validate_remote_terminal_id(&term.id) {
+                                                let rid = term.id.clone();
+                                                let rewritten = rewrite_peer_terminal_meta(
+                                                    term,
+                                                    &peer_infra_id,
+                                                    &peer_infra_name,
+                                                );
+                                                let _ = state.vm_terminals.record_peer_route(
+                                                    &rewritten.id,
+                                                    &peer_infra_id,
+                                                    &rid,
+                                                );
+                                                if let Ok(rw) = serde_json::to_value(rewritten) {
+                                                    v["terminal"] = rw;
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                v.to_string()
+                            } else {
+                                s.to_string()
                             }
-                            v.to_string()
                         } else {
+                            saw_attached = true;
                             s.to_string()
-                        }
-                    } else {
-                        s.to_string()
-                    };
-                    if client_tx.send(Message::Text(outgoing.into())).await.is_err() {
+                        };
+                        Message::Text(outgoing.into())
+                    }
+                    PeerMsg::Ping(p) => Message::Ping(p.to_vec().into()),
+                    PeerMsg::Pong(p) => Message::Pong(p.to_vec().into()),
+                    PeerMsg::Close(_) => break,
+                    _ => continue,
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            maybe_client = client_rx.next() => {
+                let Some(Ok(msg)) = maybe_client else {
+                    break;
+                };
+                last_activity = Instant::now();
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
+                }
+                let out = match msg {
+                    Message::Text(txt) => PeerMsg::Text(txt.to_string().into()),
+                    Message::Binary(bin) => PeerMsg::Binary(bin.to_vec().into()),
+                    Message::Ping(p) => PeerMsg::Ping(p.to_vec().into()),
+                    Message::Pong(p) => PeerMsg::Pong(p.to_vec().into()),
+                    Message::Close(_) => {
+                        let _ = tokio::time::timeout(
+                            crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                            peer_tx.send(PeerMsg::Close(None)),
+                        )
+                        .await;
                         break;
                     }
-                }
-                PeerMsg::Ping(p) => {
-                    let _ = client_tx.send(Message::Ping(p.to_vec().into())).await;
-                }
-                PeerMsg::Pong(p) => {
-                    let _ = client_tx.send(Message::Pong(p.to_vec().into())).await;
-                }
-                PeerMsg::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-
-    while let Some(Ok(msg)) = client_rx.next().await {
-        match msg {
-            Message::Text(txt) => {
-                if peer_tx.send(PeerMsg::Text(txt.to_string().into())).await.is_err() {
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        peer_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
-            }
-            Message::Binary(bin) => {
-                if peer_tx
-                    .send(PeerMsg::Binary(bin.to_vec().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Message::Ping(p) => {
-                let _ = peer_tx.send(PeerMsg::Ping(p.to_vec().into())).await;
-            }
-            Message::Pong(p) => {
-                let _ = peer_tx.send(PeerMsg::Pong(p.to_vec().into())).await;
-            }
-            Message::Close(_) => {
-                let _ = peer_tx.send(PeerMsg::Close(None)).await;
-                break;
             }
         }
     }
 
-    upstream_to_client.abort();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer_tx.send(PeerMsg::Close(None)),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), peer_tx.close()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_tx.send(Message::Close(None)),
+    )
+    .await;
 }
 
 async fn handle_terminal_ws(
@@ -2610,9 +2863,30 @@ async fn handle_terminal_ws(
     id: String,
     cols: u16,
     rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
 ) {
-    if let Some((infra_id, remote_id)) = parse_peer_terminal_id(&id) {
-        relay_peer_terminal_ws(socket, state, infra_id, remote_id, cols, rows).await;
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+
+    if let Some((infra_id, remote_id)) = state.vm_terminals.resolve_peer_route(&id) {
+        relay_peer_terminal_ws(
+            socket,
+            state,
+            infra_id,
+            remote_id,
+            cols,
+            rows,
+            auth_identity,
+            pairing_hash,
+        )
+        .await;
         return;
     }
 
@@ -2644,7 +2918,7 @@ async fn handle_terminal_ws(
         let _ = ws_tx.send(Message::Binary(initial_scrollback.into())).await;
     }
 
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(mut chunk) => {
@@ -2662,33 +2936,67 @@ async fn handle_terminal_ws(
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+        let _ = ws_tx.send(Message::Close(None)).await;
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(txt) => {
-                let s = txt.as_str();
-                if s.starts_with('{') {
-                    if let Ok(ctrl) = serde_json::from_str::<WsClientControl>(s) {
-                        match ctrl {
-                            WsClientControl::Resize { cols, rows } => {
-                                live.resize(cols, rows);
-                                continue;
-                            }
-                            WsClientControl::Input { data } => {
-                                live.write_input(data.as_bytes());
-                                continue;
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = &mut send_task => {
+                break;
+            }
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    break;
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    break;
+                }
+                match msg {
+                    Message::Text(txt) => {
+                        let s = txt.as_str();
+                        if s.starts_with('{') {
+                            if let Ok(ctrl) = serde_json::from_str::<WsClientControl>(s) {
+                                match ctrl {
+                                    WsClientControl::Resize { cols, rows } => {
+                                        live.resize(cols, rows);
+                                        continue;
+                                    }
+                                    WsClientControl::Input { data } => {
+                                        live.write_input(data.as_bytes());
+                                        continue;
+                                    }
+                                }
                             }
                         }
+                        live.write_input(s.as_bytes());
                     }
+                    Message::Binary(bin) => {
+                        live.write_input(&bin);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                live.write_input(s.as_bytes());
             }
-            Message::Binary(bin) => {
-                live.write_input(&bin);
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -3125,6 +3433,266 @@ mod tests {
             &created.id
         )));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_terminal_id_blocks_ambiguous_double_underscore_and_cross_peer_route_hijack() {
+        // Compromised peer returning `prod__term_victim` MUST be rejected
+        assert!(!validate_remote_terminal_id("prod__term_victim"));
+        assert!(!validate_remote_terminal_id("peer__host__term_1"));
+        assert!(!validate_remote_terminal_id("../term_1"));
+        assert!(!validate_remote_terminal_id("term_1?foo=bar"));
+        assert!(validate_remote_terminal_id("term_019abc-1"));
+
+        // Ambiguous triple-segment ID must fail parsing
+        assert_eq!(parse_peer_terminal_id("peer__lab__prod__term_victim"), None);
+
+        // `parse_peer_terminals_response` drops unsafe remote IDs
+        let body = json!({
+            "ok": true,
+            "terminals": [
+                {
+                    "id": "prod__term_victim",
+                    "label": "evil",
+                    "host_id": "local-default",
+                    "host_name": "Local",
+                    "provider": "local",
+                    "transport": "local_shell",
+                    "target_summary": "/tmp",
+                    "status": "running",
+                    "cols": 80,
+                    "rows": 24,
+                    "created_at": Utc::now(),
+                },
+                {
+                    "id": "term_safe_1",
+                    "label": "ok",
+                    "host_id": "local-default",
+                    "host_name": "Local",
+                    "provider": "local",
+                    "transport": "local_shell",
+                    "target_summary": "/tmp",
+                    "status": "running",
+                    "cols": 80,
+                    "rows": 24,
+                    "created_at": Utc::now(),
+                }
+            ]
+        });
+        let parsed = parse_peer_terminals_response(&body, "lab", "Lab").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "peer__lab__term_safe_1");
+
+        // Route map rejects cross-peer overwrite for an existing hub_term_id
+        let mgr = VmTerminalManager::new();
+        assert!(mgr.record_peer_route("peer__lab__term_1", "lab", "term_1"));
+        assert!(!mgr.record_peer_route("peer__lab__term_1", "attacker", "term_1"));
+        assert_eq!(
+            mgr.resolve_peer_route("peer__lab__term_1"),
+            Some(("lab".into(), "term_1".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_infra_prefix_and_unknown_host_fail_closed_without_local_shell_fallback() {
+        use metrodeck_protocol::{
+            HealthState, InfraAuthMode, InfraConnectivityMode, InfraSetupState, ManagedInfraMode,
+            ManagedInfraSpec, SessionAllocationMode,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-term-failclosed-{}",
+            Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-offline-node".into(),
+                name: "Offline Homelab".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: "http://10.255.255.1:8420".into(),
+                endpoints: vec![],
+                connectivity: InfraConnectivityMode::LanOnly,
+                auth_mode: InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: SessionAllocationMode::SharedHost,
+                drivers: vec!["local".into()],
+                has_credentials: false,
+                health: HealthState::Offline,
+                version: None,
+                last_seen_at: None,
+                setup_state: Some(InfraSetupState::Ready),
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: Default::default(),
+                tags: vec![],
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // `infra:<id>` prefix must strip `infra:` and fail closed instead of spawning local shell
+        let err1 = state
+            .vm_terminals
+            .create(
+                &state,
+                CreateVmTerminalRequest {
+                    project_id: None,
+                    host_id: Some("infra:host-offline-node".into()),
+                    sandbox_id: None,
+                    label: None,
+                    cwd: None,
+                    ssh_target: None,
+                    save_ssh_target: false,
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+            .expect_err("offline infra: host must fail closed");
+        assert!(
+            err1.contains("Offline Homelab") || err1.contains("offline"),
+            "unexpected error: {err1}"
+        );
+
+        // Unknown non-local host_id must ALSO fail closed (never spawn local shell)
+        let err2 = state
+            .vm_terminals
+            .create(
+                &state,
+                CreateVmTerminalRequest {
+                    project_id: None,
+                    host_id: Some("unknown-remote-box".into()),
+                    sandbox_id: None,
+                    label: None,
+                    cwd: None,
+                    ssh_target: None,
+                    save_ssh_target: false,
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+            .expect_err("unknown remote host_id must fail closed");
+        assert!(err2.contains("unknown") || err2.contains("offline"), "got: {err2}");
+        assert!(state.vm_terminals.list(None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn federated_terminal_list_query_encodes_project_id_and_bounds_cache() {
+        let path = build_peer_terminals_list_path("prj_1&local_only=false#evil");
+        assert_eq!(
+            path,
+            "/api/v1/terminals?local_only=true&project_id=prj_1%26local_only%3Dfalse%23evil"
+        );
+
+        // Verify `peer_terminals_last_known` stays capped at MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES
+        let db = PathBuf::from(format!("/tmp/mdt-term-cap-{}.db", Uuid::now_v7().simple()));
+        let mut known = HashSet::new();
+        let mut fresh = HashMap::new();
+        let now = Instant::now();
+        for i in 0..(MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES + 20) {
+            let iid = format!("peer-{i}");
+            known.insert(iid.clone());
+            fresh.insert(iid, Vec::new());
+        }
+        let _ = merge_peer_terminals_with_last_known(&db, "", fresh, &known, now);
+        let count = peer_terminals_last_known().lock().unwrap().len();
+        assert!(
+            count <= MAX_PEER_TERMINALS_LAST_KNOWN_ENTRIES,
+            "cache exceeded cap: {count}"
+        );
+        invalidate_peer_terminals_cache_for_db(&db);
+    }
+
+    #[tokio::test]
+    async fn terminal_ws_closes_immediately_when_oidc_identity_expires() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-term-ws-auth-{}",
+            Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let created = state
+            .vm_terminals
+            .create(
+                &state,
+                CreateVmTerminalRequest {
+                    project_id: None,
+                    host_id: Some(LOCAL_WORKSPACE_HOST_ID.into()),
+                    sandbox_id: None,
+                    label: Some("auth-test".into()),
+                    cwd: None,
+                    ssh_target: None,
+                    save_ssh_target: false,
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Attach an already-expired OIDC identity via test middleware layer
+        let expired_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-expired".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() - 10),
+            device_session_id: None,
+        };
+        let app = Router::new()
+            .route("/api/v1/terminals/{id}/ws", get(api_terminal_ws))
+            .layer(axum::Extension(expired_id))
+            .layer(axum::Extension(crate::auth::VerifiedOperatorAuth {
+                method: "oidc",
+            }))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/api/v1/terminals/{}/ws?cols=80&rows=24", created.id);
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("WS must close promptly on expired identity");
+        assert!(
+            matches!(first, None | Some(Ok(PeerMsg::Close(_))) | Some(Err(_))),
+            "expected immediate Close frame on expired identity, got: {first:?}"
+        );
+
+        state.vm_terminals.close_with_store(&state, &created.id);
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

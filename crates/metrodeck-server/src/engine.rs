@@ -6744,6 +6744,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
             .arg(&bin_name)
             .args(&cli_args);
         let wslenv = crate::interop::build_wslenv_for_wsl_child(&effective_env);
+        crate::net_security::scrub_agent_child_env(&mut c, &spec.runtime, using_host_native_auth);
         c.envs(&effective_env);
         if !wslenv.is_empty() {
             c.env("WSLENV", wslenv);
@@ -6753,6 +6754,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         let mut c = Command::new(&bin_name);
         c.args(&cli_args);
         if using_host_native_auth {
+            crate::net_security::scrub_agent_child_env(&mut c, &spec.runtime, true);
             c.envs(&effective_env);
         } else {
             // Scrub process env completely and apply ONLY the isolated integration + Git profile env.
