@@ -95,6 +95,17 @@ impl PtyClient {
     /// Connect to an already-running `metrodeck-pty`, or auto-spawn a detached sidecar binary
     /// (`metrodeck-pty serve --socket <path>`) and wait until it answers `Ping`.
     pub async fn connect_or_spawn(socket_path: &Path, binary: &Path) -> Result<Self> {
+        Self::connect_or_spawn_command(socket_path, binary, &["serve", "--socket"]).await
+    }
+
+    /// Connect to an already-running `metrodeck-pty`, or auto-spawn a detached sidecar using
+    /// `<program> <pre_socket_args...> <socket_path>` (supporting both standalone `metrodeck-pty`
+    /// and built-in `metrodeck-daemon --pty-server --socket <path>`).
+    pub async fn connect_or_spawn_command(
+        socket_path: &Path,
+        program: &Path,
+        pre_socket_args: &[&str],
+    ) -> Result<Self> {
         async fn try_connect(p: &Path) -> Result<PtyClient> {
             let ep = Endpoint::from_socket_path(p);
             let mut c = PtyClient::connect(&ep).await?;
@@ -104,16 +115,18 @@ impl PtyClient {
         if let Ok(c) = try_connect(socket_path).await {
             return Ok(c);
         }
-        spawn_detached_sidecar(socket_path, binary)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        spawn_detached_sidecar_command(socket_path, program, pre_socket_args)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
             if let Ok(c) = try_connect(socket_path).await {
                 return Ok(c);
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!(
-                    "timed out waiting for metrodeck-pty sidecar at {}",
-                    socket_path.display()
+                    "timed out waiting for metrodeck-pty sidecar at {} (cmd={} {:?})",
+                    socket_path.display(),
+                    program.display(),
+                    pre_socket_args
                 );
             }
             tokio::time::sleep(Duration::from_millis(35)).await;
@@ -446,11 +459,20 @@ async fn read_attached_event(
 /// Spawn `metrodeck-pty serve --socket <socket_path>` in its own detached session/process group
 /// so it survives parent (`metrodeck-daemon`) restarts and self-updates.
 pub fn spawn_detached_sidecar(socket_path: &Path, binary: &Path) -> Result<()> {
+    spawn_detached_sidecar_command(socket_path, binary, &["serve", "--socket"])
+}
+
+/// Spawn `<program> <pre_socket_args...> <socket_path>` in its own detached session/process group
+/// so it survives parent (`metrodeck-daemon`) restarts and self-updates.
+pub fn spawn_detached_sidecar_command(
+    socket_path: &Path,
+    program: &Path,
+    pre_socket_args: &[&str],
+) -> Result<()> {
     use std::process::{Command, Stdio};
 
-    let mut cmd = Command::new(binary);
-    cmd.arg("serve")
-        .arg("--socket")
+    let mut cmd = Command::new(program);
+    cmd.args(pre_socket_args)
         .arg(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -478,8 +500,9 @@ pub fn spawn_detached_sidecar(socket_path: &Path, binary: &Path) -> Result<()> {
 
     cmd.spawn().with_context(|| {
         format!(
-            "failed to spawn detached metrodeck-pty sidecar ({})",
-            binary.display()
+            "failed to spawn detached metrodeck-pty sidecar ({} {:?})",
+            program.display(),
+            pre_socket_args
         )
     })?;
     Ok(())

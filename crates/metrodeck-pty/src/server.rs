@@ -705,3 +705,27 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+/// Run the persistent `metrodeck-pty` sidecar server until shutdown is requested.
+/// Shared by both the standalone `metrodeck-pty serve` binary and `metrodeck-daemon --pty-server`.
+pub async fn run_pty_sidecar_server(socket_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let srv = PtyServer::new();
+        srv.serve_unix(socket_path).await
+    }
+    #[cfg(not(unix))]
+    {
+        // Per-launch 256-bit OS CSPRNG token for Windows loopback TCP auth.
+        let tok = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let srv = PtyServer::with_auth_token(Some(tok));
+        let mut rx = srv.shutdown_subscribe();
+        let _addr = srv.serve_tcp("127.0.0.1:0", Some(socket_path)).await?;
+        let _ = rx.changed().await;
+        Ok(())
+    }
+}

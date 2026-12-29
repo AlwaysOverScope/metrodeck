@@ -3647,7 +3647,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <span>Transport</span>
             <select v-model="newAgentModal.transport" class="sf-select">
               <option value="acp">ACP</option>
-              <option value="tmux">Tmux</option>
+              <option value="tmux">Terminal (PTY)</option>
             </select>
           </label>
         </div>

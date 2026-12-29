@@ -2148,7 +2148,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       agent: spawnedAgent,
       reason:
         eligible.length === 0
-          ? `Cold start — spawned "${agentDisplayName(spawnedAgent)}" (${runtime} · ${settings.useAcpMode ? 'ACP' : 'Tmux'})`
+          ? `Cold start — spawned "${agentDisplayName(spawnedAgent)}" (${runtime} · ${settings.useAcpMode ? 'ACP' : 'Terminal'})`
           : `Spawned fresh worker "${agentDisplayName(spawnedAgent)}"`,
       spawned: true,
     };

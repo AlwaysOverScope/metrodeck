@@ -5616,7 +5616,7 @@ export const useAppStore = defineStore('app', () => {
     }
     addToast(
       'success',
-      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Tmux Mode',
+      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Terminal Mode',
       transport === 'acp'
         ? 'Direct JSON-RPC streaming & native approvals active on the same conversation.'
         : 'Interactive tmux terminal active on the same conversation.'

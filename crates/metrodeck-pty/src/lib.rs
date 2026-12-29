@@ -10,9 +10,12 @@ pub mod protocol;
 pub mod server;
 pub mod session;
 
-pub use client::{AttachedEvent, AttachedSession, PtyClient};
+pub use client::{
+    spawn_detached_sidecar, spawn_detached_sidecar_command, AttachedEvent, AttachedSession,
+    PtyClient,
+};
 pub use protocol::{
     CaptureResult, ClientRequest, PtySignal, ServerMessage, SessionEvent, SessionInfo,
     SpawnRequest, PROTOCOL_VERSION,
 };
-pub use server::{default_socket_path, PtyServer};
+pub use server::{default_socket_path, run_pty_sidecar_server, PtyServer};

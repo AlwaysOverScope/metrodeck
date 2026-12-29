@@ -84,6 +84,13 @@ struct Args {
     /// Run as a stdio MCP server (used automatically by managed Claude/AGY/Codex sessions).
     #[arg(long)]
     mcp: bool,
+    /// Run as a detached persistent `metrodeck-pty` (`mdpty/v1`) sidecar server hosting PTY
+    /// sessions across daemon restarts and self-updates.
+    #[arg(long)]
+    pty_server: bool,
+    /// Socket / endpoint descriptor path when running with `--pty-server`.
+    #[arg(long, env = "METRODECK_PTY_SOCKET")]
+    socket: Option<PathBuf>,
     /// Allow the agent CLIs to send their usual telemetry and crash reports.
     ///
     /// MetroDeck opts them out by default; pass this to restore each CLI's own behaviour. It does
@@ -196,6 +203,12 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.mcp {
         return metrodeck_server::mcp::run_stdio_mcp_server().await;
+    }
+    if args.pty_server {
+        let sock = args
+            .socket
+            .unwrap_or_else(metrodeck_pty::default_socket_path);
+        return metrodeck_pty::run_pty_sidecar_server(&sock).await;
     }
 
     tracing_subscriber::fmt()

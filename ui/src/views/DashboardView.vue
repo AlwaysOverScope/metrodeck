@@ -1532,7 +1532,7 @@ function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
     items.push(
       {
         id: 'open-tmux',
-        label: 'Open Tmux Terminal',
+        label: 'Open Terminal',
         icon: 'terminal',
         action: () => jumpToAgent(agent, 'tmux'),
       },
