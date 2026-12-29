@@ -68,19 +68,10 @@ fn format_url_for_addr(addr: SocketAddr, tls_enabled: bool) -> String {
     }
 }
 
-fn extract_bindable_peer_addrs(state: &AppState, port: u16) -> BTreeSet<SocketAddr> {
-    let local_cfg = crate::infra_registry::get_local_infra_config(state);
-    let tls_enabled =
-        state.config.tls_cert_path.is_some() && state.config.tls_key_path.is_some();
-    let bind_hint = format!("0.0.0.0:{port}");
-    let endpoints = crate::infra_registry::detect_local_endpoints_with_tls(
-        &bind_hint,
-        local_cfg.public_url.as_deref(),
-        tls_enabled,
-    );
+fn filter_bindable_peer_addrs(urls: &[String], port: u16) -> BTreeSet<SocketAddr> {
     let mut addrs = BTreeSet::new();
-    for ep in endpoints {
-        let Ok(parsed) = reqwest::Url::parse(ep.url.trim()) else {
+    for raw_url in urls {
+        let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
             continue;
         };
         let Some(host) = parsed.host_str() else {
@@ -91,13 +82,33 @@ fn extract_bindable_peer_addrs(state: &AppState, port: u16) -> BTreeSet<SocketAd
             // Hostname (e.g. Tailscale MagicDNS *.ts.net) — covered by binding the Tailscale IP.
             continue;
         };
-        if ip.is_loopback() || ip.is_unspecified() || crate::net_security::is_metadata_or_special_ip(ip)
+        // Security (NET-R7-M4): Plain-HTTP peer listeners may ONLY bind private RFC1918,
+        // CGNAT (100.64.0.0/10), or IPv6 ULA interfaces — NEVER public routable IPs,
+        // loopback, unspecified, link-local, or cloud metadata addresses.
+        if !crate::net_security::is_private_or_loopback_ip(ip)
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || crate::net_security::is_metadata_or_special_ip(ip)
         {
             continue;
         }
         addrs.insert(SocketAddr::new(ip, port));
     }
     addrs
+}
+
+fn extract_bindable_peer_addrs(state: &AppState, port: u16) -> BTreeSet<SocketAddr> {
+    let local_cfg = crate::infra_registry::get_local_infra_config(state);
+    let tls_enabled =
+        state.config.tls_cert_path.is_some() && state.config.tls_key_path.is_some();
+    let bind_hint = format!("0.0.0.0:{port}");
+    let endpoints = crate::infra_registry::detect_local_endpoints_with_tls(
+        &bind_hint,
+        local_cfg.public_url.as_deref(),
+        tls_enabled,
+    );
+    let urls: Vec<String> = endpoints.into_iter().map(|ep| ep.url).collect();
+    filter_bindable_peer_addrs(&urls, port)
 }
 
 impl PeerListenerManager {
@@ -234,5 +245,36 @@ impl PeerListenerManager {
                 prev.handle.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_bindable_peer_addrs_rejects_public_loopback_and_metadata_ips() {
+        let urls = vec![
+            "http://203.0.113.42:8420".to_string(),
+            "http://8.8.8.8:8420".to_string(),
+            "http://[2001:4860:4860::8888]:8420".to_string(),
+            "http://127.0.0.1:8420".to_string(),
+            "http://[::1]:8420".to_string(),
+            "http://0.0.0.0:8420".to_string(),
+            "http://169.254.169.254:8420".to_string(),
+            "http://100.100.100.200:8420".to_string(),
+            "http://192.168.1.50:8420".to_string(),
+            "http://10.0.0.12:8420".to_string(),
+            "http://100.86.10.5:8420".to_string(),
+            "http://[fd7a:115c:a1e0::1]:8420".to_string(),
+            "http://my-pc.tail1234.ts.net:8420".to_string(),
+        ];
+        let addrs = filter_bindable_peer_addrs(&urls, 8420);
+        let ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+        assert!(ips.contains(&"192.168.1.50".to_string()));
+        assert!(ips.contains(&"10.0.0.12".to_string()));
+        assert!(ips.contains(&"100.86.10.5".to_string()));
+        assert!(ips.contains(&"fd7a:115c:a1e0::1".to_string()));
+        assert_eq!(addrs.len(), 4, "must reject all public, loopback, and metadata IPs: {ips:?}");
     }
 }
