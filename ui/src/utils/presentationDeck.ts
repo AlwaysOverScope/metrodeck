@@ -426,6 +426,111 @@ export function createDefaultDeck(opts?: {
   };
 }
 
+const FORBIDDEN_CSS_TOKENS_RE =
+  /[;{}\\\r\n\0<>`"']|\/\*|\*\/|@import|\b(?:url|image-set|-webkit-image-set|expression|attr|env|cross-fade|element|paint|var)\s*\(/i;
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const FUNC_COLOR_RE =
+  /^(?:rgba?|hsla?)\(\s*(?:[0-9]+(?:\.[0-9]+)?(?:%|deg|rad|grad|turn)?|\.[0-9]+(?:%|deg|rad|grad|turn)?)(?:\s*(?:,|\s|\/)\s*(?:[0-9]+(?:\.[0-9]+)?(?:%|deg|rad|grad|turn)?|\.[0-9]+(?:%|deg|rad|grad|turn)?)){2,3}\s*\)$/i;
+const NAMED_COLOR_RE = /^[a-z]{3,20}$/i;
+const GRADIENT_FN_RE = /^(?:repeating-)?(?:linear|radial|conic)-gradient\((.+)\)$/i;
+
+/**
+ * Validates a CSS color token for `slide.accent` (strict hex, rgb/rgba/hsl/hsla, or simple
+ * named CSS color keyword — rejecting `url(...)`, `image-set(...)`, `;`, `{`, `}`, `\`, etc.).
+ */
+export function sanitizeSlideColor(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 100) return undefined;
+  if (FORBIDDEN_CSS_TOKENS_RE.test(trimmed)) return undefined;
+  if (HEX_COLOR_RE.test(trimmed) || FUNC_COLOR_RE.test(trimmed) || NAMED_COLOR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function splitTopLevelCssList(input: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '(') {
+      depth += 1;
+      if (depth > 4) return null;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(input.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  parts.push(input.slice(start).trim());
+  return parts;
+}
+
+function isSafeGradientLayer(layer: string): boolean {
+  const match = GRADIENT_FN_RE.exec(layer);
+  if (!match) return false;
+  const inner = match[1].trim();
+  if (!inner) return false;
+
+  // Verify every nested function call inside the gradient is strictly a valid rgb/rgba/hsl/hsla color.
+  let scrubbed = '';
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (/[a-zA-Z_-]/.test(ch)) {
+      let j = i;
+      while (j < inner.length && /[a-zA-Z0-9_-]/.test(inner[j])) j += 1;
+      if (inner[j] === '(') {
+        const closeIdx = inner.indexOf(')', j + 1);
+        if (closeIdx === -1) return false;
+        const callExpr = inner.slice(i, closeIdx + 1);
+        if (!FUNC_COLOR_RE.test(callExpr)) return false;
+        scrubbed += ' ';
+        i = closeIdx + 1;
+        continue;
+      }
+      scrubbed += inner.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '(' || ch === ')') return false;
+    scrubbed += ch;
+    i += 1;
+  }
+
+  return /^[a-z0-9#.% ,/+-]+$/i.test(scrubbed);
+}
+
+/**
+ * Validates `slide.background` to either a safe CSS color or a comma-separated stack of safe
+ * `linear-gradient` / `radial-gradient` / `conic-gradient` layers and colors — rejecting all
+ * `url(...)`, `image-set(...)`, `-webkit-image-set(...)`, `@import`, `expression(...)`, `;`,
+ * `{`, `}`, `\`, and control characters.
+ */
+export function sanitizeSlideBackground(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  if (FORBIDDEN_CSS_TOKENS_RE.test(trimmed)) return undefined;
+  if (sanitizeSlideColor(trimmed)) return trimmed;
+
+  const layers = splitTopLevelCssList(trimmed);
+  if (!layers || layers.length === 0 || layers.length > 6) return undefined;
+  for (const layer of layers) {
+    if (!layer) return undefined;
+    if (!sanitizeSlideColor(layer) && !isSafeGradientLayer(layer)) {
+      return undefined;
+    }
+  }
+  return trimmed;
+}
+
 export function normalizeSlide(raw: unknown, idx: number, fallbackMode: PresentationMode): PresentationSlide {
   if (!raw || typeof raw !== 'object') {
     return createSlideFromLayout(fallbackMode === 'html' ? 'html' : 'bullets', idx + 1);
@@ -491,8 +596,8 @@ export function normalizeSlide(raw: unknown, idx: number, fallbackMode: Presenta
     css: strOpt('css'),
     js: strOpt('js'),
     notes: strOpt('notes'),
-    accent: strOpt('accent'),
-    background: strOpt('background'),
+    accent: sanitizeSlideColor(strOpt('accent')),
+    background: sanitizeSlideBackground(strOpt('background')),
   };
 }
 
@@ -565,11 +670,11 @@ export function escapeHtml(raw: string): string {
  */
 export function buildHtmlSlideSrcdoc(slide: PresentationSlide, deck: PresentationDeck): string {
   const theme = getThemeTokens(deck.theme);
-  const accent = slide.accent?.trim() || theme.accent;
-  const bg = slide.background?.trim() || theme.bgGradient;
-  const safeCustomCss = (deck.customCss ?? '').replace(/<\/style>/gi, '<\\/style>');
-  const safeSlideCss = (slide.css ?? '').replace(/<\/style>/gi, '<\\/style>');
-  const safeJs = (slide.js ?? '').replace(/<\/script>/gi, '<\\/script>');
+  const accent = sanitizeSlideColor(slide.accent) ?? theme.accent;
+  const bg = sanitizeSlideBackground(slide.background) ?? theme.bgGradient;
+  const safeCustomCss = (deck.customCss ?? '').replace(/<\/(style)\b/gi, '<\\/$1');
+  const safeSlideCss = (slide.css ?? '').replace(/<\/(style)\b/gi, '<\\/$1');
+  const safeJs = (slide.js ?? '').replace(/<\/(script)\b/gi, '<\\/$1');
   const htmlBody = slide.html ?? '';
 
   return `<!DOCTYPE html>
@@ -577,6 +682,7 @@ export function buildHtmlSlideSrcdoc(slide: PresentationSlide, deck: Presentatio
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';" />
 <style>
   :root {
     --deck-bg: ${theme.bg};
