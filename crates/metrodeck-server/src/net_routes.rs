@@ -107,8 +107,15 @@ pub fn in_tailscale_ula_v6(ip: std::net::Ipv6Addr) -> bool {
 /// Host names that *look* like a mesh address (MagicDNS / NetBird names, CGNAT literals). A hint
 /// for discovery and display only; never a reason to trust a route.
 pub fn looks_like_mesh_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
-    if h.ends_with(".ts.net") || h.contains(".netbird.") {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.ends_with(".ts.net")
+        || h.ends_with(".netbird.cloud")
+        || h.ends_with(".netbird.selfhosted")
+    {
         return true;
     }
     h.parse::<Ipv4Addr>()
@@ -116,10 +123,10 @@ pub fn looks_like_mesh_host(host: &str) -> bool {
 }
 
 fn mesh_hint_for_host(host: &str) -> Option<MeshProduct> {
-    let h = host.to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h.ends_with(".ts.net") {
         Some(MeshProduct::Tailscale)
-    } else if h.contains(".netbird.") {
+    } else if h.ends_with(".netbird.cloud") || h.ends_with(".netbird.selfhosted") {
         Some(MeshProduct::Netbird)
     } else {
         None
@@ -147,6 +154,8 @@ pub struct InterfaceAddr {
     pub address: Ipv4Addr,
     pub prefix: u8,
     pub up: bool,
+    /// True when the same interface also carries a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+    pub has_tailscale_ula_v6: bool,
 }
 
 /// Decides whether an interface is a mesh tunnel and which network its peers live in.
@@ -164,7 +173,7 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     let mesh_net = |prefer_cgnat: bool| if prefer_cgnat && cgnat { cgnat_net } else { own_net };
 
     let product_net = if name.starts_with("tailscale") {
-        cgnat.then_some((MeshProduct::Tailscale, cgnat_net))
+        (cgnat || iface.has_tailscale_ula_v6).then_some((MeshProduct::Tailscale, cgnat_net))
     } else if name.starts_with("wt") && name[2..].chars().all(|c| c.is_ascii_digit()) {
         Some((MeshProduct::Netbird, mesh_net(iface.prefix >= 24)))
     } else if name.starts_with("zt") {
@@ -175,14 +184,15 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
         // macOS ZeroTier uses fake-ethernet pairs.
         Some((MeshProduct::Zerotier, own_net))
     } else if name.starts_with("utun") {
-        // macOS: any VPN may own a utun; only count products that are actually installed, so an
-        // unrelated VPN can't pass for a mesh (SRV-R6-M1).
-        if cgnat && installed.tailscale {
+        // Security (NET-R7-H1): On macOS, arbitrary VPNs (OpenVPN, corporate Cisco/GlobalProtect,
+        // iCloud Private Relay) create `utun*` interfaces. Never classify non-CGNAT `utun*`
+        // tunnels as Tailscale/NetBird/WireGuard merely because an app exists on disk; require
+        // CGNAT `100.64.0.0/10` or Tailscale ULA `fd7a:115c:a1e0::/48` PLUS active daemon
+        // socket/process corroboration.
+        if (cgnat || iface.has_tailscale_ula_v6) && installed.tailscale {
             Some((MeshProduct::Tailscale, cgnat_net))
         } else if cgnat && installed.netbird {
             Some((MeshProduct::Netbird, cgnat_net))
-        } else if !cgnat && installed.wireguard {
-            Some((MeshProduct::Wireguard, own_net))
         } else {
             None
         }
@@ -198,34 +208,38 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
 }
 
 #[cfg(target_os = "macos")]
+fn is_macos_daemon_running(proc_name: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", proc_name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
 fn installed_products() -> InstalledProducts {
-    use std::path::{Path, PathBuf};
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let group_container = |needle: &str| {
-        home.as_ref()
-            .map(|h| h.join("Library").join("Group Containers"))
-            .and_then(|gc| std::fs::read_dir(gc).ok())
-            .is_some_and(|rd| {
-                rd.flatten()
-                    .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains(needle))
-            })
-    };
-    let any = |paths: &[&str]| paths.iter().any(|p| Path::new(p).exists());
+    use std::path::Path;
+    // Security (NET-R7-H1): Require active daemon socket or running daemon process corroboration
+    // rather than merely checking whether `/Applications/*.app` exists on disk.
+    let tailscale = Path::new("/var/run/tailscaled.socket").exists()
+        || is_macos_daemon_running("tailscaled")
+        || is_macos_daemon_running("IPNExtension");
+    let netbird =
+        Path::new("/var/run/netbird.sock").exists() || is_macos_daemon_running("netbird");
+    let zerotier = Path::new("/Library/Application Support/ZeroTier/One/zerotier-one.pid").exists()
+        || is_macos_daemon_running("zerotier-one");
+    let wireguard = std::fs::read_dir("/var/run/wireguard")
+        .ok()
+        .is_some_and(|rd| {
+            rd.flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sock"))
+        });
     InstalledProducts {
-        tailscale: any(&["/var/run/tailscaled.socket", "/Applications/Tailscale.app", "/Library/Tailscale"])
-            || group_container("io.tailscale.ipn"),
-        netbird: any(&[
-            "/Applications/NetBird.app",
-            "/var/run/netbird.sock",
-            "/usr/local/bin/netbird",
-            "/opt/homebrew/bin/netbird",
-        ]),
-        zerotier: any(&["/Library/Application Support/ZeroTier/One", "/Applications/ZeroTier.app"]),
-        wireguard: any(&[
-            "/Applications/WireGuard.app",
-            "/usr/local/bin/wg",
-            "/opt/homebrew/bin/wg",
-        ]) || group_container("com.wireguard"),
+        tailscale,
+        netbird,
+        zerotier,
+        wireguard,
     }
 }
 
@@ -238,6 +252,7 @@ fn installed_products() -> InstalledProducts {
 #[cfg(unix)]
 fn list_interfaces() -> Vec<InterfaceAddr> {
     let mut out = Vec::new();
+    let mut ts_ula_ifaces = std::collections::HashSet::new();
     // SAFETY: getifaddrs allocates a linked list we only read and then free exactly once.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -247,26 +262,46 @@ fn list_interfaces() -> Vec<InterfaceAddr> {
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null()
-                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
-                && !ifa.ifa_name.is_null()
-            {
-                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let prefix = if ifa.ifa_netmask.is_null() {
-                    32
-                } else {
-                    let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                    u32::from_be(nm.sin_addr.s_addr).count_ones() as u8
-                };
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                let family = i32::from((*ifa.ifa_addr).sa_family);
                 let flags = ifa.ifa_flags;
-                let up = (flags & (libc::IFF_UP as u32)) != 0 && (flags & (libc::IFF_RUNNING as u32)) != 0;
-                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                out.push(InterfaceAddr { name, address, prefix, up });
+                let up = (flags & (libc::IFF_UP as u32)) != 0
+                    && (flags & (libc::IFF_RUNNING as u32)) != 0;
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let prefix = if ifa.ifa_netmask.is_null() {
+                        32
+                    } else {
+                        let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        u32::from_be(nm.sin_addr.s_addr).count_ones() as u8
+                    };
+                    out.push(InterfaceAddr {
+                        name,
+                        address,
+                        prefix,
+                        up,
+                        has_tailscale_ula_v6: false,
+                    });
+                } else if family == libc::AF_INET6 && up {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    if in_tailscale_ula_v6(v6) {
+                        ts_ula_ifaces.insert(name);
+                    }
+                }
             }
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
+    }
+    for iface in &mut out {
+        if ts_ula_ifaces.contains(&iface.name) {
+            iface.has_tailscale_ula_v6 = true;
+        }
     }
     #[cfg(target_os = "linux")]
     for iface in &mut out {
@@ -285,24 +320,55 @@ fn list_interfaces() -> Vec<InterfaceAddr> {
     Vec::new()
 }
 
-/// Mesh tunnels reported by the products' own CLIs; used where interfaces can't be listed
-/// (Windows) or as a fallback. The routing check still applies to these.
-fn cli_reported_tunnels() -> Vec<MeshTunnel> {
+/// Pure helper converting CLI-verified Tailscale/NetBird summaries into `MeshTunnel`s.
+/// Security (NET-R7-H1): ONLY trusts a genuine CLI-verified `BackendState == "Running"`
+/// Tailscale tunnel (`ts.cli_verified == true`), NEVER the CGNAT interface fallback!
+fn cli_reported_tunnels_from(
+    ts: &crate::infra_registry::TailscaleSummary,
+    nb: &crate::infra_registry::NetbirdSummary,
+) -> Vec<MeshTunnel> {
     let mut out = Vec::new();
-    let ts = crate::infra_registry::detect_tailscale_summary();
-    if ts.active {
-        if let Some(ip) = ts.ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()).filter(|ip| in_cgnat(*ip)) {
-            out.push(MeshTunnel::new(MeshProduct::Tailscale, "tailscale", ip, (Ipv4Addr::new(100, 64, 0, 0), 10)));
+    if ts.active && ts.cli_verified {
+        if let Some(ip) = ts
+            .ip
+            .as_deref()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(|ip| in_cgnat(*ip) && !crate::net_security::is_metadata_or_special_v4(*ip))
+        {
+            out.push(MeshTunnel::new(
+                MeshProduct::Tailscale,
+                "tailscale",
+                ip,
+                (Ipv4Addr::new(100, 64, 0, 0), 10),
+            ));
         }
     }
-    let nb = crate::infra_registry::detect_netbird_summary();
     if nb.active {
-        let ip = nb.ip.as_deref().and_then(|s| s.split('/').next()).and_then(|s| s.parse::<Ipv4Addr>().ok());
-        if let Some(ip) = ip.filter(|ip| in_cgnat(*ip)) {
-            out.push(MeshTunnel::new(MeshProduct::Netbird, "netbird", ip, (Ipv4Addr::new(100, 64, 0, 0), 10)));
+        let ip = nb
+            .ip
+            .as_deref()
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        if let Some(ip) =
+            ip.filter(|ip| in_cgnat(*ip) && !crate::net_security::is_metadata_or_special_v4(*ip))
+        {
+            out.push(MeshTunnel::new(
+                MeshProduct::Netbird,
+                "netbird",
+                ip,
+                (Ipv4Addr::new(100, 64, 0, 0), 10),
+            ));
         }
     }
     out
+}
+
+/// Mesh tunnels reported by the products' own CLIs; used where interfaces can't be listed
+/// (Windows) or as a fallback. The routing check still applies to these.
+fn cli_reported_tunnels() -> Vec<MeshTunnel> {
+    let ts = crate::infra_registry::detect_tailscale_summary();
+    let nb = crate::infra_registry::detect_netbird_summary();
+    cli_reported_tunnels_from(&ts, &nb)
 }
 
 fn detect_tunnels() -> Vec<MeshTunnel> {
@@ -977,7 +1043,13 @@ mod tests {
     use super::*;
 
     fn iface(name: &str, ip: [u8; 4], prefix: u8) -> InterfaceAddr {
-        InterfaceAddr { name: name.into(), address: Ipv4Addr::from(ip), prefix, up: true }
+        InterfaceAddr {
+            name: name.into(),
+            address: Ipv4Addr::from(ip),
+            prefix,
+            up: true,
+            has_tailscale_ula_v6: false,
+        }
     }
     const ALL: InstalledProducts = InstalledProducts { tailscale: true, netbird: true, zerotier: true, wireguard: true };
     const NONE: InstalledProducts = InstalledProducts { tailscale: false, netbird: false, zerotier: false, wireguard: false };
@@ -992,15 +1064,58 @@ mod tests {
         assert_eq!((zt.product, zt.network.as_str()), (MeshProduct::Zerotier, "10.147.17.0/24"));
         let wg = classify_interface(&iface("wg0", [10, 8, 0, 2], 24), NONE).unwrap();
         assert_eq!((wg.product, wg.network.as_str()), (MeshProduct::Wireguard, "10.8.0.0/24"));
-        // macOS: utun owner comes from what's installed.
+        // macOS: utun requires CGNAT or Tailscale ULA + active daemon corroboration.
         let mac_ts = classify_interface(&iface("utun4", [100, 101, 132, 27], 32), InstalledProducts { tailscale: true, ..NONE }).unwrap();
         assert_eq!(mac_ts.product, MeshProduct::Tailscale);
         let mac_nb = classify_interface(&iface("utun5", [100, 92, 4, 7], 32), InstalledProducts { netbird: true, ..NONE }).unwrap();
         assert_eq!(mac_nb.product, MeshProduct::Netbird);
-        let mac_wg = classify_interface(&iface("utun6", [10, 8, 0, 2], 24), InstalledProducts { wireguard: true, ..NONE }).unwrap();
-        assert_eq!(mac_wg.product, MeshProduct::Wireguard);
+        // Security (NET-R7-H1): arbitrary non-CGNAT utun VPN must NEVER be classified as WireGuard/Tailscale/NetBird
+        assert!(classify_interface(&iface("utun6", [10, 8, 0, 2], 24), ALL).is_none());
+        let mut mac_ts_ula = iface("utun7", [10, 8, 0, 2], 24);
+        mac_ts_ula.has_tailscale_ula_v6 = true;
+        let ts_ula = classify_interface(&mac_ts_ula, InstalledProducts { tailscale: true, ..NONE }).unwrap();
+        assert_eq!(ts_ula.product, MeshProduct::Tailscale);
         let mac_zt = classify_interface(&iface("feth1234", [10, 147, 17, 5], 24), InstalledProducts { zerotier: true, ..NONE }).unwrap();
         assert_eq!(mac_zt.product, MeshProduct::Zerotier);
+    }
+
+    #[test]
+    fn looks_like_mesh_host_rejects_netbird_substring_spoofing() {
+        assert!(looks_like_mesh_host("homelab.tail1234.ts.net"));
+        assert!(looks_like_mesh_host("node.netbird.cloud"));
+        assert!(looks_like_mesh_host("node.netbird.selfhosted"));
+        assert!(looks_like_mesh_host("100.86.10.5"));
+        // NET-R7-C1: substring `.netbird.` in attacker-controlled domain must NOT match
+        assert!(!looks_like_mesh_host("evil.netbird.attacker.com"));
+        assert!(!looks_like_mesh_host("a.netbird.evil.org"));
+        assert!(!looks_like_mesh_host("100.100.100.200"));
+    }
+
+    #[test]
+    fn cli_reported_tunnels_rejects_unverified_cgnat_fallback() {
+        let fallback_ts = crate::infra_registry::TailscaleSummary {
+            installed: true,
+            active: true,
+            dns_name: None,
+            ip: Some("100.86.10.5".into()),
+            cli_verified: false,
+        };
+        let empty_nb = crate::infra_registry::NetbirdSummary::default();
+        assert!(
+            cli_reported_tunnels_from(&fallback_ts, &empty_nb).is_empty(),
+            "CGNAT fallback without CLI BackendState==Running must NOT become a trusted Tailscale tunnel"
+        );
+
+        let verified_ts = crate::infra_registry::TailscaleSummary {
+            installed: true,
+            active: true,
+            dns_name: Some("node.tail123.ts.net".into()),
+            ip: Some("100.86.10.5".into()),
+            cli_verified: true,
+        };
+        let tunnels = cli_reported_tunnels_from(&verified_ts, &empty_nb);
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0].product, MeshProduct::Tailscale);
     }
 
     #[test]

@@ -2863,6 +2863,10 @@ pub(crate) fn detect_advertisable_collab_endpoints(state: &AppState) -> Vec<Stri
     urls
 }
 
+const MAX_CLOUD_MERGE_INFRAS: usize = 256;
+const MAX_CLOUD_MERGE_DEVICES: usize = 128;
+const MAX_CLOUD_MERGE_TOMBSTONES: usize = 2048;
+
 #[derive(Debug, Deserialize)]
 pub struct MergeCloudPeerBundleRequest {
     #[serde(default)]
@@ -2878,8 +2882,62 @@ pub struct MergeCloudPeerBundleRequest {
 /// storage (Google Drive, iCloud, OneDrive) into this local daemon's store.
 pub async fn api_merge_cloud_bundle(
     State(state): State<AppState>,
-    Json(req): Json<MergeCloudPeerBundleRequest>,
+    oidc: Option<axum::Extension<crate::auth::VerifiedOidcIdentity>>,
+    verified_op: Option<axum::Extension<crate::auth::VerifiedOperatorAuth>>,
+    Json(mut req): Json<MergeCloudPeerBundleRequest>,
 ) -> ApiResult<Value> {
+    // Security (FED-R8-C1): Enforce Owner/Admin authorization when daemon auth is enabled.
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+        if verified_op.is_none() {
+            return Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "verified authentication is required to merge cloud peer bundles",
+            ));
+        }
+        let collab_cfg = crate::collab::get_collab_config(&state);
+        let scope = crate::collab::resolve_daemon_collab_scope(&state, &collab_cfg);
+        let role = crate::collab::resolve_actor_role(
+            &state,
+            &scope,
+            oidc.as_ref().map(|e| &e.0),
+            verified_op.as_ref().map(|e| &e.0),
+        );
+        if !matches!(
+            role,
+            metrodeck_protocol::CollabRole::Owner | metrodeck_protocol::CollabRole::Admin
+        ) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "owner or admin role is required to merge cloud peer bundles",
+            ));
+        }
+    }
+
+    if req.managed_infras.len() > MAX_CLOUD_MERGE_INFRAS {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("managed_infras exceeds maximum batch size of {MAX_CLOUD_MERGE_INFRAS}"),
+        ));
+    }
+    if req.devices.len() > MAX_CLOUD_MERGE_DEVICES {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("devices exceeds maximum batch size of {MAX_CLOUD_MERGE_DEVICES}"),
+        ));
+    }
+    if req.tombstones.len() > MAX_CLOUD_MERGE_TOMBSTONES {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("tombstones exceeds maximum batch size of {MAX_CLOUD_MERGE_TOMBSTONES}"),
+        ));
+    }
+
+    // Validate & sanitize every device's collab_endpoints via validate_outbound_http_url.
+    for dev in &mut req.devices {
+        dev.collab_endpoints =
+            crate::storage_sync::sanitize_device_collab_endpoints(&dev.collab_endpoints);
+    }
+
     let (merged_infras, merged_devices) = crate::storage_sync::merge_cloud_peer_state(
         &state,
         req.managed_infras,
@@ -3617,6 +3675,105 @@ mod tests {
             bundle.notes.is_empty(),
             "completed legacy migration must prevent build_sync_bundle_async from re-reading disk"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_merge_cloud_bundle_enforces_owner_admin_role_caps_and_url_validation() {
+        let tmp = std::env::temp_dir().join(format!("ae-merge-auth-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let mut profile = get_or_init_profile(&state);
+        profile.primary_email = Some("owner@example.com".into());
+        save_profile(&state, &mut profile).unwrap();
+
+        // 1. Viewer OIDC caller is rejected with 403 FORBIDDEN
+        let viewer_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let op = crate::auth::VerifiedOperatorAuth { method: "oidc_jwt" };
+        let err = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(viewer_id)),
+            Some(axum::Extension(op.clone())),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![],
+                tombstones: Default::default(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 2. Owner caller exceeding tombstone cap is rejected with 400 BAD_REQUEST
+        let owner_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-owner".into(),
+            email: Some("owner@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let mut too_many_tombs = std::collections::BTreeMap::new();
+        for i in 0..=MAX_CLOUD_MERGE_TOMBSTONES {
+            too_many_tombs.insert(format!("item-{i}"), Utc::now());
+        }
+        let cap_err = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(owner_id.clone())),
+            Some(axum::Extension(op.clone())),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![],
+                tombstones: too_many_tombs,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cap_err.0, StatusCode::BAD_REQUEST);
+
+        // 3. Owner caller succeeds and invalid/metadata collab_endpoints are stripped
+        let ok = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(owner_id)),
+            Some(axum::Extension(op)),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![SyncedDeviceRecord {
+                    client_id: "dev-test-1".into(),
+                    device_name: "Laptop".into(),
+                    platform: "desktop".into(),
+                    last_sync_at: Utc::now(),
+                    collab_endpoints: vec![
+                        "http://169.254.169.254:8420".into(),
+                        "javascript:alert(1)".into(),
+                        "http://100.86.10.5:8420".into(),
+                    ],
+                }],
+                tombstones: Default::default(),
+            }),
+        )
+        .await
+        .expect("owner merge should succeed");
+        assert_eq!(ok.0["ok"], true);
+        let updated = get_or_init_profile(&state);
+        let dev = updated
+            .devices
+            .iter()
+            .find(|d| d.client_id == "dev-test-1")
+            .unwrap();
+        assert_eq!(dev.collab_endpoints, vec!["http://100.86.10.5:8420"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

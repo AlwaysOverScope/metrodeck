@@ -10928,6 +10928,7 @@ mod queue_drain_integration_tests {
                 hosts: vec!["::1".into()],
                 auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
                 configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
             },
         );
 
@@ -11422,6 +11423,7 @@ mod queue_drain_integration_tests {
                 hosts: vec!["::1".into()],
                 auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
                 configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
             },
         );
 
@@ -11516,6 +11518,7 @@ mod queue_drain_integration_tests {
                 hosts: vec!["::1".into()],
                 auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
                 configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
             },
         );
 

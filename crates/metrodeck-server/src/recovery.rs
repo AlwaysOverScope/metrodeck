@@ -3553,6 +3553,7 @@ mod tests {
             hosts: vec!["127.0.0.1".into()],
             auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
             configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
         };
         crate::peer_federation::record_remote_session_route(&remote_id, &peer);
 

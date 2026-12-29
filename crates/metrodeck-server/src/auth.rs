@@ -2036,7 +2036,7 @@ pub async fn daemon_auth_middleware(
         state.config.auth_mode
     } else if !is_non_loopback_peer {
         if let Some(ref cv) = req_client_version {
-            crate::updater::observe_authenticated_client_version(&state, cv);
+            crate::updater::observe_authenticated_client_version(&state, cv, None, None);
         }
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     } else {
@@ -2132,11 +2132,16 @@ pub async fn daemon_auth_middleware(
                 .or_else(|| crate::infra_registry::load_infra_token(&state, "local-pc"));
             match expected {
                 Some(ref exp) if constant_time_eq(token.as_bytes(), exp.as_bytes()) => {
+                    let op_auth = VerifiedOperatorAuth { method: "pairing_token" };
                     if let Some(ref cv) = req_client_version {
-                        crate::updater::observe_authenticated_client_version(&state, cv);
+                        crate::updater::observe_authenticated_client_version(
+                            &state,
+                            cv,
+                            None,
+                            Some(&op_auth),
+                        );
                     }
-                    req.extensions_mut()
-                        .insert(VerifiedOperatorAuth { method: "pairing_token" });
+                    req.extensions_mut().insert(op_auth);
                     apply_branch_ui_csp(is_branch_ui, next.run(req).await)
                 }
                 Some(_) => auth_error_response(StatusCode::UNAUTHORIZED, "invalid pairing token"),
@@ -2156,11 +2161,16 @@ pub async fn daemon_auth_middleware(
                 .filter(|s| !s.is_empty())
             {
                 if constant_time_eq(token.as_bytes(), exp.as_bytes()) {
+                    let op_auth = VerifiedOperatorAuth { method: "pairing_token" };
                     if let Some(ref cv) = req_client_version {
-                        crate::updater::observe_authenticated_client_version(&state, cv);
+                        crate::updater::observe_authenticated_client_version(
+                            &state,
+                            cv,
+                            None,
+                            Some(&op_auth),
+                        );
                     }
-                    req.extensions_mut()
-                        .insert(VerifiedOperatorAuth { method: "pairing_token" });
+                    req.extensions_mut().insert(op_auth);
                     return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
                 }
             }
@@ -2170,12 +2180,17 @@ pub async fn daemon_auth_middleware(
             if token.starts_with(DEVICE_ACCESS_PREFIX) {
                 match verify_device_access_token(&state, &token) {
                     Ok(identity) => {
+                        let op_auth = VerifiedOperatorAuth { method: "device_session" };
                         if let Some(ref cv) = req_client_version {
-                            crate::updater::observe_authenticated_client_version(&state, cv);
+                            crate::updater::observe_authenticated_client_version(
+                                &state,
+                                cv,
+                                Some(&identity),
+                                Some(&op_auth),
+                            );
                         }
                         req.extensions_mut().insert(identity);
-                        req.extensions_mut()
-                            .insert(VerifiedOperatorAuth { method: "device_session" });
+                        req.extensions_mut().insert(op_auth);
                         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
                     }
                     Err((status, msg)) => return auth_error_response(status, msg),
@@ -2206,13 +2221,18 @@ pub async fn daemon_auth_middleware(
             .await
             {
                 Ok(identity) => {
+                    let op_auth = VerifiedOperatorAuth { method: "oidc_jwt" };
                     if let Some(ref cv) = req_client_version {
-                        crate::updater::observe_authenticated_client_version(&state, cv);
+                        crate::updater::observe_authenticated_client_version(
+                            &state,
+                            cv,
+                            Some(&identity),
+                            Some(&op_auth),
+                        );
                     }
                     record_verified_oidc_jwt(issuer, &token);
                     req.extensions_mut().insert(identity);
-                    req.extensions_mut()
-                        .insert(VerifiedOperatorAuth { method: "oidc_jwt" });
+                    req.extensions_mut().insert(op_auth);
                     apply_branch_ui_csp(is_branch_ui, next.run(req).await)
                 }
                 Err((status, msg)) => auth_error_response(status, msg),
