@@ -5,7 +5,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  copyTextToClipboard,
   detectIsMac,
+  isCopyShortcut,
   isPasteShortcut,
   sanitizeTerminalPaste,
   type PasteShortcutEvent,
@@ -145,4 +147,58 @@ test('UI-R6-H2: terminal components intercept textarea paste in capture phase an
   assert.ok(vm.includes('ev.stopImmediatePropagation()'));
   // Ctrl+Shift+V calls ev.preventDefault() so the browser does not also fire a duplicate paste
   assert.match(vm, /if \(mod && ev\.shiftKey && ev\.code === 'KeyV'\) \{\s*ev\.preventDefault\(\);/);
+});
+
+const CTRL_C: PasteShortcutEvent = {
+  type: 'keydown',
+  code: 'KeyC',
+  ctrlKey: true,
+  shiftKey: false,
+  altKey: false,
+  metaKey: false,
+};
+const CMD_C: PasteShortcutEvent = { ...CTRL_C, ctrlKey: false, metaKey: true };
+
+test('Ctrl+C copies off macOS ONLY when text is selected, preserving SIGINT otherwise', () => {
+  assert.equal(isCopyShortcut(CTRL_C, false, true), true);
+  assert.equal(isCopyShortcut(CTRL_C, false, false), false);
+});
+
+test('Ctrl+Shift+C always copies off macOS regardless of selection', () => {
+  assert.equal(isCopyShortcut({ ...CTRL_C, shiftKey: true }, false, true), true);
+  assert.equal(isCopyShortcut({ ...CTRL_C, shiftKey: true }, false, false), true);
+});
+
+test('on macOS Cmd+C copies and Ctrl+C always stays SIGINT', () => {
+  assert.equal(isCopyShortcut(CMD_C, true, true), true);
+  assert.equal(isCopyShortcut(CMD_C, true, false), true);
+  assert.equal(isCopyShortcut({ ...CMD_C, shiftKey: true }, true, false), true);
+  assert.equal(isCopyShortcut(CTRL_C, true, true), false);
+  assert.equal(isCopyShortcut(CTRL_C, true, false), false);
+});
+
+test('Alt+Ctrl+C, Ctrl+Cmd+C, and non-keydown events are not copy shortcuts', () => {
+  assert.equal(isCopyShortcut({ ...CTRL_C, altKey: true }, false, true), false);
+  assert.equal(isCopyShortcut({ ...CTRL_C, metaKey: true }, false, true), false);
+  assert.equal(isCopyShortcut({ ...CTRL_C, type: 'keyup' }, false, true), false);
+});
+
+test('both terminal components wire copy shortcuts, capture-phase copy, fallback clipboard, and macOptionClickForcesSelection', () => {
+  assert.equal(typeof copyTextToClipboard, 'function');
+  for (const rel of [
+    'src/components/AeTmuxTerminal.vue',
+    'src/components/AeVmTerminalPane.vue',
+  ]) {
+    const src = fs.readFileSync(path.join(uiRoot, rel), 'utf8');
+    assert.ok(src.includes('isCopyShortcut'), `${rel} missing isCopyShortcut`);
+    assert.ok(src.includes('copyTextToClipboard'), `${rel} missing copyTextToClipboard`);
+    assert.ok(
+      src.includes("addEventListener('copy', onCopyCapture, true)"),
+      `${rel} missing capture-phase copy listener`
+    );
+    assert.ok(
+      src.includes('macOptionClickForcesSelection: true'),
+      `${rel} missing macOptionClickForcesSelection`
+    );
+  }
 });

@@ -12,7 +12,13 @@ import {
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
 import { stripAnsiControlSequences } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
+import {
+  copyTextToClipboard,
+  detectIsMac,
+  isCopyShortcut,
+  isPasteShortcut,
+  sanitizeTerminalPaste,
+} from '@/utils/terminalPaste';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -212,15 +218,14 @@ function ctxCopySelection() {
   const sel = canvasCtxMenu.value?.selection || term?.getSelection() || '';
   closeCanvasContextMenu();
   if (!sel) return;
-  void navigator.clipboard
-    .writeText(sel)
-    .then(() => {
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) {
       copiedSelection.value = true;
       setTimeout(() => {
         copiedSelection.value = false;
       }, 1200);
-    })
-    .catch(() => {});
+    }
+  });
   term?.focus();
 }
 
@@ -475,11 +480,13 @@ function copySelection() {
   if (!term) return;
   const sel = term.getSelection();
   if (!sel) return;
-  void navigator.clipboard.writeText(sel).then(() => {
-    copiedSelection.value = true;
-    setTimeout(() => {
-      copiedSelection.value = false;
-    }, 1200);
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) {
+      copiedSelection.value = true;
+      setTimeout(() => {
+        copiedSelection.value = false;
+      }, 1200);
+    }
   });
 }
 
@@ -497,6 +504,13 @@ function onPaneMouseDown(ev: MouseEvent) {
   // Preserve xterm text selection on right-click so Copy Selection works cleanly
   if (ev.button === 2) return;
   focusTerminal();
+}
+
+function onCanvasMouseUp(ev: MouseEvent) {
+  if (ev.button === 2) return;
+  if (term?.hasSelection()) {
+    copySelection();
+  }
 }
 
 function attachVmTouchScroll(container: HTMLElement) {
@@ -663,6 +677,7 @@ onMounted(() => {
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,
+    macOptionClickForcesSelection: true,
     allowProposedApi: true,
   });
 
@@ -683,16 +698,33 @@ onMounted(() => {
         term.paste(cleaned);
       }
     };
+    const onCopyCapture = (ev: ClipboardEvent) => {
+      if (!term || !term.hasSelection()) return;
+      const sel = term.getSelection();
+      if (!sel) return;
+      if (ev.clipboardData) {
+        ev.clipboardData.setData('text/plain', sel);
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        copiedSelection.value = true;
+        setTimeout(() => {
+          copiedSelection.value = false;
+        }, 1200);
+      }
+    };
     ta.addEventListener('paste', onPasteCapture, true);
+    ta.addEventListener('copy', onCopyCapture, true);
     cleanupVmPasteCapture = () => {
       ta.removeEventListener('paste', onPasteCapture, true);
+      ta.removeEventListener('copy', onCopyCapture, true);
     };
   }
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
     const mod = ev.ctrlKey || ev.metaKey;
-    if (mod && ev.shiftKey && ev.code === 'KeyC') {
+    if (isCopyShortcut(ev, isMacPlatform, Boolean(term?.hasSelection()))) {
+      ev.preventDefault();
       copySelection();
       return false;
     }
@@ -871,7 +903,12 @@ onUnmounted(() => {
           <button
             type="button"
             class="ae-btn ae-btn--ghost ae-btn--xs"
-            title="Copy selected text (Ctrl+Shift+C)"
+            :title="
+              isMacPlatform
+                ? 'Copy selected text (Cmd+C — hold Option while dragging if app mouse mode is active)'
+                : 'Copy selected text (Ctrl+C / Ctrl+Shift+C — hold Shift while dragging if app mouse mode is active)'
+            "
+            @mousedown.prevent
             @click="copySelection"
           >
             {{ copiedSelection ? 'Copied' : 'Copy' }}
@@ -899,6 +936,7 @@ onUnmounted(() => {
       ref="hostEl"
       class="vm-term-canvas"
       @click="focusTerminal"
+      @mouseup="onCanvasMouseUp"
       @contextmenu.prevent.stop="openCanvasContextMenu"
     />
 
@@ -930,7 +968,7 @@ onUnmounted(() => {
             @click="ctxCopySelection"
           >
             <span>Copy Selection</span>
-            <span class="vm-ctx-kbd mono">Ctrl+Shift+C</span>
+            <span class="vm-ctx-kbd mono">{{ isMacPlatform ? '⌘C' : 'Ctrl+C' }}</span>
           </button>
           <button
             type="button"
