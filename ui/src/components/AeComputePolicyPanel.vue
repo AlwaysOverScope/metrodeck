@@ -75,6 +75,7 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   default_container_image: null,
   preferred_container_runtime: null,
   max_cache_mb: null,
+  job_priority: 50,
   updated_at: null,
 });
 
@@ -487,6 +488,7 @@ async function saveAdvancedQuotas() {
       max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
       max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
       preferred_container_runtime: prefRt,
+      job_priority: Math.max(0, Math.min(100, Math.round(Number(policy.job_priority ?? 50)))),
       total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
       total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
       total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
@@ -494,6 +496,22 @@ async function saveAdvancedQuotas() {
     'Machine access & limits saved'
   );
 }
+
+const priorityPresets: Array<{ label: string; value: number }> = [
+  { label: 'Primary', value: 90 },
+  { label: 'High', value: 75 },
+  { label: 'Normal', value: 50 },
+  { label: 'Fallback', value: 20 },
+];
+
+const priorityTierLabel = computed(() => {
+  const p = Number(policy.job_priority ?? 50);
+  if (p >= 85) return 'Primary';
+  if (p >= 65) return 'High';
+  if (p >= 35) return 'Normal';
+  if (p >= 15) return 'Fallback';
+  return 'Last Resort';
+});
 
 const modeOptions: Array<{ id: HostComputeMode; label: string; hint: string }> = [
   { id: 'active', label: 'Always', hint: 'Agents with permission can use this machine anytime' },
@@ -638,6 +656,12 @@ onMounted(() => {
       >
         Auto-Allow Isolated Builds
       </span>
+      <span
+        class="ae-pill"
+        :class="(policy.job_priority ?? 50) >= 75 ? 'ae-pill--emerald' : (policy.job_priority ?? 50) <= 25 ? 'ae-pill--amber' : ''"
+      >
+        Priority {{ policy.job_priority ?? 50 }} · {{ priorityTierLabel }}
+      </span>
       <template v-if="capabilities">
         <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
         <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
@@ -689,6 +713,37 @@ onMounted(() => {
         <label class="compute-check">
           <input v-model="policy.reclaim_on_owner_active" type="checkbox" />
           <span>Cut off agent builds automatically when I return (in When Away mode)</span>
+        </label>
+      </div>
+
+      <div class="overline" style="margin-top: 2px">Job Routing Priority</div>
+      <div class="compute-budget-hint">
+        Higher-priority machines receive offloaded jobs and long builds first when agents route
+        with <code class="mono">infra_id="auto"</code> or check the machine catalog.
+      </div>
+      <div class="compute-priority-row">
+        <div class="ae-segmented" role="group" aria-label="Job routing priority presets">
+          <button
+            v-for="preset in priorityPresets"
+            :key="preset.value"
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': Number(policy.job_priority ?? 50) === preset.value }"
+            @click="policy.job_priority = preset.value"
+          >
+            {{ preset.label }} ({{ preset.value }})
+          </button>
+        </div>
+        <label class="compute-priority-input">
+          <span class="ae-label" style="margin: 0">Score (0–100)</span>
+          <input
+            v-model.number="policy.job_priority"
+            type="number"
+            min="0"
+            max="100"
+            class="ae-input ae-input--sm mono"
+            style="width: 78px"
+          />
         </label>
       </div>
 
@@ -1069,6 +1124,20 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 10px;
   align-items: end;
+}
+
+.compute-priority-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compute-priority-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .compute-budget-hint {

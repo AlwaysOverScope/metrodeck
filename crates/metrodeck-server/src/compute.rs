@@ -602,6 +602,22 @@ impl ComputeManager {
         guard.values().filter(|e| e.infra_id == infra_id).count() as u32
     }
 
+    /// Count active jobs on `infra_id` that have been running for at least 60 seconds,
+    /// signaling to agents that the machine is already occupied by a long-running build.
+    pub fn active_long_jobs_count_for_infra(&self, infra_id: &str) -> u32 {
+        let now = Utc::now();
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .filter(|j| {
+                j.infra_id == infra_id
+                    && j.status == ComputeJobStatus::Running
+                    && j.started_at
+                        .map(|s| (now - s).num_seconds() >= 60)
+                        .unwrap_or(false)
+            })
+            .count() as u32
+    }
+
     pub(crate) fn insert_job(&self, record: ComputeJobRecord) {
         let mut guard = self.jobs.lock().unwrap();
         guard.push_front(record);
@@ -3337,6 +3353,9 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
     if let Some(cache_opt) = req.max_cache_mb {
         policy.max_cache_mb = cache_opt.map(|m| m.clamp(256, 1_048_576));
     }
+    if let Some(prio) = req.job_priority {
+        policy.job_priority = prio.clamp(0, 100);
+    }
     policy.updated_at = Some(Utc::now());
 }
 
@@ -3568,9 +3587,62 @@ pub struct CatalogQueryOptions {
     pub project_id: Option<String>,
     pub toolchain: Option<String>,
     pub min_memory_mb: Option<u64>,
+    /// Optional workload hint: `"quick"` or `"long_build"`. When `"long_build"`, higher-priority
+    /// remote offload machines with free slots are boosted over `local-pc` and busy hosts.
+    pub workload_kind: Option<String>,
     pub include_paused: bool,
     /// True for operator REST UI calls (always sees full fleet); false for agent MCP calls.
     pub operator_mode: bool,
+}
+
+fn describe_priority_tier(priority: u8) -> &'static str {
+    if priority >= 85 {
+        "Primary"
+    } else if priority >= 65 {
+        "High"
+    } else if priority >= 35 {
+        "Normal"
+    } else if priority >= 15 {
+        "Fallback"
+    } else {
+        "Last Resort"
+    }
+}
+
+fn build_entry_routing_hint(
+    job_priority: u8,
+    is_local: bool,
+    accepting_jobs: bool,
+    active_jobs: u32,
+    max_concurrent_jobs: u32,
+    active_long_jobs: u32,
+    has_other_accepting_remote: bool,
+) -> String {
+    let tier = describe_priority_tier(job_priority);
+    if !accepting_jobs {
+        if active_jobs >= max_concurrent_jobs {
+            return format!(
+                "Priority {job_priority} ({tier}) · full ({active_jobs}/{max_concurrent_jobs} slots busy) — pick another machine"
+            );
+        }
+        return format!("Priority {job_priority} ({tier}) · not currently accepting jobs");
+    }
+    if active_long_jobs > 0 {
+        return format!(
+            "Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots ({active_long_jobs} long build active) — prefer a free machine for another long build"
+        );
+    }
+    if is_local && has_other_accepting_remote && job_priority <= 50 {
+        return format!(
+            "Priority {job_priority} ({tier}) · local session host ({active_jobs}/{max_concurrent_jobs} slots) — prefer a higher-priority offload PC for long builds"
+        );
+    }
+    if job_priority >= 75 {
+        return format!(
+            "Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots busy · preferred for offloaded & long builds"
+        );
+    }
+    format!("Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots busy")
 }
 
 fn score_catalog_entry(
@@ -3583,6 +3655,10 @@ fn score_catalog_entry(
     requested_toolchain: Option<&str>,
     min_memory_mb: Option<u64>,
     supported_isolations: &[ComputeIsolationMode],
+    job_priority: u8,
+    is_local: bool,
+    workload_kind: Option<&str>,
+    active_long_jobs: u32,
 ) -> u8 {
     if !accepting_jobs || health == HealthState::Offline || active_jobs >= max_concurrent_jobs {
         return 0;
@@ -3596,6 +3672,24 @@ fn score_catalog_entry(
     };
     if score == 0 {
         return 0;
+    }
+
+    // Operator-configured machine priority (0..=100, neutral 50 -> +/- 30 points).
+    let priority_delta = ((job_priority as i32 - 50) * 3) / 5;
+    score += priority_delta;
+
+    // Penalize machines already carrying active jobs / long builds so concurrent work spreads out.
+    score -= (active_jobs as i32) * 4;
+    let is_long_build = workload_kind
+        .map(|w| matches!(w.trim().to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
+        .unwrap_or(false);
+    if is_long_build {
+        if !is_local {
+            score += 12;
+        } else {
+            score -= 10;
+        }
+        score -= (active_long_jobs as i32) * 12;
     }
 
     if let Some(t) = telemetry {
@@ -3643,7 +3737,7 @@ fn score_catalog_entry(
         score += 10;
     }
 
-    score.clamp(0, 100) as u8
+    score.clamp(1, 100) as u8
 }
 
 async fn fetch_remote_capabilities_inner(
@@ -3873,6 +3967,7 @@ pub async fn build_compute_catalog(
                     authorized_tiers.push(ComputeAccessTier::DirectSsh);
                 }
 
+                let active_long_jobs = state.compute.active_long_jobs_count_for_infra("local-pc");
                 let score = score_catalog_entry(
                     HealthState::Healthy,
                     accepting,
@@ -3883,6 +3978,10 @@ pub async fn build_compute_catalog(
                     opts.toolchain.as_deref(),
                     opts.min_memory_mb,
                     &supported,
+                    policy.job_priority,
+                    true,
+                    opts.workload_kind.as_deref(),
+                    active_long_jobs,
                 );
 
                 let isolation_posture = Some(if caps.docker_available {
@@ -3931,6 +4030,9 @@ pub async fn build_compute_catalog(
                     authorized_tiers,
                     requires_approval_for_isolated: !iso_ok,
                     requires_approval_for_direct_ssh: !ssh_ok,
+                    job_priority: policy.job_priority,
+                    active_long_jobs,
+                    routing_hint: String::new(),
                     recommendation_score: score,
                     tags: vec!["local".into(), "host".into()],
                     ssh_configured: false,
@@ -4103,6 +4205,7 @@ pub async fn build_compute_catalog(
         let active_transport = active_endpoint
             .as_deref()
             .map(|u| classify_endpoint_transport(u).to_string());
+        let active_long_jobs = state.compute.active_long_jobs_count_for_infra(&infra.id);
         let score = score_catalog_entry(
             infra.health,
             accepting,
@@ -4113,6 +4216,10 @@ pub async fn build_compute_catalog(
             opts.toolchain.as_deref(),
             opts.min_memory_mb,
             &supported,
+            policy.job_priority,
+            false,
+            opts.workload_kind.as_deref(),
+            active_long_jobs,
         );
 
         let remote_iso_posture = caps.as_ref().map(|c| {
@@ -4164,15 +4271,33 @@ pub async fn build_compute_catalog(
             authorized_tiers,
             requires_approval_for_isolated: !iso_ok,
             requires_approval_for_direct_ssh: !ssh_ok,
+            job_priority: policy.job_priority,
+            active_long_jobs,
+            routing_hint: String::new(),
             recommendation_score: score,
             tags: infra.tags.clone(),
             ssh_configured,
         });
     }
 
+    let has_accepting_remote = entries.iter().any(|e| !e.is_local && e.accepting_jobs);
+    for entry in &mut entries {
+        entry.routing_hint = build_entry_routing_hint(
+            entry.job_priority,
+            entry.is_local,
+            entry.accepting_jobs,
+            entry.active_jobs,
+            entry.max_concurrent_jobs,
+            entry.active_long_jobs,
+            has_accepting_remote,
+        );
+    }
+
     entries.sort_by(|a, b| {
-        b.recommendation_score
-            .cmp(&a.recommendation_score)
+        b.accepting_jobs
+            .cmp(&a.accepting_jobs)
+            .then_with(|| b.recommendation_score.cmp(&a.recommendation_score))
+            .then_with(|| b.job_priority.cmp(&a.job_priority))
             .then_with(|| a.is_local.cmp(&b.is_local))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -4181,6 +4306,57 @@ pub async fn build_compute_catalog(
         .iter()
         .find(|e| e.accepting_jobs && e.recommendation_score > 0)
         .map(|e| e.infra_id.clone());
+
+    // Dedicated recommendation for long builds / heavy test suites:
+    // Strongly prefers higher-priority remote offload machines with free slots and zero active
+    // long builds over local-pc or machines already busy with a long build.
+    let recommended_for_long_builds_infra_id = entries
+        .iter()
+        .filter(|e| e.accepting_jobs && e.recommendation_score > 0)
+        .max_by_key(|e| {
+            let remote_bonus: i32 = if !e.is_local { 20 } else { 0 };
+            let free_long_bonus: i32 = if e.active_long_jobs == 0 { 15 } else { -15 * (e.active_long_jobs as i32) };
+            let prio_weight: i32 = (e.job_priority as i32) * 2;
+            let score_weight: i32 = e.recommendation_score as i32;
+            (
+                prio_weight + score_weight + remote_bonus + free_long_bonus,
+                e.job_priority,
+                !e.is_local,
+            )
+        })
+        .map(|e| e.infra_id.clone());
+
+    let routing_guidance = {
+        let accepting: Vec<&ComputeCatalogEntry> =
+            entries.iter().filter(|e| e.accepting_jobs).collect();
+        if accepting.is_empty() {
+            "No Operator Fleet machines are currently accepting new jobs.".to_string()
+        } else {
+            let order = accepting
+                .iter()
+                .take(4)
+                .map(|e| {
+                    format!(
+                        "{} (id={}, priority {}, {}/{} slots)",
+                        e.name, e.infra_id, e.job_priority, e.active_jobs, e.max_concurrent_jobs
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" > ");
+            if let Some(ref long_id) = recommended_for_long_builds_infra_id {
+                let long_name = entries
+                    .iter()
+                    .find(|e| &e.infra_id == long_id)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or(long_id.as_str());
+                format!(
+                    "Priority order: {order}. For long builds or heavy test suites (>60s), offload to '{long_name}' (infra_id='{long_id}') or pass infra_id='auto' with workload_kind='long_build' to operator_fleet_run."
+                )
+            } else {
+                format!("Priority order: {order}.")
+            }
+        }
+    };
 
     let catalog_authorized = opts.operator_mode
         || global_catalog_decision.effect == PolicyEffect::Allow
@@ -4212,6 +4388,8 @@ pub async fn build_compute_catalog(
         entries,
         gated_station_count,
         recommended_infra_id,
+        recommended_for_long_builds_infra_id,
+        routing_guidance,
         generated_at: Utc::now(),
     }
 }
@@ -8642,6 +8820,8 @@ pub struct ComputeCatalogQuery {
     #[serde(default)]
     pub min_memory_mb: Option<u64>,
     #[serde(default)]
+    pub workload_kind: Option<String>,
+    #[serde(default)]
     pub include_paused: Option<bool>,
 }
 
@@ -8657,6 +8837,7 @@ pub async fn api_compute_catalog(
             project_id: q.project_id,
             toolchain: q.toolchain,
             min_memory_mb: q.min_memory_mb,
+            workload_kind: q.workload_kind,
             include_paused: q.include_paused.unwrap_or(true),
             operator_mode: true,
         },
@@ -11860,6 +12041,7 @@ mod tests {
                 project_id: None,
                 toolchain: None,
                 min_memory_mb: None,
+                workload_kind: None,
                 include_paused: true,
                 operator_mode: true,
             },
@@ -13335,6 +13517,7 @@ mod tests {
                 project_id: Some("ore-proj".into()),
                 toolchain: None,
                 min_memory_mb: None,
+                workload_kind: None,
                 include_paused: true,
                 operator_mode: false,
             },
@@ -13766,6 +13949,7 @@ mod tests {
                 project_id: None,
                 toolchain: None,
                 min_memory_mb: None,
+                workload_kind: None,
                 include_paused: true,
                 operator_mode: false,
             },
@@ -13864,6 +14048,182 @@ mod tests {
             None,
             "host-strict-iso"
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn machine_job_priority_and_long_build_routing_rank_higher_priority_and_avoid_busy_hosts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-job-prio-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        // 1. Default job_priority is 50; patch clamps to 0..=100
+        assert_eq!(ComputeHostPolicy::default().job_priority, 50);
+        let mut local_pol = ComputeHostPolicy::default();
+        apply_compute_policy_patch(
+            &mut local_pol,
+            &UpdateComputePolicyRequest {
+                job_priority: Some(150),
+                ..Default::default()
+            },
+        );
+        assert_eq!(local_pol.job_priority, 100);
+
+        // Set local-pc to low/fallback priority (20)
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                job_priority: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Register two remote machines: primary workstation (priority 90) and secondary laptop (priority 65)
+        for (id, name, prio) in [
+            ("host-primary-pc", "PrimaryBuildPC", 90u8),
+            ("host-secondary-pc", "SecondaryBuildPC", 65u8),
+        ] {
+            state
+                .store
+                .upsert_managed_infra(ManagedInfraSpec {
+                    id: id.into(),
+                    name: name.into(),
+                    mode: ManagedInfraMode::HostNode,
+                    endpoint: "http://127.0.0.1:9".into(),
+                    endpoints: vec![],
+                    connectivity: Default::default(),
+                    auth_mode: InfraAuthMode::Disabled,
+                    oidc: None,
+                    allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                    drivers: vec!["docker".into()],
+                    has_credentials: false,
+                    health: HealthState::Healthy,
+                    version: Some("0.4.3".into()),
+                    last_seen_at: Some(now),
+                    setup_state: None,
+                    setup_error: None,
+                    setup_steps: vec![],
+                    last_setup_at: None,
+                    strict_mode: false,
+                    ssh_target: None,
+                    ssh_port: None,
+                    ssh_secret_id: None,
+                    compute_policy: ComputeHostPolicy {
+                        job_priority: prio,
+                        max_concurrent_jobs: 2,
+                        ..ComputeHostPolicy::default()
+                    },
+                    tags: vec![],
+                    metadata: BTreeMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // 2. Catalog ranks PrimaryBuildPC (90) > SecondaryBuildPC (65) > local-pc (20)
+        let cat = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                workload_kind: Some("long_build".into()),
+                include_paused: true,
+                operator_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(cat.recommended_infra_id.as_deref(), Some("host-primary-pc"));
+        assert_eq!(
+            cat.recommended_for_long_builds_infra_id.as_deref(),
+            Some("host-primary-pc")
+        );
+        assert!(
+            cat.routing_guidance.contains("PrimaryBuildPC"),
+            "routing_guidance should name highest-priority offload PC: {}",
+            cat.routing_guidance
+        );
+        let primary = cat
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "host-primary-pc")
+            .unwrap();
+        assert_eq!(primary.job_priority, 90);
+        assert!(primary.routing_hint.contains("Primary"));
+
+        // 3. Simulate a long build already chewing away on PrimaryBuildPC (>60s elapsed) + full slots ->
+        // SecondaryBuildPC becomes recommended for the next long build!
+        for idx in 0..2 {
+            let jid = format!("cjob_long_{idx}");
+            let _rx = state
+                .compute
+                .register_active(&jid, "host-primary-pc", None);
+            state.compute.insert_job(ComputeJobRecord {
+                job_id: jid,
+                infra_id: "host-primary-pc".into(),
+                infra_name: "PrimaryBuildPC".into(),
+                project_id: None,
+                requester_entity_id: None,
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation_used: ComputeIsolationMode::Container,
+                command: "cargo build --release".into(),
+                workdir: None,
+                status: ComputeJobStatus::Running,
+                exit_code: None,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                artifacts_fetched: vec![],
+                artifacts_archive_b64: None,
+                error: None,
+                kill_reason: None,
+                created_at: now - chrono::Duration::seconds(180),
+                started_at: Some(now - chrono::Duration::seconds(175)),
+                finished_at: None,
+                duration_ms: None,
+                effective_cpus: None,
+                effective_memory_mb: None,
+                effective_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                limits_enforcement: None,
+                isolation_details: None,
+                sync_manifest: None,
+                container_runtime: None,
+                host_version: None,
+            });
+        }
+
+        let cat_busy = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                workload_kind: Some("long_build".into()),
+                include_paused: true,
+                operator_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            cat_busy.recommended_for_long_builds_infra_id.as_deref(),
+            Some("host-secondary-pc"),
+            "when PrimaryBuildPC is full with long builds, long builds must route to SecondaryBuildPC"
+        );
+        let primary_busy = cat_busy
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "host-primary-pc")
+            .unwrap();
+        assert_eq!(primary_busy.active_long_jobs, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

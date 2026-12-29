@@ -109,6 +109,11 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "description": "Optional minimum free RAM in MiB needed for the workload."
                     },
+                    "workload_kind": {
+                        "type": "string",
+                        "enum": ["quick", "long_build"],
+                        "description": "Optional workload hint. Pass 'long_build' before running long compiles, full test suites, or heavy workloads (>60s) so MetroDeck ranks higher-priority offload PCs with free slots ahead of local-pc or busy machines and populates recommended_for_long_builds_infra_id."
+                    },
                     "include_paused": {
                         "type": "boolean",
                         "description": "Include Operator Fleet hosts currently paused, draining, or in owner-present mode (default true)."
@@ -158,7 +163,16 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "infra_id": {
                         "type": "string",
-                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc')."
+                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc'), OR 'auto' to automatically route to the highest-priority authorized available machine (especially useful with workload_kind='long_build' to offload long builds onto another PC)."
+                    },
+                    "workload_kind": {
+                        "type": "string",
+                        "enum": ["quick", "long_build"],
+                        "description": "Optional workload hint ('quick' or 'long_build'). When infra_id='auto' and workload_kind='long_build' (or timeout_secs >= 180), MetroDeck picks the highest-priority available offload PC with free slots instead of local-pc or a machine already chewing on a long build."
+                    },
+                    "toolchain": {
+                        "type": "string",
+                        "description": "Optional preferred toolchain when infra_id='auto' (e.g. 'rust', 'node', 'docker')."
                     },
                     "command": {
                         "type": "string",
@@ -1639,7 +1653,7 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
         "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
     };
     let instructions = format!(
-        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. When running authorized workloads on the Operator Fleet, call `operator_fleet_catalog` to discover authorized hosts, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. Before running a long build, full test suite, or heavy compile (expected >60s or heavy CPU/RAM), call `operator_fleet_catalog(workload_kind='long_build')` to check operator-configured machine priorities (`job_priority`, `routing_guidance`, and `recommended_for_long_builds_infra_id`) and spawn the work on the highest-priority available offload PC (or pass `infra_id='auto'` with `workload_kind='long_build'` to `operator_fleet_run`) instead of hogging a lower-priority or local machine. When running authorized workloads on the Operator Fleet, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -5256,6 +5270,12 @@ async fn execute_mcp_tool_direct(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             let min_memory_mb = args.get("min_memory_mb").and_then(|v| v.as_u64());
+            let workload_kind = args
+                .get("workload_kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let include_paused = args
                 .get("include_paused")
                 .and_then(|v| v.as_bool())
@@ -5267,6 +5287,7 @@ async fn execute_mcp_tool_direct(
                     project_id: pid,
                     toolchain,
                     min_memory_mb,
+                    workload_kind,
                     include_paused,
                     operator_mode: false,
                 },
@@ -5544,7 +5565,7 @@ async fn execute_mcp_tool_direct(
             }
         }
         "operator_fleet_run" | "compute_run" => {
-            let infra_id = args
+            let raw_infra_id = args
                 .get("infra_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
@@ -5556,8 +5577,8 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            if infra_id.is_empty() || command.is_empty() {
-                return mcp_tool_err("infra_id and command are required");
+            if raw_infra_id.is_empty() || command.is_empty() {
+                return mcp_tool_err("infra_id and command are required (pass infra_id='auto' to route by machine priority)");
             }
             let access_tier = match args
                 .get("access_tier")
@@ -5566,6 +5587,89 @@ async fn execute_mcp_tool_direct(
             {
                 "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
                 _ => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
+            };
+            let timeout_secs_hint = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let workload_kind_arg = args
+                .get("workload_kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    if timeout_secs_hint.unwrap_or(0) >= 180 {
+                        Some("long_build".into())
+                    } else {
+                        None
+                    }
+                });
+            let toolchain_arg = args
+                .get("toolchain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let infra_id = if raw_infra_id.eq_ignore_ascii_case("auto") {
+                let pid_auto = resolve_pid().ok();
+                let auto_cat = crate::compute::build_compute_catalog(
+                    state,
+                    &crate::compute::CatalogQueryOptions {
+                        requester_entity_id: ctx.agent_id.clone(),
+                        project_id: pid_auto,
+                        toolchain: toolchain_arg,
+                        min_memory_mb: args.get("max_memory_mb").and_then(|v| v.as_u64()),
+                        workload_kind: workload_kind_arg.clone(),
+                        include_paused: false,
+                        operator_mode: false,
+                    },
+                )
+                .await;
+                let prefer_long = workload_kind_arg
+                    .as_deref()
+                    .map(|w| matches!(w.to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
+                    .unwrap_or(false);
+                let chosen = if prefer_long {
+                    auto_cat
+                        .recommended_for_long_builds_infra_id
+                        .as_deref()
+                        .and_then(|id| {
+                            auto_cat.entries.iter().find(|e| {
+                                e.infra_id == id
+                                    && e.accepting_jobs
+                                    && e.authorized_tiers.contains(&access_tier)
+                            })
+                        })
+                        .or_else(|| {
+                            auto_cat.entries.iter().find(|e| {
+                                e.accepting_jobs && e.authorized_tiers.contains(&access_tier)
+                            })
+                        })
+                } else {
+                    auto_cat.entries.iter().find(|e| {
+                        e.accepting_jobs && e.authorized_tiers.contains(&access_tier)
+                    })
+                };
+                if let Some(entry) = chosen {
+                    entry.infra_id.clone()
+                } else if let Some(best) = auto_cat
+                    .recommended_for_long_builds_infra_id
+                    .as_deref()
+                    .or(auto_cat.recommended_infra_id.as_deref())
+                {
+                    return mcp_tool_err(format!(
+                        "permission_required: highest-priority available machine '{best}' requires operator approval for '{}' — call operator_fleet_request_access(access_tier='{}', infra_id='{best}', reason='...') first. {}",
+                        access_tier.as_str(),
+                        access_tier.as_str(),
+                        auto_cat.routing_guidance
+                    ));
+                } else {
+                    return mcp_tool_err(format!(
+                        "no available Operator Fleet machine is currently accepting jobs for infra_id='auto'. {}",
+                        auto_cat.routing_guidance
+                    ));
+                }
+            } else {
+                raw_infra_id
             };
             let isolation = args
                 .get("isolation")
@@ -9771,6 +9875,125 @@ mod tests {
             assert_eq!(n.channel, "agent_notifications");
             assert_ne!(n.channel, "approvals");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_operator_fleet_auto_routing_respects_machine_priority_and_long_build_guidance() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-prio-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        // Lower local-pc priority to 20 and allow catalog browsing so agent can inspect machines
+        crate::compute::update_local_compute_policy(
+            &state,
+            &metrodeck_protocol::UpdateComputePolicyRequest {
+                catalog_requires_approval: Some(false),
+                job_priority: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Add high-priority remote machine (priority 90)
+        state
+            .store
+            .upsert_managed_infra(metrodeck_protocol::ManagedInfraSpec {
+                id: "host-fast-build".into(),
+                name: "FastBuildPC".into(),
+                mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+                endpoint: "http://127.0.0.1:9".into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: metrodeck_protocol::HealthState::Healthy,
+                version: Some("0.4.3".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: metrodeck_protocol::ComputeHostPolicy {
+                    catalog_requires_approval: false,
+                    job_priority: 90,
+                    ..Default::default()
+                },
+                tags: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let ctx = McpHttpQuery {
+            agent_id: Some("test-agent-prio".into()),
+            project_id: Some("test-proj-prio".into()),
+            agent_name: Some("Builder".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. operator_fleet_catalog with workload_kind='long_build' returns FastBuildPC as recommended_for_long_builds_infra_id
+        let cat_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "operator_fleet_catalog",
+            &json!({ "workload_kind": "long_build" }),
+        )
+        .await;
+        assert_ne!(cat_res["isError"], true);
+        let cat_json: Value =
+            serde_json::from_str(cat_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            cat_json["recommended_for_long_builds_infra_id"],
+            json!("host-fast-build")
+        );
+        assert!(cat_json["routing_guidance"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FastBuildPC"));
+
+        // 2. operator_fleet_run with infra_id='auto' and workload_kind='long_build' before approval
+        // prompts with permission_required naming the highest-priority host ('host-fast-build')!
+        let run_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "operator_fleet_run",
+            &json!({
+                "infra_id": "auto",
+                "workload_kind": "long_build",
+                "command": "cargo test --workspace"
+            }),
+        )
+        .await;
+        assert_eq!(run_res["isError"], true);
+        let err_text = run_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_text.contains("permission_required") && err_text.contains("host-fast-build"),
+            "auto routing should name highest-priority host 'host-fast-build': {err_text}"
+        );
+
+        // 3. Initialize instructions teach agents to route long builds onto higher-priority PCs
+        let init = initialize_result(None);
+        let instr = init["instructions"].as_str().unwrap();
+        assert!(instr.contains("workload_kind='long_build'"));
+        assert!(instr.contains("recommended_for_long_builds_infra_id"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

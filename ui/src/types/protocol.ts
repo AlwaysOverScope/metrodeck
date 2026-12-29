@@ -1765,6 +1765,8 @@ export interface ComputeHostPolicy {
   default_container_image?: string | null;
   preferred_container_runtime?: string | null;
   max_cache_mb?: number | null;
+  /** Operator-configured job routing priority (0..=100, default 50; higher = preferred first). */
+  job_priority?: number;
   updated_at?: string | null;
 }
 
@@ -1833,6 +1835,9 @@ export interface ComputeCatalogEntry {
   authorized_tiers: ComputeAccessTier[];
   requires_approval_for_isolated: boolean;
   requires_approval_for_direct_ssh: boolean;
+  job_priority?: number;
+  active_long_jobs?: number;
+  routing_hint?: string;
   recommendation_score: number;
   tags: string[];
   ssh_configured: boolean;
