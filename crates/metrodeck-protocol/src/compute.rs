@@ -280,12 +280,20 @@ pub struct ComputeHostPolicy {
     /// Optional per-project persistent build cache size cap in MiB (e.g. 16384 for 16 GiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cache_mb: Option<u64>,
+    /// Operator-configured job routing priority (0..=100, default 50). Higher priority machines
+    /// are preferred first for offloaded workloads and long builds (`infra_id="auto"` / catalog ranking).
+    #[serde(default = "default_job_priority")]
+    pub job_priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_job_priority() -> u8 {
+    50
 }
 
 fn default_max_cpu_pct() -> u8 {
@@ -331,6 +339,7 @@ impl Default for ComputeHostPolicy {
             default_container_image: None,
             preferred_container_runtime: None,
             max_cache_mb: None,
+            job_priority: default_job_priority(),
             updated_at: None,
         }
     }
@@ -481,7 +490,16 @@ pub struct ComputeCatalogEntry {
     pub authorized_tiers: Vec<ComputeAccessTier>,
     pub requires_approval_for_isolated: bool,
     pub requires_approval_for_direct_ssh: bool,
-    /// Suitability score 0..=100 accounting for headroom, availability, and requested toolchains.
+    /// Operator-configured job routing priority (0..=100, default 50; higher = preferred first).
+    #[serde(default = "default_job_priority")]
+    pub job_priority: u8,
+    /// Number of active jobs on this machine running >= 60s (helps agents avoid piling long builds onto one PC).
+    #[serde(default)]
+    pub active_long_jobs: u32,
+    /// Concise routing hint for agents (priority tier, slot load, and long-build suitability).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routing_hint: String,
+    /// Suitability score 0..=100 accounting for priority, headroom, availability, and requested toolchains.
     pub recommendation_score: u8,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -512,6 +530,13 @@ pub struct ComputeCatalogResponse {
     pub gated_station_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_infra_id: Option<String>,
+    /// Highest-priority available host recommended specifically for long builds / heavy test suites
+    /// (prefers dedicated/remote higher-priority PCs with free slots over local-pc or busy hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_for_long_builds_infra_id: Option<String>,
+    /// Plain-language routing summary for agents explaining machine priority order and long-build offloading.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routing_guidance: String,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -574,6 +599,9 @@ pub struct ComputeJobRecord {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Hard time limit in seconds enforced by the MetroDeck daemon (auto-kills process group & container on expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_cpus: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -803,6 +831,8 @@ pub struct UpdateComputePolicyRequest {
     pub preferred_container_runtime: Option<Option<String>>,
     #[serde(default)]
     pub max_cache_mb: Option<Option<u64>>,
+    #[serde(default)]
+    pub job_priority: Option<u8>,
 }
 
 /// Summary of a persistent per-project build cache directory stored on an Operator Fleet host.
