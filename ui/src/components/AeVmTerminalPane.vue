@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useSettingsStore } from '@/stores/settings';
-import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
+import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
@@ -22,10 +22,15 @@ import {
 import {
   listenNativeSshData,
   listenNativeSshExit,
+  openExternalUrl,
   sshNativeResize,
   sshNativeScrollback,
   sshNativeWrite,
 } from '@/services/tauriBridge';
+import {
+  createTerminalLinkHandler,
+  registerTerminalLinkProvider,
+} from '@/utils/terminalLinks';
 import type { VmTerminalSession } from '@/types/protocol';
 
 const props = withDefaults(
@@ -663,6 +668,17 @@ defineExpose({
   focusTerminal,
 });
 
+function openVmTerminalLink(url: string) {
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(url);
+    triggerHaptic('tick');
+  } else {
+    void openExternalUrl(url);
+  }
+}
+
+let disposeVmLinkProvider: (() => void) | null = null;
+
 onMounted(() => {
   if (!hostEl.value) return;
 
@@ -679,11 +695,14 @@ onMounted(() => {
     scrollback: 5000,
     macOptionClickForcesSelection: true,
     allowProposedApi: true,
+    linkHandler: createTerminalLinkHandler(openVmTerminalLink),
   });
 
   fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(hostEl.value);
+  const linkDisp = registerTerminalLinkProvider(term, openVmTerminalLink);
+  disposeVmLinkProvider = () => linkDisp.dispose();
   cleanupVmTouchScroll = attachVmTouchScroll(hostEl.value);
 
   if (term.textarea) {
@@ -812,6 +831,10 @@ watch(
 
 onUnmounted(() => {
   disposed = true;
+  if (disposeVmLinkProvider) {
+    disposeVmLinkProvider();
+    disposeVmLinkProvider = null;
+  }
   if (cleanupVmTouchScroll) {
     cleanupVmTouchScroll();
     cleanupVmTouchScroll = null;
