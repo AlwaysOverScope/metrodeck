@@ -1864,9 +1864,15 @@ pub async fn send_prompt_to_tmux(
         }
         if !caption.is_empty() {
             if matches!(runtime, AgentRuntime::Claude) {
-                let mut sp_cmd = tmux_command_for(exec_target, exec_distro.as_deref());
-                sp_cmd.args(["send-keys", "-t", &exact_target, "-l", " "]);
-                let _ = run_tmux_output_with_timeout(&mut sp_cmd, TMUX_READ_TIMEOUT).await;
+                if is_session_in_pty(&exact_target, exec_target).await {
+                    let _ = crate::pty_backend::PtyPool::global()
+                        .send_raw(&exact_target, b" ")
+                        .await;
+                } else {
+                    let mut sp_cmd = tmux_command_for(exec_target, exec_distro.as_deref());
+                    sp_cmd.args(["send-keys", "-t", &exact_target, "-l", " "]);
+                    let _ = run_tmux_output_with_timeout(&mut sp_cmd, TMUX_READ_TIMEOUT).await;
+                }
             }
             let _ = deliver_text_to_tmux_for(
                 &exact_target,
@@ -6883,9 +6889,49 @@ pub async fn collect_agent_background_activity(
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
 
-    // 1. Inspect tmux windows/panes and walk `/proc/<pid>/task/*/children` for active background shells.
-    //    Skipped for native ACP sessions (they have no tmux pane; step 1b walks the ACP child pid).
+    // 1. Inspect metrodeck-pty or legacy tmux panes and walk `/proc/<pid>/task/*/children`
+    //    for active background shells. Skipped for native ACP sessions (step 1b walks ACP pid).
     if spec.transport != metrodeck_protocol::AgentTransport::Acp {
+    let mut handled_by_pty = false;
+    if is_session_in_pty(&sess_name, exec_target).await {
+        if let Some(info) = crate::pty_backend::PtyPool::global()
+            .session_info(&sess_name)
+            .await
+        {
+            if let Some(pty_pid) = info.pid.filter(|p| *p > 0) {
+                handled_by_pty = true;
+                let mut seen_pids: HashSet<u32> = HashSet::new();
+                let mut descendants = Vec::new();
+                let mut visited = HashSet::new();
+                crate::recovery::collect_descendant_pids(pty_pid, 6, &mut visited, &mut descendants);
+                let triples: Vec<(u32, u32, String)> = descendants
+                    .iter()
+                    .filter(|p| **p != pty_pid)
+                    .filter_map(|p| {
+                        let (cmd, _) = read_proc_command(*p)?;
+                        Some((*p, read_proc_ppid(*p).unwrap_or(pty_pid), cmd))
+                    })
+                    .collect();
+                for pid in select_background_job_pids(&triples) {
+                    if !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    let Some((cmd, status)) = read_proc_command(pid) else {
+                        continue;
+                    };
+                    activity.shells.push(AgentBackgroundShell {
+                        id: format!("pid-{pid}"),
+                        pid,
+                        command: cmd,
+                        status,
+                        tmux_window: Some("0:pty".to_string()),
+                        output_preview: None,
+                    });
+                }
+            }
+        }
+    }
+    if !handled_by_pty {
     let mut list_panes_cmd = tmux_command_for(exec_target, exec_distro);
     list_panes_cmd.args([
         "list-panes",
@@ -6983,6 +7029,7 @@ pub async fn collect_agent_background_activity(
                 }
             }
         }
+    }
     }
     }
 
