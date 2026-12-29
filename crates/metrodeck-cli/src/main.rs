@@ -355,6 +355,28 @@ enum Cmd {
         #[arg(long)]
         public_key: String,
     },
+    /// Attach interactively to a persistent `metrodeck-pty` session (falling back to legacy `tmux`).
+    Attach {
+        /// Session name (e.g. `ae_agent_1234` or bare agent id).
+        session: String,
+        /// Override `metrodeck-pty` socket/endpoint path.
+        #[arg(long, env = "METRODECK_PTY_SOCKET")]
+        socket: Option<PathBuf>,
+    },
+    /// Inspect `metrodeck-pty` sidecar health, active PTY sessions, and legacy `tmux` sessions.
+    TerminalStatus,
+    /// Migrate idle legacy `tmux` agent sessions over to `metrodeck-pty` atomically.
+    TerminalMigrate {
+        /// Optional single agent entity ID to migrate.
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Bypass busy/attached/non-resumable safety guards.
+        #[arg(long)]
+        force: bool,
+        /// Inspect what would migrate without spawning or killing any sessions.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1013,6 +1035,126 @@ async fn main() -> Result<()> {
             if !valid {
                 anyhow::bail!("Hybrid Ed25519 + ML-DSA-65 signature verification FAILED");
             }
+        }
+        Cmd::Attach { session, socket } => {
+            use std::io::Write as _;
+            let bare = session.trim().trim_start_matches('=').trim_end_matches(':');
+            let sock = socket.unwrap_or_else(metrodeck_pty::default_socket_path);
+            let ep = metrodeck_pty::client::Endpoint::from_socket_path(&sock);
+
+            let mut attached_opt = None;
+            if let Ok(mut probe) = metrodeck_pty::PtyClient::connect(&ep).await {
+                if probe.info(bare).await.ok().flatten().is_some() {
+                    if let Ok(client) = metrodeck_pty::PtyClient::connect(&ep).await {
+                        attached_opt = Some(client.attach(bare, true).await?);
+                    }
+                }
+            }
+
+            if let Some(attached) = attached_opt {
+                eprintln!("[metrodeck attach: connected to metrodeck-pty session '{bare}' — press Ctrl-] to detach]");
+                let (mut reader, mut writer) = attached.split();
+                let stdin_task = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = stdin.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        if buf[..n].contains(&0x1d) {
+                            let _ = tokio::runtime::Handle::current().block_on(writer.detach());
+                            break;
+                        }
+                        if tokio::runtime::Handle::current()
+                            .block_on(writer.send_bytes(&buf[..n]))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(())
+                });
+                while let Some(ev) = reader.next_event().await? {
+                    match ev {
+                        metrodeck_pty::AttachedEvent::Snapshot { ansi, .. } => {
+                            let mut out = std::io::stdout();
+                            out.write_all(b"\x1b[2J\x1b[H")?;
+                            out.write_all(&ansi)?;
+                            out.flush()?;
+                        }
+                        metrodeck_pty::AttachedEvent::Output(data) => {
+                            let mut out = std::io::stdout();
+                            out.write_all(&data)?;
+                            out.flush()?;
+                        }
+                        metrodeck_pty::AttachedEvent::SessionEvent(
+                            metrodeck_pty::SessionEvent::Exited { exit_code, .. },
+                        ) => {
+                            eprintln!("\r\n[metrodeck-pty: session exited ({exit_code:?})]");
+                            break;
+                        }
+                        metrodeck_pty::AttachedEvent::SessionEvent(_) => {}
+                    }
+                }
+                stdin_task.abort();
+            } else {
+                // Fall back to legacy tmux attach when session is not yet migrated to metrodeck-pty.
+                let mut cmd = std::process::Command::new("tmux");
+                if let Some(tmux_sock) = std::env::var("AE_TMUX_SOCKET")
+                    .ok()
+                    .or_else(|| std::env::var("METRODECK_TMUX_SOCKET").ok())
+                {
+                    let trimmed = tmux_sock.trim();
+                    if !trimmed.is_empty() {
+                        cmd.args(["-L", trimmed]);
+                    }
+                }
+                cmd.args(["attach-session", "-t", &format!("={bare}")]);
+                let status = cmd
+                    .status()
+                    .with_context(|| format!("session '{bare}' not found in metrodeck-pty and failed to invoke legacy tmux"))?;
+                if !status.success() {
+                    bail!("tmux attach exited with status {status}");
+                }
+            }
+        }
+        Cmd::TerminalStatus => {
+            let url = format!(
+                "{}/api/v1/system/terminal/status",
+                opts.server.trim_end_matches('/')
+            );
+            let resp: Value = http
+                .get(&url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::TerminalMigrate {
+            agent_id,
+            force,
+            dry_run,
+        } => {
+            let url = format!(
+                "{}/api/v1/system/terminal/migrate",
+                opts.server.trim_end_matches('/')
+            );
+            let resp: Value = http
+                .post(&url)
+                .json(&serde_json::json!({
+                    "agent_id": agent_id,
+                    "force": force,
+                    "dry_run": dry_run,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
 

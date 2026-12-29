@@ -392,14 +392,14 @@ async fn teardown_project_resources(
             }
         }
         for sess_name in tmux_targets {
-            if let Ok(out) = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &format!("={sess_name}")])
-                .output()
-                .await
+            if crate::tmux::kill_session_for(
+                &sess_name,
+                agent.execution_target,
+                agent.execution_distro.as_deref(),
+            )
+            .await
             {
-                if out.status.success() {
-                    summary.tmux_sessions_killed += 1;
-                }
+                summary.tmux_sessions_killed += 1;
             }
         }
 
@@ -1593,10 +1593,11 @@ pub async fn shutdown_agent(
     let bg_sess_name = sess_name.clone();
     tokio::spawn(async move {
         bg_state.acp.close_session(&bg_id).await;
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &format!("={bg_sess_name}")])
-            .output()
-            .await;
+        let (target, distro) = existing_spec
+            .as_ref()
+            .map(|s| (s.execution_target, s.execution_distro.as_deref()))
+            .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
+        let _ = crate::tmux::kill_session_for(&bg_sess_name, target, distro).await;
         if let Some(ref existing) = existing_spec {
             if let (Some(infra_id), Some(env_id)) = (&existing.infra_id, &existing.environment_id) {
                 crate::infra_registry::remote_infra_destroy_environment(
@@ -3681,10 +3682,12 @@ pub async fn set_agent_transport(
                 }
                 let sess_name =
                     crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
-                let _ = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &format!("={sess_name}")])
-                    .output()
-                    .await;
+                let _ = crate::tmux::kill_session_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await;
             }
             metrodeck_protocol::AgentTransport::Tmux => {
                 engine::clear_acp_inflight_checkpoint(&state, &id);

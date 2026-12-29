@@ -47,15 +47,21 @@ pub struct PtyServer {
     started_at: String,
     sessions: RwLock<HashMap<String, Arc<PtySession>>>,
     shutdown_tx: watch::Sender<bool>,
+    auth_token: Option<String>,
 }
 
 impl PtyServer {
     pub fn new() -> Arc<Self> {
+        Self::with_auth_token(None)
+    }
+
+    pub fn with_auth_token(auth_token: Option<String>) -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             started_at: Utc::now().to_rfc3339(),
             sessions: RwLock::new(HashMap::new()),
             shutdown_tx,
+            auth_token: auth_token.filter(|t| !t.trim().is_empty()),
         })
     }
 
@@ -145,6 +151,7 @@ impl PtyServer {
     }
 
     /// Cross-platform loopback TCP listener (used on Windows and for TCP tests).
+    /// When `auth_token` is configured on the server, writes `<addr>\n<token>` to `addr_file`.
     pub async fn serve_tcp(
         self: Arc<Self>,
         bind_addr: &str,
@@ -158,7 +165,16 @@ impl PtyServer {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
-            std::fs::write(p, local_addr.to_string())?;
+            let content = match &self.auth_token {
+                Some(tok) => format!("{local_addr}\n{tok}\n"),
+                None => format!("{local_addr}\n"),
+            };
+            std::fs::write(p, content)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            }
         }
         let mut shutdown_rx = self.shutdown_subscribe();
         let srv_loop = Arc::clone(&self);
@@ -220,10 +236,20 @@ impl PtyServer {
             _guard: AttachGuard,
         }
         let mut attachments: HashMap<String, Attachment> = HashMap::new();
+        let mut authed = self.auth_token.is_none();
 
         while let Some(frame) = read_frame(&mut reader).await? {
             match frame {
                 Frame::PtyInput { session_id, data } => {
+                    if !authed {
+                        let _ = out_tx
+                            .send(Outbound::Control(ServerMessage::Error {
+                                code: "unauthorized".into(),
+                                message: "authenticate with Hello first".into(),
+                            }))
+                            .await;
+                        continue;
+                    }
                     let sess = self.get_session(&session_id);
                     if let Some(s) = sess {
                         if let Err(e) = s.write_bytes(&data) {
@@ -253,10 +279,35 @@ impl PtyServer {
                         }
                     };
 
+                    if !authed && !matches!(req, ClientRequest::Hello { .. }) {
+                        let _ = out_tx
+                            .send(Outbound::Control(ServerMessage::Error {
+                                code: "unauthorized".into(),
+                                message: "authenticate with Hello first".into(),
+                            }))
+                            .await;
+                        continue;
+                    }
+
                     match req {
                         ClientRequest::Hello {
-                            protocol_version, ..
+                            protocol_version,
+                            auth_token,
+                            ..
                         } => {
+                            if let Some(expected) = &self.auth_token {
+                                let supplied = auth_token.as_deref().unwrap_or("");
+                                if !constant_time_eq(expected.as_bytes(), supplied.as_bytes()) {
+                                    let _ = out_tx
+                                        .send(Outbound::Control(ServerMessage::Error {
+                                            code: "unauthorized".into(),
+                                            message: "invalid metrodeck-pty auth token".into(),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                authed = true;
+                            }
                             if protocol_version != PROTOCOL_VERSION {
                                 let _ = out_tx
                                     .send(Outbound::Control(ServerMessage::Error {
@@ -642,4 +693,15 @@ impl PtyServer {
             .ok()
             .and_then(|g| g.get(id).cloned())
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }

@@ -476,3 +476,58 @@ async fn benchmark_metrodeck_pty_vs_tmux() {
         tmux_list100_ms / pty_list100_ms.max(0.001),
     );
 }
+
+#[tokio::test]
+async fn tcp_loopback_enforces_auth_token_and_runs_session() {
+    let ep_file = unique_sock("tcp-auth");
+    let token = "tok-super-secret-0123456789abcdef";
+    let srv = PtyServer::with_auth_token(Some(token.to_string()));
+    let srv_run = srv.clone();
+    let ep_srv = ep_file.clone();
+    let handle = tokio::spawn(async move {
+        let _ = srv_run.serve_tcp("127.0.0.1:0", Some(&ep_srv)).await;
+    });
+
+    for _ in 0..40 {
+        if ep_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ep_file.exists(), "TCP endpoint descriptor not written");
+
+    let raw = std::fs::read_to_string(&ep_file).unwrap();
+    let mut lines = raw.lines();
+    let addr = lines.next().unwrap().trim().to_string();
+    let stored_token = lines.next().unwrap().trim().to_string();
+    assert_eq!(stored_token, token);
+
+    // 1. Wrong token must be rejected.
+    let bad_ep = metrodeck_pty::client::Endpoint::Tcp {
+        addr: addr.clone(),
+        auth_token: Some("wrong-token".into()),
+    };
+    assert!(PtyClient::connect(&bad_ep).await.is_err());
+
+    // 2. Missing token must be rejected on non-Hello requests (e.g. Ping).
+    let no_tok_ep = metrodeck_pty::client::Endpoint::Tcp {
+        addr: addr.clone(),
+        auth_token: None,
+    };
+    let mut unauth = PtyClient::connect(&no_tok_ep).await.unwrap();
+    assert!(unauth.ping().await.is_err());
+
+    // 3. Valid endpoint file (read by Endpoint::from_socket_path or explicit Tcp) succeeds!
+    let good_ep = metrodeck_pty::client::Endpoint::Tcp {
+        addr,
+        auth_token: Some(stored_token),
+    };
+    let mut client = PtyClient::connect(&good_ep).await.unwrap();
+    client.ping().await.unwrap();
+    let list = client.list().await.unwrap();
+    assert!(list.is_empty());
+
+    client.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_file(&ep_file);
+}

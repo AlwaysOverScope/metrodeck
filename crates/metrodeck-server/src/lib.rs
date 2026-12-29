@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod orchestrator;
 pub mod privacy;
 pub mod pty_backend;
+pub mod pty_migration;
 pub mod queue_supervisor;
 pub mod recovery;
 pub mod resource_guard;

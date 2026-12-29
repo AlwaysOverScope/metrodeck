@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use metrodeck_pty::{
@@ -79,29 +79,25 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Serve { daemonize } => {
             if daemonize {
-                #[cfg(unix)]
-                {
-                    let exe = std::env::current_exe()?;
-                    let mut client = PtyClient::connect_or_spawn(&sock, &exe).await?;
-                    let (pid, _, count) = client.hello("metrodeck-pty-cli").await?;
-                    println!(
-                        "metrodeck-pty running (pid={pid}, socket={}, sessions={count})",
-                        sock.display()
-                    );
-                    return Ok(());
-                }
-                #[cfg(not(unix))]
-                {
-                    bail!("--daemonize is currently Unix-only");
-                }
+                let exe = std::env::current_exe()?;
+                let mut client = PtyClient::connect_or_spawn(&sock, &exe).await?;
+                let (pid, _, count) = client.hello("metrodeck-pty-cli").await?;
+                println!(
+                    "metrodeck-pty running (pid={pid}, socket={}, sessions={count})",
+                    sock.display()
+                );
+                return Ok(());
             }
-            let srv = PtyServer::new();
             #[cfg(unix)]
             {
+                let srv = PtyServer::new();
                 srv.serve_unix(&sock).await?;
             }
             #[cfg(not(unix))]
             {
+                // Per-launch 256-bit OS CSPRNG token for Windows loopback TCP auth.
+                let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+                let srv = PtyServer::with_auth_token(Some(tok));
                 let addr = srv.serve_tcp("127.0.0.1:0", Some(&sock)).await?;
                 println!("metrodeck-pty listening on {addr}");
                 let mut rx = srv.shutdown_subscribe();

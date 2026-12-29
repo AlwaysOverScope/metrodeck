@@ -1,10 +1,12 @@
-//! Optional `metrodeck-pty` sidecar backend for `metrodeck-server`.
+//! `metrodeck-pty` persistent sidecar backend for `metrodeck-server`.
 //!
-//! Selected via `METRODECK_TERMINAL_BACKEND`:
-//! - `tmux` (default): use stock `tmux` CLI (existing behavior, zero regression risk).
-//! - `pty`: use persistent `metrodeck-pty` sidecar (native Unix PTY / Windows ConPTY,
-//!   survives `metrodeck-daemon` self-updates, zero `tmux` subprocesses).
-//! - `auto`: use `pty` on native Windows or whenever `tmux` is unavailable, else `tmux`.
+//! Controlled by `METRODECK_TERMINAL_BACKEND`:
+//! - `auto` (default): automatically uses `metrodeck-pty` for new & restarted native sessions
+//!   whenever the `metrodeck-pty` sidecar binary is available (unless `METRODECK_TMUX_SOCKET`
+//!   explicitly pins an isolated `tmux` test server), while transparently continuing to serve
+//!   any already-running legacy `tmux` sessions until they migrate cleanly when idle.
+//! - `pty`: always use `metrodeck-pty` for native sessions.
+//! - `tmux`: stay exclusively on legacy `tmux` CLI.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,10 +19,11 @@ use metrodeck_pty::{
     default_socket_path, AttachedEvent, PtyClient, PtySignal, SessionEvent, SessionInfo,
     SpawnRequest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminalBackendKind {
     Tmux,
     Pty,
@@ -33,19 +36,75 @@ pub fn configured_backend() -> TerminalBackendKind {
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
+        Some("tmux") | Some("legacy") => TerminalBackendKind::Tmux,
         Some("pty") | Some("metrodeck-pty") => TerminalBackendKind::Pty,
-        Some("auto") => TerminalBackendKind::Auto,
-        _ => TerminalBackendKind::Tmux,
+        _ => TerminalBackendKind::Auto,
     }
 }
 
-/// Returns true when the server should route native terminal operations through `metrodeck-pty`.
+fn has_explicit_tmux_socket_env() -> bool {
+    for key in ["AE_TMUX_SOCKET", "METRODECK_TMUX_SOCKET"] {
+        if std::env::var(key)
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `metrodeck-pty` should be used to spawn new/restarted native sessions.
 pub fn use_pty_for_native(tmux_installed: bool) -> bool {
     match configured_backend() {
         TerminalBackendKind::Pty => true,
         TerminalBackendKind::Tmux => false,
-        TerminalBackendKind::Auto => cfg!(windows) || !tmux_installed,
+        TerminalBackendKind::Auto => {
+            // Respect explicit test/isolation overrides pinned to a custom tmux socket.
+            if has_explicit_tmux_socket_env() {
+                return false;
+            }
+            if resolve_pty_binary().is_some() {
+                return true;
+            }
+            cfg!(windows) || !tmux_installed
+        }
     }
+}
+
+/// Fast synchronous check (no subprocesses) for whether `metrodeck-pty` is preferred for new
+/// native sessions on this host.
+pub fn is_pty_preferred_for_new_native_sessions() -> bool {
+    match configured_backend() {
+        TerminalBackendKind::Pty => true,
+        TerminalBackendKind::Tmux => false,
+        TerminalBackendKind::Auto => {
+            if has_explicit_tmux_socket_env() {
+                return false;
+            }
+            resolve_pty_binary().is_some() || default_socket_path().exists()
+        }
+    }
+}
+
+/// Fast synchronous check for whether we should query `metrodeck-pty` for existing sessions.
+pub fn is_pty_enabled_or_running() -> bool {
+    match configured_backend() {
+        TerminalBackendKind::Tmux => false,
+        TerminalBackendKind::Pty => true,
+        TerminalBackendKind::Auto => {
+            if has_explicit_tmux_socket_env() {
+                return false;
+            }
+            default_socket_path().exists() || resolve_pty_binary().is_some()
+        }
+    }
+}
+
+/// Strip tmux exact-target prefixes (`=`) and pane-target suffixes (`:`) to get the bare session id.
+pub fn bare_session_name(raw: &str) -> &str {
+    raw.trim().trim_start_matches('=').trim_end_matches(':')
 }
 
 /// Locate the sibling `metrodeck-pty` binary next to `metrodeck-daemon` (or on `PATH`).
@@ -67,6 +126,16 @@ pub fn resolve_pty_binary() -> Option<PathBuf> {
             if sibling.is_file() {
                 return Some(sibling);
             }
+            // In `cargo test`, test binaries live in `target/debug/deps/` while `metrodeck-pty`
+            // lives one level up in `target/debug/`.
+            if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                if let Some(parent) = dir.parent() {
+                    let up = parent.join(bin_name);
+                    if up.is_file() {
+                        return Some(up);
+                    }
+                }
+            }
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
@@ -78,6 +147,113 @@ pub fn resolve_pty_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Extract `(cwd, env_map, argv)` from a prepared `tmux new-session ...` argument vector
+/// so `metrodeck-pty` launches with the exact same runtime flags, MCP config, git shims,
+/// resume arguments, and `env -u` sanitization as `tmux.rs` with zero duplicated logic.
+pub fn extract_pty_spawn_from_tmux_args(
+    args: &[String],
+) -> Option<(Option<String>, BTreeMap<String, String>, Vec<String>)> {
+    let mut i = 0;
+    // Advance past optional `-L <socket>` before `new-session`.
+    while i < args.len() {
+        if args[i] == "new-session" {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    if i >= args.len() {
+        return None;
+    }
+
+    let mut cwd: Option<String> = None;
+    let mut env_map = BTreeMap::new();
+    let mut argv = Vec::new();
+    let mut in_command = false;
+
+    while i < args.len() {
+        let tok = &args[i];
+        if in_command {
+            argv.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        match tok.as_str() {
+            "--" => {
+                in_command = true;
+                i += 1;
+            }
+            "-d" => {
+                i += 1;
+            }
+            "-s" | "-x" | "-y" => {
+                i += 2;
+            }
+            "-c" => {
+                if i + 1 < args.len() {
+                    cwd = Some(args[i + 1].clone());
+                }
+                i += 2;
+            }
+            "-e" => {
+                if i + 1 < args.len() {
+                    if let Some((k, v)) = args[i + 1].split_once('=') {
+                        env_map.insert(k.to_string(), v.to_string());
+                    }
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            _ => {
+                in_command = true;
+                argv.push(tok.clone());
+                i += 1;
+            }
+        }
+    }
+
+    if argv.is_empty() {
+        return None;
+    }
+    // Use xterm-256color inside metrodeck-pty (no tmux outer multiplexer).
+    env_map.insert("TERM".into(), "xterm-256color".into());
+    Some((cwd, env_map, argv))
+}
+
+/// Map a tmux symbolic key name (`Enter`, `Escape`, `Down`, `C-c`, etc.) to raw PTY bytes.
+pub fn tmux_key_to_pty_bytes(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "Enter" => Some(b"\r"),
+        "Escape" => Some(b"\x1b"),
+        "Down" => Some(b"\x1b[B"),
+        "Up" => Some(b"\x1b[A"),
+        "Right" => Some(b"\x1b[C"),
+        "Left" => Some(b"\x1b[D"),
+        "Tab" => Some(b"\t"),
+        "BSpace" => Some(b"\x7f"),
+        "C-c" => Some(b"\x03"),
+        "C-d" => Some(b"\x04"),
+        "C-e" => Some(b"\x05"),
+        "C-u" => Some(b"\x15"),
+        "C-l" => Some(b"\x0c"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PtySidecarStatus {
+    pub configured_backend: TerminalBackendKind,
+    pub pty_preferred: bool,
+    pub socket_path: String,
+    pub binary_path: Option<String>,
+    pub sidecar_running: bool,
+    pub sidecar_pid: Option<u32>,
+    pub sidecar_started_at: Option<String>,
+    pub pty_session_count: usize,
 }
 
 /// Persistent pooled RPC client to the local `metrodeck-pty` sidecar.
@@ -99,27 +275,31 @@ impl PtyPool {
         POOL.get_or_init(|| PtyPool::new(default_socket_path()))
     }
 
+    pub fn socket_path(&self) -> &PathBuf {
+        &self.socket_path
+    }
+
+    async fn connect_existing_only(&self) -> Result<PtyClient, String> {
+        let ep = metrodeck_pty::client::Endpoint::from_socket_path(&self.socket_path);
+        let mut c = PtyClient::connect(&ep)
+            .await
+            .map_err(|e| format!("metrodeck-pty not running: {e}"))?;
+        c.ping()
+            .await
+            .map_err(|e| format!("metrodeck-pty ping failed: {e}"))?;
+        Ok(c)
+    }
+
     async fn connect_fresh(&self) -> Result<PtyClient, String> {
-        #[cfg(unix)]
-        {
-            if let Ok(mut c) = PtyClient::connect_unix(&self.socket_path).await {
-                if c.ping().await.is_ok() {
-                    return Ok(c);
-                }
-            }
-            let bin = resolve_pty_binary()
-                .ok_or_else(|| "metrodeck-pty binary not found next to daemon or in PATH".to_string())?;
-            PtyClient::connect_or_spawn(&self.socket_path, &bin)
-                .await
-                .map_err(|e| format!("failed to start/connect metrodeck-pty: {e}"))
+        if let Ok(c) = self.connect_existing_only().await {
+            return Ok(c);
         }
-        #[cfg(not(unix))]
-        {
-            let ep = metrodeck_pty::client::Endpoint::from_socket_path(&self.socket_path);
-            PtyClient::connect(&ep)
-                .await
-                .map_err(|e| format!("failed to connect metrodeck-pty: {e}"))
-        }
+        let bin = resolve_pty_binary().ok_or_else(|| {
+            "metrodeck-pty binary not found next to daemon or in PATH".to_string()
+        })?;
+        PtyClient::connect_or_spawn(&self.socket_path, &bin)
+            .await
+            .map_err(|e| format!("failed to start/connect metrodeck-pty: {e}"))
     }
 
     async fn ensure_connected<'a>(
@@ -133,26 +313,70 @@ impl PtyPool {
         Ok(guard.as_mut().expect("just populated"))
     }
 
-    pub async fn has_session(&self, session_name: &str) -> bool {
-        let name = session_name.trim_start_matches('=');
-        let mut guard = self.client.lock().await;
-        if let Some(c) = guard.as_mut() {
-            if let Ok(info) = c.info(name).await {
-                return info.is_some_and(|s| s.alive);
+    /// Inspect sidecar health without auto-spawning if not already running.
+    pub async fn status(&self) -> PtySidecarStatus {
+        let binary_path = resolve_pty_binary().map(|p| p.to_string_lossy().into_owned());
+        let mut sidecar_running = false;
+        let mut sidecar_pid = None;
+        let mut sidecar_started_at = None;
+        let mut pty_session_count = 0;
+
+        if let Ok(mut c) = self.connect_existing_only().await {
+            if let Ok((pid, started_at, count)) = c.hello("metrodeck-daemon-status").await {
+                sidecar_running = true;
+                sidecar_pid = Some(pid);
+                sidecar_started_at = Some(started_at);
+                pty_session_count = count;
             }
-            *guard = None;
         }
-        let Ok(c) = self.ensure_connected(&mut guard).await else {
+
+        PtySidecarStatus {
+            configured_backend: configured_backend(),
+            pty_preferred: is_pty_preferred_for_new_native_sessions(),
+            socket_path: self.socket_path.to_string_lossy().into_owned(),
+            binary_path,
+            sidecar_running,
+            sidecar_pid,
+            sidecar_started_at,
+            pty_session_count,
+        }
+    }
+
+    /// Check if `session_name` is alive in `metrodeck-pty` WITHOUT auto-spawning the sidecar
+    /// if the socket doesn't even exist yet.
+    pub async fn has_session(&self, session_name: &str) -> bool {
+        if !self.socket_path.exists() {
             return false;
-        };
-        c.info(name)
+        }
+        self.session_info(session_name)
             .await
-            .ok()
-            .flatten()
             .is_some_and(|s| s.alive)
     }
 
+    pub async fn session_info(&self, session_name: &str) -> Option<SessionInfo> {
+        if !self.socket_path.exists() {
+            return None;
+        }
+        let name = bare_session_name(session_name);
+        let mut guard = self.client.lock().await;
+        if let Some(c) = guard.as_mut() {
+            if let Ok(info) = c.info(name).await {
+                return info;
+            }
+            *guard = None;
+        }
+        let Ok(mut fresh) = self.connect_existing_only().await else {
+            return None;
+        };
+        let res = fresh.info(name).await.ok().flatten();
+        *guard = Some(fresh);
+        res
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, String> {
+        if !self.socket_path.exists() {
+            return Ok(Vec::new());
+        }
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_mut() {
             if let Ok(v) = c.list().await {
@@ -175,7 +399,7 @@ impl PtyPool {
         replace: bool,
     ) -> Result<SessionInfo, String> {
         let req = SpawnRequest {
-            id: id.to_string(),
+            id: bare_session_name(id).to_string(),
             argv,
             cwd,
             env,
@@ -196,7 +420,7 @@ impl PtyPool {
     }
 
     pub async fn capture_plain(&self, session_name: &str) -> Result<String, String> {
-        let name = session_name.trim_start_matches('=');
+        let name = bare_session_name(session_name);
         let mut guard = self.client.lock().await;
         let cap = if let Some(c) = guard.as_mut() {
             match c.capture(name, false, 300).await {
@@ -232,7 +456,7 @@ impl PtyPool {
         bracketed_paste: bool,
         append_enter: bool,
     ) -> Result<usize, String> {
-        let name = session_name.trim_start_matches('=');
+        let name = bare_session_name(session_name);
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_mut() {
             if let Ok(n) = c
@@ -249,8 +473,19 @@ impl PtyPool {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn send_raw(&self, session_name: &str, bytes: &[u8]) -> Result<usize, String> {
+        self.send_input(session_name, bytes, false, false).await
+    }
+
+    pub async fn send_key(&self, session_name: &str, key: &str) -> Result<(), String> {
+        let bytes = tmux_key_to_pty_bytes(key)
+            .ok_or_else(|| format!("unsupported symbolic key for metrodeck-pty: {key}"))?;
+        self.send_raw(session_name, bytes).await?;
+        Ok(())
+    }
+
     pub async fn interrupt(&self, session_name: &str) -> Result<(), String> {
-        let name = session_name.trim_start_matches('=');
+        let name = bare_session_name(session_name);
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_mut() {
             if c.signal(name, PtySignal::Int).await.is_ok() {
@@ -265,7 +500,10 @@ impl PtyPool {
     }
 
     pub async fn kill(&self, session_name: &str) -> Result<(), String> {
-        let name = session_name.trim_start_matches('=');
+        if !self.socket_path.exists() {
+            return Ok(());
+        }
+        let name = bare_session_name(session_name);
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_mut() {
             if c.kill(name).await.is_ok() {
@@ -273,8 +511,11 @@ impl PtyPool {
             }
             *guard = None;
         }
-        let c = self.ensure_connected(&mut guard).await?;
-        c.kill(name).await.map_err(|e| e.to_string())
+        if let Ok(mut fresh) = self.connect_existing_only().await {
+            let _ = fresh.kill(name).await;
+            *guard = Some(fresh);
+        }
+        Ok(())
     }
 
     /// Bridge an Axum WebSocket directly to a live `metrodeck-pty` session stream
@@ -286,6 +527,7 @@ impl PtyPool {
         initial_cols: u16,
         initial_rows: u16,
     ) {
+        let bare = bare_session_name(session_name);
         let client = match self.connect_fresh().await {
             Ok(c) => c,
             Err(e) => {
@@ -299,7 +541,7 @@ impl PtyPool {
             }
         };
 
-        let attached = match client.attach(session_name, true).await {
+        let attached = match client.attach(bare, true).await {
             Ok(a) => a,
             Err(e) => {
                 let (mut tx, _) = ws.split();
@@ -403,11 +645,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_selection_defaults_to_tmux_for_zero_regression_rollout() {
-        // Without METRODECK_TERMINAL_BACKEND set, native Linux/macOS stays on tmux.
-        if std::env::var("METRODECK_TERMINAL_BACKEND").is_err() {
-            assert_eq!(configured_backend(), TerminalBackendKind::Tmux);
-            assert!(!use_pty_for_native(true));
-        }
+    fn extract_pty_spawn_parses_tmux_new_session_command() {
+        let args: Vec<String> = vec![
+            "-L",
+            "custom-sock",
+            "new-session",
+            "-d",
+            "-s",
+            "ae-demo-1",
+            "-x",
+            "120",
+            "-y",
+            "36",
+            "-e",
+            "TERM=tmux-256color",
+            "-c",
+            "/workspace/proj",
+            "-e",
+            "AE_AGENT_ID=demo-1",
+            "-e",
+            "PATH=/custom/bin:/usr/bin",
+            "--",
+            "env",
+            "-u",
+            "ANTHROPIC_API_KEY",
+            "claude",
+            "--resume",
+            "conv-123",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let (cwd, env, argv) = extract_pty_spawn_from_tmux_args(&args).expect("parsed");
+        assert_eq!(cwd.as_deref(), Some("/workspace/proj"));
+        assert_eq!(env.get("AE_AGENT_ID").map(String::as_str), Some("demo-1"));
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(
+            argv,
+            vec!["env", "-u", "ANTHROPIC_API_KEY", "claude", "--resume", "conv-123"]
+        );
+    }
+
+    #[test]
+    fn bare_session_name_strips_exact_and_pane_markers() {
+        assert_eq!(bare_session_name("=ae-foo-123:"), "ae-foo-123");
+        assert_eq!(bare_session_name("=ae-foo-123"), "ae-foo-123");
+        assert_eq!(bare_session_name("ae-foo-123"), "ae-foo-123");
+    }
+
+    #[test]
+    fn tmux_key_mapping_covers_control_and_navigation_keys() {
+        assert_eq!(tmux_key_to_pty_bytes("Enter"), Some(b"\r".as_slice()));
+        assert_eq!(tmux_key_to_pty_bytes("Escape"), Some(b"\x1b".as_slice()));
+        assert_eq!(tmux_key_to_pty_bytes("Down"), Some(b"\x1b[B".as_slice()));
+        assert_eq!(tmux_key_to_pty_bytes("C-c"), Some(b"\x03".as_slice()));
     }
 }

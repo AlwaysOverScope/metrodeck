@@ -372,6 +372,7 @@ async fn main() -> anyhow::Result<()> {
         }
         metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
         metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+        metrodeck_server::pty_migration::spawn_pty_migration_supervisor(state.clone());
         metrodeck_server::subagent_pool::spawn_subagent_pool_supervisor(state.clone());
     }
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());

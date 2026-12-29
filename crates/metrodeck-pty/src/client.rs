@@ -21,7 +21,10 @@ type TransportStream = tokio::net::TcpStream;
 pub enum Endpoint {
     #[cfg(unix)]
     Unix(PathBuf),
-    Tcp(String),
+    Tcp {
+        addr: String,
+        auth_token: Option<String>,
+    },
 }
 
 impl Endpoint {
@@ -32,12 +35,14 @@ impl Endpoint {
         }
         #[cfg(not(unix))]
         {
-            let addr = std::fs::read_to_string(path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let raw = std::fs::read_to_string(path).unwrap_or_default();
+            let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+            let addr = lines
+                .next()
+                .map(ToString::to_string)
                 .unwrap_or_else(|| "127.0.0.1:18429".to_string());
-            Self::Tcp(addr)
+            let auth_token = lines.next().map(ToString::to_string);
+            Self::Tcp { addr, auth_token }
         }
     }
 }
@@ -76,26 +81,34 @@ impl PtyClient {
         match endpoint {
             #[cfg(unix)]
             Endpoint::Unix(p) => Self::connect_unix(p).await,
-            Endpoint::Tcp(addr) => Self::connect_tcp(addr).await,
+            Endpoint::Tcp { addr, auth_token } => {
+                let mut c = Self::connect_tcp(addr).await?;
+                if let Some(tok) = auth_token {
+                    c.hello_with_token("metrodeck-client", Some(tok.clone()))
+                        .await?;
+                }
+                Ok(c)
+            }
         }
     }
 
     /// Connect to an already-running `metrodeck-pty`, or auto-spawn a detached sidecar binary
     /// (`metrodeck-pty serve --socket <path>`) and wait until it answers `Ping`.
-    #[cfg(unix)]
     pub async fn connect_or_spawn(socket_path: &Path, binary: &Path) -> Result<Self> {
-        if let Ok(mut c) = Self::connect_unix(socket_path).await {
-            if c.ping().await.is_ok() {
-                return Ok(c);
-            }
+        async fn try_connect(p: &Path) -> Result<PtyClient> {
+            let ep = Endpoint::from_socket_path(p);
+            let mut c = PtyClient::connect(&ep).await?;
+            c.ping().await?;
+            Ok(c)
+        }
+        if let Ok(c) = try_connect(socket_path).await {
+            return Ok(c);
         }
         spawn_detached_sidecar(socket_path, binary)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(mut c) = Self::connect_unix(socket_path).await {
-                if c.ping().await.is_ok() {
-                    return Ok(c);
-                }
+            if let Ok(c) = try_connect(socket_path).await {
+                return Ok(c);
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!(
@@ -123,10 +136,19 @@ impl PtyClient {
     }
 
     pub async fn hello(&mut self, client_name: &str) -> Result<(u32, String, usize)> {
+        self.hello_with_token(client_name, None).await
+    }
+
+    pub async fn hello_with_token(
+        &mut self,
+        client_name: &str,
+        auth_token: Option<String>,
+    ) -> Result<(u32, String, usize)> {
         match self
             .rpc(&ClientRequest::Hello {
                 client_name: client_name.to_string(),
                 protocol_version: PROTOCOL_VERSION,
+                auth_token,
             })
             .await?
         {
@@ -421,11 +443,9 @@ async fn read_attached_event(
     }
 }
 
-/// Spawn `metrodeck-pty serve --socket <socket_path>` in its own detached session (`setsid`)
+/// Spawn `metrodeck-pty serve --socket <socket_path>` in its own detached session/process group
 /// so it survives parent (`metrodeck-daemon`) restarts and self-updates.
-#[cfg(unix)]
 pub fn spawn_detached_sidecar(socket_path: &Path, binary: &Path) -> Result<()> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(binary);
@@ -435,14 +455,27 @@ pub fn spawn_detached_sidecar(socket_path: &Path, binary: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+        cmd.creation_flags(DETACHED_FLAGS);
+    }
+
     cmd.spawn().with_context(|| {
         format!(
             "failed to spawn detached metrodeck-pty sidecar ({})",

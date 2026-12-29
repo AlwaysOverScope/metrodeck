@@ -168,6 +168,8 @@ pub enum ClientRequest {
     Hello {
         client_name: String,
         protocol_version: u32,
+        #[serde(default)]
+        auth_token: Option<String>,
     },
     Ping,
     Spawn(SpawnRequest),

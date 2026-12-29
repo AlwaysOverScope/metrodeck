@@ -163,30 +163,82 @@ pub(crate) async fn run_tmux_output_with_timeout(
     }
 }
 
-/// Check whether a tmux session exists for a specific execution target with a hard timeout.
-pub async fn has_session_for(
+/// Check if a native session currently lives in `metrodeck-pty`.
+pub async fn is_session_in_pty(raw_target: &str, target: SessionExecutionTarget) -> bool {
+    if target != SessionExecutionTarget::Native || !crate::pty_backend::is_pty_enabled_or_running()
+    {
+        return false;
+    }
+    crate::pty_backend::PtyPool::global()
+        .has_session(raw_target)
+        .await
+}
+
+/// Check ONLY legacy `tmux` (ignoring `metrodeck-pty`) — used by the migration engine.
+pub async fn has_legacy_tmux_session_for(
     session_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> bool {
-    if target == SessionExecutionTarget::Native
-        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
-    {
-        return crate::pty_backend::PtyPool::global()
-            .has_session(session_name)
-            .await;
-    }
-    let exact = if session_name.starts_with('=') {
-        session_name.to_string()
-    } else {
-        format!("={session_name}")
-    };
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    let exact = format!("={bare}");
     let mut cmd = tmux_command_for(target, distro);
     cmd.args(["has-session", "-t", &exact]);
     run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Kill ONLY a legacy `tmux` session (never touching `metrodeck-pty`) — used by the migration
+/// engine after atomically spawning and verifying the replacement session inside `metrodeck-pty`.
+pub async fn kill_legacy_tmux_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    mark_tmux_session_unconfigured(bare);
+    let exact = format!("={bare}");
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["kill-session", "-t", &exact]);
+    run_tmux_output_with_timeout(&mut cmd, TMUX_SETUP_TIMEOUT)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Kill a persistent terminal session across BOTH `metrodeck-pty` (if running) and legacy `tmux`.
+/// Returns `true` if a live session existed and was terminated on either backend.
+pub async fn kill_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    let mut killed = false;
+    if target == SessionExecutionTarget::Native && crate::pty_backend::is_pty_enabled_or_running() {
+        let existed = crate::pty_backend::PtyPool::global().has_session(bare).await;
+        if crate::pty_backend::PtyPool::global().kill(bare).await.is_ok() && existed {
+            killed = true;
+        }
+    }
+    if kill_legacy_tmux_session_for(bare, target, distro).await {
+        killed = true;
+    }
+    killed
+}
+
+/// Check whether a session exists (in `metrodeck-pty` OR legacy `tmux`) for a specific target.
+pub async fn has_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    if is_session_in_pty(session_name, target).await {
+        return true;
+    }
+    has_legacy_tmux_session_for(session_name, target, distro).await
 }
 
 fn tmux_pty_attach_command(
@@ -234,8 +286,14 @@ fn format_attach_command(
     format!("tmux attach -t {session_name}")
 }
 
-/// Check whether `tmux` is installed and executable on this host (or inside the target WSL distro).
+/// Check whether a persistent terminal backend (`metrodeck-pty` or `tmux`) is available on this
+/// host (or inside the target WSL distro).
 pub async fn tmux_available_for(target: SessionExecutionTarget, distro: Option<&str>) -> bool {
+    if target == SessionExecutionTarget::Native
+        && crate::pty_backend::is_pty_preferred_for_new_native_sessions()
+    {
+        return true;
+    }
     let mut cmd = tmux_command_for(target, distro);
     cmd.arg("-V");
     run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
@@ -355,15 +413,13 @@ async fn configure_tmux_session_options(
     }
 }
 
-/// Capture the current plain-text contents of a tmux pane for a specific execution target.
+/// Capture the current plain-text contents of a session pane (`metrodeck-pty` or legacy `tmux`).
 pub async fn capture_pane_plain_for(
     session_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<String, String> {
-    if target == SessionExecutionTarget::Native
-        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
-    {
+    if is_session_in_pty(session_name, target).await {
         return crate::pty_backend::PtyPool::global()
             .capture_plain(session_name)
             .await;
@@ -394,12 +450,32 @@ pub async fn capture_pane_plain(session_name: &str) -> Result<String, String> {
     capture_pane_plain_for(session_name, SessionExecutionTarget::Native, None).await
 }
 
-/// Query tmux's active foreground command name (`#{pane_current_command}`) for a session pane.
+/// Query the active foreground command name for a session pane (`metrodeck-pty` or legacy `tmux`).
 pub async fn pane_current_command_for(
     session_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Option<String> {
+    if is_session_in_pty(session_name, target).await {
+        let info = crate::pty_backend::PtyPool::global()
+            .session_info(session_name)
+            .await?;
+        let raw_cmd = info
+            .argv
+            .iter()
+            .find(|a| {
+                let b = Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or(a);
+                !matches!(b, "env" | "nice" | "ionice" | "systemd-run")
+                    && !a.starts_with('-')
+                    && !a.contains('=')
+            })
+            .or_else(|| info.argv.first())?;
+        let base = Path::new(raw_cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_cmd);
+        return Some(base.to_string());
+    }
     let pane_target = exact_tmux_pane_target(session_name);
     let mut cmd = tmux_command_for(target, distro);
     cmd.args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"]);
@@ -595,6 +671,10 @@ async fn exit_tmux_copy_mode_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) {
+    // `metrodeck-pty` has no copy-mode state to exit.
+    if is_session_in_pty(exact_target, target).await {
+        return;
+    }
     let mut cmd = tmux_command_for(target, distro);
     cmd.args(["copy-mode", "-q", "-t", exact_target]);
     let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT).await;
@@ -630,6 +710,20 @@ async fn probe_pane_state(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Option<TmuxPaneProbe> {
+    if is_session_in_pty(sess_name, target).await {
+        let info = crate::pty_backend::PtyPool::global()
+            .session_info(sess_name)
+            .await?;
+        let cmd = pane_current_command_for(sess_name, target, distro)
+            .await
+            .unwrap_or_default();
+        return Some(TmuxPaneProbe {
+            is_dead: !info.alive,
+            pid: info.pid.unwrap_or(0),
+            cmd,
+            in_mode: false,
+        });
+    }
     let mut cmd = tmux_command_for(target, distro);
     cmd.args([
         "list-panes",
@@ -1070,10 +1164,17 @@ async fn clear_non_empty_tui_draft_for(
     if !matches!(runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
         return;
     }
+    let in_pty = is_session_in_pty(exact_target, exec_target).await;
     // 1. Move to end of line and kill to start of line (`C-e`, `C-u`). Harmless on empty prompt.
-    let mut clear_cmd = tmux_command_for(exec_target, exec_distro);
-    clear_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u"]);
-    let _ = run_tmux_output_with_timeout(&mut clear_cmd, TMUX_READ_TIMEOUT).await;
+    if in_pty {
+        let _ = crate::pty_backend::PtyPool::global()
+            .send_raw(exact_target, b"\x05\x15")
+            .await;
+    } else {
+        let mut clear_cmd = tmux_command_for(exec_target, exec_distro);
+        clear_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u"]);
+        let _ = run_tmux_output_with_timeout(&mut clear_cmd, TMUX_READ_TIMEOUT).await;
+    }
     tokio::time::sleep(std::time::Duration::from_millis(110)).await;
 
     let Ok(after_cu) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
@@ -1090,9 +1191,15 @@ async fn clear_non_empty_tui_draft_for(
     {
         // Claude Code clears a non-empty multi-line/pasted draft on a single Ctrl+C (it only
         // prompts/exits on repeated Ctrl+C when the input box is already empty).
-        let mut cc_cmd = tmux_command_for(exec_target, exec_distro);
-        cc_cmd.args(["send-keys", "-t", exact_target, "C-c"]);
-        let _ = run_tmux_output_with_timeout(&mut cc_cmd, TMUX_READ_TIMEOUT).await;
+        if in_pty {
+            let _ = crate::pty_backend::PtyPool::global()
+                .send_raw(exact_target, b"\x03")
+                .await;
+        } else {
+            let mut cc_cmd = tmux_command_for(exec_target, exec_distro);
+            cc_cmd.args(["send-keys", "-t", exact_target, "C-c"]);
+            let _ = run_tmux_output_with_timeout(&mut cc_cmd, TMUX_READ_TIMEOUT).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         return;
     }
@@ -1101,9 +1208,15 @@ async fn clear_non_empty_tui_draft_for(
     // while the draft shrinks, bounded to at most 4 iterations so we never hang.
     for _ in 0..4 {
         let prev_len = remaining.iter().map(|s| s.len()).sum::<usize>();
-        let mut step_cmd = tmux_command_for(exec_target, exec_distro);
-        step_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u", "BSpace"]);
-        let _ = run_tmux_output_with_timeout(&mut step_cmd, TMUX_READ_TIMEOUT).await;
+        if in_pty {
+            let _ = crate::pty_backend::PtyPool::global()
+                .send_raw(exact_target, b"\x05\x15\x7f")
+                .await;
+        } else {
+            let mut step_cmd = tmux_command_for(exec_target, exec_distro);
+            step_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u", "BSpace"]);
+            let _ = run_tmux_output_with_timeout(&mut step_cmd, TMUX_READ_TIMEOUT).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         let Ok(fresh) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
             break;
@@ -1246,6 +1359,17 @@ async fn deliver_text_to_tmux_opts_for(
 ) -> Result<bool, String> {
     let use_bracketed_paste =
         force_bracketed || text.contains('\n') || text.contains('\r') || text.len() > 160;
+    if is_session_in_pty(exact_target, target).await {
+        let payload = if use_bracketed_paste {
+            sanitize_paste_payload(text)
+        } else {
+            text.to_string()
+        };
+        crate::pty_backend::PtyPool::global()
+            .send_input(exact_target, payload.as_bytes(), use_bracketed_paste, false)
+            .await?;
+        return Ok(use_bracketed_paste);
+    }
     if use_bracketed_paste {
         let sanitized = sanitize_paste_payload(text);
         let mut last_err = String::new();
@@ -1385,6 +1509,12 @@ async fn send_enter_key_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<(), String> {
+    if is_session_in_pty(exact_target, target).await {
+        crate::pty_backend::PtyPool::global()
+            .send_raw(exact_target, b"\r")
+            .await?;
+        return Ok(());
+    }
     let mut cmd = tmux_command_for(target, distro);
     cmd.args(["send-keys", "-t", exact_target, "Enter"]);
     let send_enter = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
@@ -1432,9 +1562,15 @@ async fn maybe_accept_claude_yolo_dialog(
     if !claim_yolo_accept_send(session_name) {
         return false;
     }
-    let mut down_cmd = tmux_command_for(target, distro);
-    down_cmd.args(["send-keys", "-t", exact_target, "Down"]);
-    let _ = run_tmux_output_with_timeout(&mut down_cmd, TMUX_READ_TIMEOUT).await;
+    if is_session_in_pty(exact_target, target).await {
+        let _ = crate::pty_backend::PtyPool::global()
+            .send_key(exact_target, "Down")
+            .await;
+    } else {
+        let mut down_cmd = tmux_command_for(target, distro);
+        down_cmd.args(["send-keys", "-t", exact_target, "Down"]);
+        let _ = run_tmux_output_with_timeout(&mut down_cmd, TMUX_READ_TIMEOUT).await;
+    }
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let _ = send_enter_key_for(exact_target, target, distro).await;
     true
@@ -3669,6 +3805,24 @@ pub async fn ensure_tmux_session_detailed(
     state: &AppState,
     agent_id: &str,
 ) -> Result<TmuxEnsureResult, String> {
+    ensure_tmux_session_inner(state, agent_id, false).await
+}
+
+/// Spawn a resumed session directly into `metrodeck-pty` even while a legacy idle `tmux` session
+/// with the same name is still alive (used by `pty_migration` so cutover is atomic: verify the
+/// new `metrodeck-pty` session is alive BEFORE terminating the old idle `tmux` session).
+pub async fn ensure_pty_session_for_migration(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<TmuxEnsureResult, String> {
+    ensure_tmux_session_inner(state, agent_id, true).await
+}
+
+async fn ensure_tmux_session_inner(
+    state: &AppState,
+    agent_id: &str,
+    force_pty_spawn: bool,
+) -> Result<TmuxEnsureResult, String> {
     let spec = state
         .store
         .get_agent_session(agent_id)
@@ -3680,7 +3834,7 @@ pub async fn ensure_tmux_session_detailed(
     let cross_to_wsl = crate::interop::is_cross_to_wsl(exec_target);
 
     let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
-    let attach_command = format_attach_command(&sess_name, exec_target, exec_distro);
+    let mut attach_command = format_attach_command(&sess_name, exec_target, exec_distro);
     let exact_target = format!("={sess_name}");
 
     // Serialize concurrent `ensure` / WebSocket attach / prompt calls for the same session so two
@@ -3702,25 +3856,59 @@ pub async fn ensure_tmux_session_detailed(
         exec_target,
     );
 
-    // Single fast `list-panes` probe replaces 3 sequential subprocesses
-    // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    // Fast path: if this session is ALREADY alive in `metrodeck-pty`, return immediately
+    // with zero `tmux` subprocesses!
+    if !force_pty_spawn && is_session_in_pty(&sess_name, exec_target).await {
+        if matches!(
+            spec.status,
+            EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
+        ) && isolated_env.is_ok()
+        {
+            let _ = state
+                .store
+                .update_agent_session_status(agent_id, EntityStatus::Idle);
+            let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id.to_string()),
+                spec.project_id.clone(),
+                json!({ "status": EntityStatus::Idle }),
+            );
+        }
+        return Ok(TmuxEnsureResult {
+            session_name: sess_name.clone(),
+            attach_command: format!("metrodeck attach {sess_name}"),
+            execution_target: exec_target,
+            created: false,
+            recovered: false,
+            conversation_id: spec.conversation_id.clone(),
+            resume_source: "live".into(),
+            mode: None,
+        });
+    }
+
+    // Legacy `tmux` probe (skipped when force-spawning into `metrodeck-pty` for atomic migration).
     // NOTE: Do NOT use `display-message -p -t =name` here — on tmux 3.2a (Ubuntu 22.04),
     // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
     // not exist as long as any other tmux session is running on the server! `list-panes` exits
     // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
-    let mut pane_probe_cmd = tmux_command_for(exec_target, exec_distro);
-    pane_probe_cmd.args([
-        "list-panes",
-        "-t",
-        &exact_target,
-        "-F",
-        "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
-    ]);
-    let pane_probe = run_tmux_output_with_timeout(&mut pane_probe_cmd, TMUX_READ_TIMEOUT).await;
-    let probed = pane_probe
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name));
+    let probed = if force_pty_spawn {
+        None
+    } else {
+        let mut pane_probe_cmd = tmux_command_for(exec_target, exec_distro);
+        pane_probe_cmd.args([
+            "list-panes",
+            "-t",
+            &exact_target,
+            "-F",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+        ]);
+        let pane_probe = run_tmux_output_with_timeout(&mut pane_probe_cmd, TMUX_READ_TIMEOUT).await;
+        pane_probe
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name))
+    };
 
     if let Some((is_dead_pane, pane_pid, pane_cmd)) = probed {
         let pane_cmd = pane_cmd.as_str();
@@ -4314,36 +4502,65 @@ pub async fn ensure_tmux_session_detailed(
         }
     }
 
-    let out = run_tmux_output_with_timeout(&mut create, TMUX_SETUP_TIMEOUT)
-        .await
-        .map_err(|e| format!("failed to launch tmux: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // Idempotent fallback if an external caller created the exact same session concurrently.
-        if stderr.to_ascii_lowercase().contains("duplicate session") {
-            let now_exists = has_session_for(&exact_target, exec_target, exec_distro).await;
-            if now_exists {
-                return Ok(TmuxEnsureResult {
-                    session_name: sess_name,
-                    attach_command,
-                    execution_target: exec_target,
-                    created: false,
-                    recovered: false,
-                    conversation_id: resolved_conv_id,
-                    resume_source: "live".into(),
-                    mode: None,
-                });
+    let spawn_in_pty = exec_target == SessionExecutionTarget::Native
+        && !cross_to_windows
+        && !cross_to_wsl
+        && (force_pty_spawn || crate::pty_backend::is_pty_preferred_for_new_native_sessions());
+
+    if spawn_in_pty {
+        let raw_args: Vec<String> = create
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let (spawn_cwd, spawn_env, spawn_argv) =
+            crate::pty_backend::extract_pty_spawn_from_tmux_args(&raw_args)
+                .ok_or_else(|| "failed to extract metrodeck-pty launch arguments".to_string())?;
+        crate::pty_backend::PtyPool::global()
+            .spawn_session(
+                &sess_name,
+                spawn_argv,
+                spawn_cwd,
+                spawn_env,
+                120,
+                36,
+                force_pty_spawn,
+            )
+            .await?;
+        attach_command = format!("metrodeck attach {sess_name}");
+        record_tmux_session_created(&sess_name);
+    } else {
+        let out = run_tmux_output_with_timeout(&mut create, TMUX_SETUP_TIMEOUT)
+            .await
+            .map_err(|e| format!("failed to launch tmux: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Idempotent fallback if an external caller created the exact same session concurrently.
+            if stderr.to_ascii_lowercase().contains("duplicate session") {
+                let now_exists = has_session_for(&exact_target, exec_target, exec_distro).await;
+                if now_exists {
+                    return Ok(TmuxEnsureResult {
+                        session_name: sess_name,
+                        attach_command,
+                        execution_target: exec_target,
+                        created: false,
+                        recovered: false,
+                        conversation_id: resolved_conv_id,
+                        resume_source: "live".into(),
+                        mode: None,
+                    });
+                }
             }
+            return Err(format!("tmux new-session failed: {stderr}"));
         }
-        return Err(format!("tmux new-session failed: {stderr}"));
+
+        // Record creation timestamp so prompts arriving seconds after a background `/tmux/ensure`
+        // pre-warm still wait for the TUI's input listener to mount cleanly.
+        record_tmux_session_created(&sess_name);
+
+        // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
+        configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
     }
-
-    // Record creation timestamp so prompts arriving seconds after a background `/tmux/ensure`
-    // pre-warm still wait for the TUI's input listener to mount cleanly.
-    record_tmux_session_created(&sess_name);
-
-    // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
-    configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
     // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
@@ -4440,18 +4657,31 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
     }
 
     let exact_target = exact_tmux_pane_target(&sess_name);
-    exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
+    let ok = if is_session_in_pty(&sess_name, exec_target).await {
+        match spec.runtime {
+            AgentRuntime::Agy | AgentRuntime::Claude => crate::pty_backend::PtyPool::global()
+                .send_key(&sess_name, "Escape")
+                .await
+                .is_ok(),
+            AgentRuntime::Codex | AgentRuntime::Custom(_) => crate::pty_backend::PtyPool::global()
+                .interrupt(&sess_name)
+                .await
+                .is_ok(),
+        }
+    } else {
+        exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
 
-    let key = match spec.runtime {
-        AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
-        AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
+        let key = match spec.runtime {
+            AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
+            AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
+        };
+        let mut send_cmd = tmux_command_for(exec_target, exec_distro);
+        send_cmd.args(["send-keys", "-t", &exact_target, key]);
+        let out = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
+            .await
+            .map_err(|e| format!("tmux interrupt failed: {e}"))?;
+        out.status.success()
     };
-    let mut send_cmd = tmux_command_for(exec_target, exec_distro);
-    send_cmd.args(["send-keys", "-t", &exact_target, key]);
-    let out = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
-        .await
-        .map_err(|e| format!("tmux interrupt failed: {e}"))?;
-    let ok = out.status.success();
 
     // Claude Code (and AGY) abort the active turn asynchronously on `Escape` and — in Claude Code —
     // restore the interrupted prompt right back into the `❯ ` input box. Wait briefly for busy
@@ -4701,9 +4931,14 @@ pub async fn relaunch_tmux_session_for_updated_spec(state: &AppState, agent_id: 
     }
 
     let exact_sess = format!("={sess_name}");
-    let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
-    kill_cmd.args(["kill-session", "-t", &exact_sess]);
-    let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
+    if is_session_in_pty(&sess_name, exec_target).await {
+        let _ = crate::pty_backend::PtyPool::global().kill(&sess_name).await;
+    }
+    if has_legacy_tmux_session_for(&sess_name, exec_target, exec_distro).await {
+        let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+        kill_cmd.args(["kill-session", "-t", &exact_sess]);
+        let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
+    }
     ensure_tmux_session(state, agent_id).await.is_ok()
 }
 
@@ -5191,15 +5426,32 @@ pub async fn send_approval_response_to_tmux(
     let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
         && !pane_lower.contains("1. ");
 
+    let in_pty = is_session_in_pty(&sess_name, exec_target).await;
+    let send_literal = |txt: &str| {
+        let target_owned = exact_target.clone();
+        let txt_owned = txt.to_string();
+        async move {
+            if in_pty {
+                crate::pty_backend::PtyPool::global()
+                    .send_raw(&target_owned, txt_owned.as_bytes())
+                    .await
+                    .map(|_| ())
+            } else {
+                let mut cmd = tmux_command_for(exec_target, exec_distro);
+                cmd.args(["send-keys", "-t", &target_owned, "-l", "--", &txt_owned]);
+                run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("tmux send-keys failed: {e}"))
+            }
+        }
+    };
+
     let normalized = choice.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "allow_once" | "yes" | "approve" => {
             let key = if is_yn_only { "y" } else { "1" };
-            let mut cmd = tmux_command_for(exec_target, exec_distro);
-            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", key]);
-            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(key).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
@@ -5213,23 +5465,19 @@ pub async fn send_approval_response_to_tmux(
             } else {
                 "2"
             };
-            let mut cmd = tmux_command_for(exec_target, exec_distro);
-            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", key]);
-            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(key).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
         "deny" | "no" | "cancel" | "reject" => {
             if is_yn_only {
-                let mut cmd = tmux_command_for(exec_target, exec_distro);
-                cmd.args(["send-keys", "-t", &exact_target, "-l", "--", "n"]);
-                let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
-                    .await
-                    .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+                send_literal("n").await?;
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+            } else if in_pty {
+                crate::pty_backend::PtyPool::global()
+                    .send_key(&exact_target, "Escape")
+                    .await?;
             } else {
                 let mut cmd = tmux_command_for(exec_target, exec_distro);
                 cmd.args(["send-keys", "-t", &exact_target, "Escape"]);
@@ -5240,11 +5488,7 @@ pub async fn send_approval_response_to_tmux(
         }
         "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
             let digit = &normalized["option_".len()..];
-            let mut cmd = tmux_command_for(exec_target, exec_distro);
-            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", digit]);
-            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(digit).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
@@ -7190,6 +7434,24 @@ pub async fn api_tmux_capture(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
 
+    if is_session_in_pty(&session_name, exec_target).await {
+        let content = crate::pty_backend::PtyPool::global()
+            .capture_plain(&session_name)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "tmux_session": session_name,
+            "backend": "metrodeck-pty",
+            "content": content,
+        })));
+    }
+
     let mut cap_cmd = tmux_command_for(exec_target, exec_distro);
     cap_cmd.args(["capture-pane", "-p", "-S", "-200", "-t", &session_name]);
     let out = run_tmux_output_with_timeout(&mut cap_cmd, TMUX_READ_TIMEOUT)
@@ -7327,9 +7589,7 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
-    if ensured.execution_target == SessionExecutionTarget::Native
-        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
-    {
+    if is_session_in_pty(&session_name, ensured.execution_target).await {
         crate::pty_backend::PtyPool::global()
             .bridge_websocket(socket, &session_name, cur_cols, cur_rows)
             .await;
