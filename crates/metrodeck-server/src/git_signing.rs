@@ -16,11 +16,118 @@
 //! or keyring daemon to keep alive inside a tmux pane or a sandbox. `ssh-keygen` is already a
 //! dependency of infra key provisioning.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use metrodeck_protocol::AiProviderKind;
 use serde_json::{json, Value};
 use tokio::process::Command;
+
+/// Serialize signing key enable/rotate/disable operations per Git integration account (APP-R7-M1).
+fn account_signing_lock(integration_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(integration_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Strictly validate `git_user_email` before saving integration metadata or writing
+/// OpenSSH `allowed_signers` (APP-R7-M1): rejects whitespace, CR/LF, quotes, commas,
+/// wildcards, comments, and control characters that could inject OpenSSH signer options
+/// (e.g. `cert-authority`, `namespaces=`) or additional principal lines.
+pub fn validate_git_user_email(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("git_user_email cannot be empty".into());
+    }
+    if raw.len() > 254 {
+        return Err("git_user_email exceeds maximum length of 254 characters".into());
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '#' | '*' | '?' | '\\' | '<' | '>' | '(' | ')' | '`'
+            )
+    }) {
+        return Err(
+            "git_user_email contains forbidden whitespace, quotes, commas, wildcards, or control characters"
+                .into(),
+        );
+    }
+    Ok(raw.to_string())
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to operate on symlink: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write a signing file with restrictive permissions (`0600`), refusing symlinks
+/// on both the parent directory and the target file and propagating permission errors.
+fn write_signing_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid signing file path: {}", path.display()))?;
+    ensure_not_symlink(parent)?;
+    ensure_not_symlink(path)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("signing");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp signing file {}: {e}", tmp_path.display()))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write temp signing file: {e}"));
+    }
+
+    harden_key_permissions(&tmp_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
+
+    // Re-check target right before rename to narrow any symlink race.
+    ensure_not_symlink(path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("atomically replace {}: {e}", path.display()));
+    }
+    Ok(())
+}
 
 /// Everything signing needs inside one account's profile root.
 #[derive(Debug, Clone)]
@@ -107,6 +214,45 @@ pub fn merge_allowed_signers(existing: &str, email: &str, public_key: &str) -> S
     out
 }
 
+/// Validated variant of [`merge_allowed_signers`] that rejects any unsafe email or key
+/// material before writing `allowed_signers` (APP-R7-M1).
+pub fn merge_allowed_signers_checked(
+    existing: &str,
+    email: &str,
+    public_key: &str,
+) -> Result<String, String> {
+    if !email.is_empty() {
+        validate_git_user_email(email)?;
+    }
+    if public_key.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err("public key contains forbidden control characters".into());
+    }
+    let key_tokens: Vec<&str> = public_key.split_whitespace().take(2).collect();
+    if key_tokens.len() < 2 {
+        return Err("public key is malformed".into());
+    }
+    Ok(merge_allowed_signers(existing, email, public_key))
+}
+
+/// Build the forge DELETE URL for revoking a previously uploaded signing key during rotation.
+pub fn delete_key_request(
+    provider: &AiProviderKind,
+    api_base: &str,
+    remote_id: &str,
+) -> Result<String, String> {
+    let base = api_base.trim_end_matches('/');
+    let clean_id = remote_id.trim().trim_matches('"');
+    let valid_id = crate::net_security::validate_url_path_segment("remote_key_id", clean_id)?;
+    match provider {
+        AiProviderKind::Github => Ok(format!("{base}/user/ssh_signing_keys/{valid_id}")),
+        AiProviderKind::Gitlab => Ok(format!("{base}/user/keys/{valid_id}")),
+        other => Err(format!(
+            "{} is not a Git forge that supports deleting signing keys",
+            other.as_str()
+        )),
+    }
+}
+
 /// A public-key upload, aimed at whichever forge this account lives on.
 #[derive(Debug, Clone)]
 pub struct KeyUpload {
@@ -172,7 +318,14 @@ pub fn classify_upload_response(
     if (200..300).contains(&status) {
         let remote_id = serde_json::from_str::<Value>(body)
             .ok()
-            .and_then(|v| v.get("id").map(|id| id.to_string()));
+            .and_then(|v| {
+                v.get("id").and_then(|id| {
+                    id.as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| id.as_i64().map(|n| n.to_string()))
+                        .or_else(|| id.as_str().map(String::from))
+                })
+            });
         return UploadOutcome::Created { remote_id };
     }
     // Both forges answer 422 for a duplicate key, with wording that differs between them and
@@ -243,21 +396,40 @@ pub fn key_title(host_label: &str, account_label: &str) -> String {
     }
 }
 
-/// Generate the account's signing key if it does not have one yet. Returns the public key.
+/// Generate the account's signing key if it does not have one yet (or atomically replace it
+/// when `replace_key` is true). Returns the public key.
 ///
 /// The private half stays in the account's profile root at `0600` and is never returned to a
 /// caller, logged, or put in an event — the public key and its fingerprint are the only things
 /// anything outside this module needs.
 pub async fn ensure_signing_key(paths: &SigningPaths) -> Result<String, String> {
-    if paths.key.exists() && paths.public_key.exists() {
+    ensure_or_rotate_signing_key(paths, false).await
+}
+
+async fn ensure_or_rotate_signing_key(
+    paths: &SigningPaths,
+    replace_key: bool,
+) -> Result<String, String> {
+    let parent = paths
+        .key
+        .parent()
+        .ok_or_else(|| format!("invalid signing key path: {}", paths.key.display()))?;
+    ensure_not_symlink(parent)?;
+    ensure_not_symlink(&paths.key)?;
+    ensure_not_symlink(&paths.public_key)?;
+
+    if !replace_key && paths.key.exists() && paths.public_key.exists() {
+        harden_key_permissions(&paths.key)?;
         return std::fs::read_to_string(&paths.public_key)
             .map(|s| s.trim().to_string())
             .map_err(|e| format!("read signing public key: {e}"));
     }
-    // A half-written pair from an interrupted run would make `ssh-keygen` prompt about
-    // overwriting, which would hang a daemon with no stdin.
-    let _ = std::fs::remove_file(&paths.key);
-    let _ = std::fs::remove_file(&paths.public_key);
+
+    // Generate into a unique sibling temp path first so rotation never leaves a window with no
+    // signing key on disk if `ssh-keygen` fails or another process reads concurrently (APP-R7-M1).
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_key = parent.join(format!(".signing_ed25519.tmp.{nonce}"));
+    let tmp_pub = PathBuf::from(format!("{}.pub", tmp_key.display()));
 
     let out = Command::new("ssh-keygen")
         .args([
@@ -269,33 +441,66 @@ pub async fn ensure_signing_key(paths: &SigningPaths) -> Result<String, String> 
             "metrodeck-signing",
             "-f",
         ])
-        .arg(&paths.key)
+        .arg(&tmp_key)
         .stdin(std::process::Stdio::null())
         .output()
         .await
         .map_err(|e| format!("ssh-keygen unavailable: {e}"))?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&paths.key);
-        let _ = std::fs::remove_file(&paths.public_key);
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_pub);
         return Err(format!(
             "ssh-keygen failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    harden_key_permissions(&paths.key);
-    std::fs::read_to_string(&paths.public_key)
+
+    if let Err(e) = harden_key_permissions(&tmp_key) {
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_pub);
+        return Err(e);
+    }
+
+    let pub_content = std::fs::read_to_string(&tmp_pub)
         .map(|s| s.trim().to_string())
-        .map_err(|e| format!("read generated public key: {e}"))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_key);
+            let _ = std::fs::remove_file(&tmp_pub);
+            format!("read generated public key: {e}")
+        })?;
+
+    ensure_not_symlink(&paths.key).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_pub);
+    })?;
+    ensure_not_symlink(&paths.public_key).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_pub);
+    })?;
+
+    if let Err(e) = std::fs::rename(&tmp_key, &paths.key) {
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_pub);
+        return Err(format!("atomically install signing private key: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_pub, &paths.public_key) {
+        let _ = std::fs::remove_file(&tmp_pub);
+        return Err(format!("atomically install signing public key: {e}"));
+    }
+    Ok(pub_content)
 }
 
 #[cfg(unix)]
-fn harden_key_permissions(key: &Path) {
+fn harden_key_permissions(key: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to set 0600 permissions on {}: {e}", key.display()))
 }
 
 #[cfg(not(unix))]
-fn harden_key_permissions(_key: &Path) {}
+fn harden_key_permissions(_key: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// `SHA256:…` fingerprint, for showing an operator which key is in play.
 pub async fn key_fingerprint(public_key_path: &Path) -> Option<String> {
@@ -522,29 +727,33 @@ pub async fn enable(
     integration_id: &str,
     replace_key: bool,
 ) -> Result<SigningStatus, String> {
+    // Serialize concurrent enable/rotate/disable per account (APP-R7-M1).
+    let lock = account_signing_lock(integration_id);
+    let _guard = lock.lock().await;
+
     let integration = git_integration(state, integration_id).await?;
     // Creates the profile tree with the same hardening the credential bundle uses.
     let profile_root = state.integrations.ensure_profile_layout(&integration.id)?;
     let paths = signing_paths(&profile_root);
-
-    let previous_remote_id = integration.metadata.get(META_REMOTE_KEY_ID).cloned();
-    if replace_key {
-        let _ = std::fs::remove_file(&paths.key);
-        let _ = std::fs::remove_file(&paths.public_key);
-    }
-    let public_key = ensure_signing_key(&paths).await?;
 
     let commit_email = integration
         .metadata
         .get("git_user_email")
         .cloned()
         .unwrap_or_default();
+    if !commit_email.is_empty() {
+        validate_git_user_email(&commit_email)?;
+    }
+
+    let previous_remote_id = integration.metadata.get(META_REMOTE_KEY_ID).cloned();
+    let public_key = ensure_or_rotate_signing_key(&paths, replace_key).await?;
+
+    ensure_not_symlink(&paths.allowed_signers)?;
     let existing_signers = std::fs::read_to_string(&paths.allowed_signers).unwrap_or_default();
-    std::fs::write(
-        &paths.allowed_signers,
-        merge_allowed_signers(&existing_signers, &commit_email, &public_key),
-    )
-    .map_err(|e| format!("write allowed_signers: {e}"))?;
+    let merged_signers =
+        merge_allowed_signers_checked(&existing_signers, &commit_email, &public_key)?;
+    write_signing_file_atomic(&paths.allowed_signers, merged_signers.as_bytes())
+        .map_err(|e| format!("write allowed_signers: {e}"))?;
 
     write_signing_config(&paths.gitconfig, &signing_config_pairs(&paths)).await?;
 
@@ -611,6 +820,57 @@ pub async fn enable(
                     }
                 }
             }
+
+            // Security (APP-R7-M1): On rotation, best-effort DELETE the replaced remote signing
+            // key on GitHub/GitLab once the new key has been uploaded so stale keys don't linger.
+            if replace_key {
+                if let (Some(prev_id), Some(new_id)) =
+                    (previous_remote_id.as_deref(), remote_id.as_deref())
+                {
+                    if prev_id != new_id {
+                        match delete_key_request(&integration.provider, &api_base, prev_id) {
+                            Ok(del_url) => {
+                                match client
+                                    .delete(&del_url)
+                                    .bearer_auth(tok)
+                                    .header("Accept", "application/json")
+                                    .header("User-Agent", "metrodeck-daemon")
+                                    .send()
+                                    .await
+                                {
+                                    Ok(del_resp)
+                                        if del_resp.status().is_success()
+                                            || del_resp.status().as_u16() == 404 => {}
+                                    Ok(del_resp) => {
+                                        tracing::warn!(
+                                            integration_id = %integration.id,
+                                            previous_remote_id = %prev_id,
+                                            status = del_resp.status().as_u16(),
+                                            "failed to revoke previous remote signing key after rotation"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            integration_id = %integration.id,
+                                            previous_remote_id = %prev_id,
+                                            error = %e,
+                                            "network error revoking previous remote signing key after rotation"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    integration_id = %integration.id,
+                                    previous_remote_id = %prev_id,
+                                    error = %e,
+                                    "skipping remote key revocation due to invalid previous_remote_id"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -645,6 +905,9 @@ pub async fn disable(
     state: &crate::state::AppState,
     integration_id: &str,
 ) -> Result<SigningStatus, String> {
+    let lock = account_signing_lock(integration_id);
+    let _guard = lock.lock().await;
+
     let integration = git_integration(state, integration_id).await?;
     let paths = signing_paths(&state.integrations.profile_dir(&integration.id));
     clear_signing_config(&paths.gitconfig).await?;
@@ -914,5 +1177,81 @@ mod tests {
         );
         assert_eq!(key_title("", ""), "MetroDeck signing");
         assert!(key_title("  ", " work-gh ").contains("work-gh"));
+    }
+
+    #[test]
+    fn app_r7_m1_rejects_allowed_signers_injection_in_email_and_validates_delete_urls() {
+        assert!(validate_git_user_email("dev+ci@example.com").is_ok());
+        assert!(validate_git_user_email("").is_err());
+        for bad in [
+            "dev@example.com cert-authority",
+            "dev@example.com\nevil@example.com",
+            "dev@example.com\revil",
+            "dev@example.com,evil@example.com",
+            "dev@example.com namespaces=\"git\"",
+            "dev@example.com'foo",
+            "dev@example.com\tbar",
+            "*@example.com",
+        ] {
+            assert!(
+                validate_git_user_email(bad).is_err(),
+                "expected validate_git_user_email to reject {bad:?}"
+            );
+            assert!(
+                merge_allowed_signers_checked("", bad, PUBKEY).is_err(),
+                "expected merge_allowed_signers_checked to reject {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            delete_key_request(&AiProviderKind::Github, "https://api.github.com/", "4242").unwrap(),
+            "https://api.github.com/user/ssh_signing_keys/4242"
+        );
+        assert_eq!(
+            delete_key_request(&AiProviderKind::Gitlab, "https://gitlab.com/api/v4", "99").unwrap(),
+            "https://gitlab.com/api/v4/user/keys/99"
+        );
+        assert!(
+            delete_key_request(&AiProviderKind::Github, "https://api.github.com", "../other")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn app_r7_m1_atomic_allowed_signers_write_refuses_symlinks_and_sets_0600() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-signing-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let git_dir = tmp.join("git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let target = git_dir.join("allowed_signers");
+        let outside = tmp.join("outside.txt");
+        std::fs::write(&outside, "ORIG").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &target).unwrap();
+            assert!(
+                write_signing_file_atomic(&target, b"dev@example.com ssh-ed25519 AAAA\n").is_err(),
+                "must refuse writing through symlinked allowed_signers"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "ORIG");
+            std::fs::remove_file(&target).unwrap();
+        }
+
+        write_signing_file_atomic(&target, b"dev@example.com ssh-ed25519 AAAA\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "dev@example.com ssh-ed25519 AAAA\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

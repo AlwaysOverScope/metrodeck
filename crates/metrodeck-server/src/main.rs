@@ -84,6 +84,13 @@ struct Args {
     /// Run as a stdio MCP server (used automatically by managed Claude/AGY/Codex sessions).
     #[arg(long)]
     mcp: bool,
+    /// Run as a detached persistent `metrodeck-pty` (`mdpty/v1`) sidecar server hosting PTY
+    /// sessions across daemon restarts and self-updates.
+    #[arg(long)]
+    pty_server: bool,
+    /// Socket / endpoint descriptor path when running with `--pty-server`.
+    #[arg(long, env = "METRODECK_PTY_SOCKET")]
+    socket: Option<PathBuf>,
     /// Allow the agent CLIs to send their usual telemetry and crash reports.
     ///
     /// MetroDeck opts them out by default; pass this to restore each CLI's own behaviour. It does
@@ -196,6 +203,12 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.mcp {
         return metrodeck_server::mcp::run_stdio_mcp_server().await;
+    }
+    if args.pty_server {
+        let sock = args
+            .socket
+            .unwrap_or_else(metrodeck_pty::default_socket_path);
+        return metrodeck_pty::run_pty_sidecar_server(&sock).await;
     }
 
     tracing_subscriber::fmt()
@@ -355,18 +368,70 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    // Restore persisted regular terminal sessions across daemon restarts/updates (reattaching to
+    // surviving detached `ae-term-*` tmux sessions on Unix or cleanly respawning with the same ID).
+    let _ = state.vm_terminals.restore_persisted_terminals(&state).await;
     // Repair sessions recorded against the `local-default` placeholder before it was possible to
     // resolve which Infra this machine is. Idempotent, and a no-op when that cannot be
     // determined unambiguously.
     metrodeck_server::self_host::backfill_local_default_sessions(&state);
     if !state.config.client_only {
+        // Strictly reap any orphaned ACP child processes left behind by a prior daemon instance
+        // BEFORE resuming interrupted ACP turns so two copies of the same session can never run
+        // concurrently on the same workspace.
+        let reaped = metrodeck_server::acp::reap_orphaned_acp_processes(&state).await;
+        if reaped > 0 {
+            tracing::warn!(
+                reaped,
+                "reaped orphaned ACP session process(es) from previous daemon before resuming turns"
+            );
+        }
         metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
         metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+        metrodeck_server::pty_migration::spawn_pty_migration_supervisor(state.clone());
         metrodeck_server::subagent_pool::spawn_subagent_pool_supervisor(state.clone());
     }
+    // Before taking requests: stop and clean up compute jobs a previous daemon left running
+    // (it restarted mid-job), and report them as interrupted.
+    metrodeck_server::compute_cleanup::recover_local_jobs_after_restart(&state);
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
+    metrodeck_server::infra_registry::register_runtime_db_path(state.config.db_path.clone());
+    metrodeck_server::infra_registry::spawn_event_loop_stall_watchdog();
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
+    {
+        // Background SQLite WAL passive checkpointer & bounded `events` retention pruner:
+        // keeps WAL small off the hot HTTP write path, drains legacy ephemeral rows in small
+        // non-blocking batches, and records SQLite probe latency for machine disk-stall telemetry.
+        let maint_store = state.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                tick_count = tick_count.wrapping_add(1);
+                let store_bg = maint_store.clone();
+                let do_prune = tick_count == 1 || tick_count % 3 == 0;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if do_prune {
+                        let _ = store_bg.prune_events_batch(
+                            &["agent.transcript_updated"],
+                            50_000,
+                            2_000,
+                        );
+                    }
+                    let probe_start = std::time::Instant::now();
+                    let _ = store_bg.wal_checkpoint_passive();
+                    let probe_ms = probe_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    metrodeck_server::infra_registry::record_db_probe_latency_ms(probe_ms);
+                })
+                .await;
+            }
+        });
+    }
+    metrodeck_server::cli_auto_update::spawn_agent_cli_auto_updater(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
     metrodeck_server::specflow_tasks::spawn_specflow_task_supervisor(state.clone());
@@ -457,7 +522,9 @@ async fn main() -> anyhow::Result<()> {
                 async move { Ok::<_, std::convert::Infallible>(svc) }
             },
         );
-        axum::serve(tls_listener, make_svc).await?;
+        axum::serve(tls_listener, make_svc)
+            .with_graceful_shutdown(daemon_shutdown_signal())
+            .await?;
     } else {
         tracing::info!(
             addr = %bind_addr,
@@ -469,7 +536,54 @@ async fn main() -> anyhow::Result<()> {
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(daemon_shutdown_signal())
         .await?;
     }
+
+    // Signal graceful shutdown to regular terminals BEFORE exit so detaching tmux clients never
+    // wipe persisted terminals from SQLite; detached `ae-term-*` tmux sessions stay alive.
+    state.vm_terminals.begin_shutdown();
+
+    // Cleanly terminate all live ACP child process groups before exiting so a restarting daemon
+    // never leaves an old ACP agent editing files concurrently with a resumed copy. Detached tmux
+    // sessions are intentionally left untouched so they survive daemon restarts.
+    let closed_acp = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        state.acp.close_all_sessions(),
+    )
+    .await
+    .unwrap_or(0);
+    if closed_acp > 0 {
+        tracing::info!(
+            closed_acp,
+            "terminated live ACP session child processes during graceful daemon shutdown"
+        );
+    }
     Ok(())
+}
+
+async fn daemon_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let sigterm = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

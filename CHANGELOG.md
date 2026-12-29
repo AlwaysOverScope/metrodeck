@@ -2,12 +2,171 @@
 
 ## [Unreleased]
 
+### Performance & Reliability
+
+- **Multi-Disk Storage, Live Disk I/O & Stall Health Monitoring on Machines**: Extended `ComputeTelemetry` with per-disk `DiskTelemetry` (all local mounts/drives with capacity, DB-disk marker, and live Linux `/proc/diskstats` read/write MB/s + `% busy` utilization), Linux `/proc/pressure/io` PSI `avg10`, cross-platform SQLite probe latency & DB+WAL size, and a 2s Tokio event-loop stall watchdog (5-minute decaying peak). Surfaced automatic stall/saturation alerts and full per-disk + I/O breakdowns on the Machines page (`InfraMonitorView.vue`).
+- **Eliminate Intermittent Disconnects & Slow-SSD SQLite Stalls**: Made high-frequency `agent.transcript_updated` pings broadcast-only (`seq: 0`, zero SQLite writes on both local and remote daemons), added non-breaking composite indexes `idx_events_entity_type_seq` and `idx_events_type_seq`, tuned SQLite PRAGMAs (`cache_size`, `mmap_size`, `temp_store = MEMORY`, `journal_size_limit`), expanded the read-only WAL pool to 4 connections and moved 32 read-only store methods off the write lock, offloaded hot `/api/v1/sync`, SSE backlog, `/api/v1/dashboard/overview`, and tmux transcript overlay queries onto `spawn_blocking`, and added a background passive WAL checkpointer + bounded batched `events` pruner.
+- **Harden Peer Routing, Mesh Cache Recovery & Telemetry**: Prevented 250–350ms LAN-vs-Tailscale probe races from poisoning OIDC peer caches for 45s, fixed the Windows double-SWR negative mesh cache cascade with 3s empty-mesh TTLs + synchronous refresh + on-demand re-check + automatic invalidation on Tailscale/peer-listener recovery, preferred unified `:8420` Core Daemon endpoints over legacy `:8430` (`0.1.0`) to stop false version ping-pong/auto-sync storms, silenced unauthenticated 30s plaintext-LAN OIDC probe warnings, replaced Linux `df` telemetry forks with `libc::statvfs`, deduplicated 20s stray-tmux warnings, added zero-clone `AcpManager::live_meta()`, and tuned `reqwest` keepalive/pool timeouts.
+- **Frontend Network, Reconnect & Reactivity Optimizations**: Batched SSE chunk dispatch and skipped IndexedDB/snapshot churn on ephemeral pings, kept live SSE open across transient `/api/v1/sync` timeouts and short desktop alt-tabs (with 10–15s core timeouts and 40s SSE watchdog), throttled `WorkView` streaming transcript refreshes via `transcriptVersions`, removed the dead `WorkView` `projectGitStatus` poller, capped `DashboardView` git status fan-out with a 30s TTL, bounded `ProjectsView` transcript polls to `limit: 25`, added Tier-2A/2B cooldowns, and avoided unnecessary `App.vue` refresh storms on short tab switches.
+
+## [v0.4.2] - 2026-12-29
+
+- **Macs With the Tailscale App See Their Peers' Sessions Again**: v0.4.1's stricter mesh-VPN check didn't recognise the Tailscale apps' network extension (standalone `io.tailscale.ipn.macsys.network-extension`, App Store `io.tailscale.ipn.macos.network-extension`), so every Tailscale route to a peer looked unverified, sign-in tokens were withheld, and the desktop showed none of the homelab's sessions. Both are now recognised, and a `utun` carrying both Tailscale addresses (CGNAT IPv4 and the `fd7a:115c:a1e0::/48` ULA) counts on its own; NetBird and WireGuard detection on macOS is restored too (#344, #345).
+
+## [v0.4.1] - 2026-12-29
+
+- **Built-In `metrodeck-daemon --pty-server` (Zero-Install Persistent PTY Sidecar)**: `metrodeck-daemon` now embeds the detached `metrodeck-pty` (`mdpty/v1`) sidecar via `--pty-server --socket <path>` — so every self-updated homelab and every Windows/macOS/Linux Desktop installer automatically runs native persistent PTYs out of the box with zero separate binary required, and smoothly migrates idle legacy `tmux` sessions (#341).
+- **Regular Terminals on `metrodeck-pty` & Terminal UI Rename**: Local project/host terminals (`/api/v1/terminals`) now persist inside `metrodeck-pty` across Linux, macOS, and Windows (surviving daemon restarts without nested PTYs), and user-facing `"Tmux"` labels across the UI are updated to `"Terminal"` / `"Terminal (PTY)"` with `metrodeck attach` commands (#341).
+- **Operator Fleet Reliability & Upload Limits**: Fast-fail when Docker Engine is stopped, raised `/mcp` payload limit to 80 MiB for Operator Fleet uploads, isolated first-reply handling, and exposed `catalog_authorized` (#342).
+- **Mobile UX Pass & Idle Compute Spin Fix**: Refined mobile stage/rail layout and eliminated unnecessary idle compute polling spin (#328).
+- **Queued Prompt Drain While Waiting on Background Agents**: Ensures queued user prompts drain cleanly when an agent is waiting on background subagents (#340).
+- **Security Waves 5 & 6 Hardening**: Hardened peer terminals, terminal WS relay, ACP reaper, runtime hooks, peer federation, cloud sync, collab relay, net routes, peer listener, and self-updater (#337, #339).
+
+## [v0.4.0] - 2026-12-29
+
+- **Native `metrodeck-pty` Persistent Sidecar & Binary Protocol (`mdpty/v1`)**: Replaces per-command `tmux` CLI polling with MetroDeck's own persistent, cross-platform PTY sidecar — **8.6× faster** session spawns, **157.7× faster** input delivery, **64× faster** pane captures, and **119.5× faster** session listings, with direct WebSocket streaming (zero nested `tmux attach-session` PTYs), `0600` Unix sockets on Linux/macOS, and 256-bit token-authenticated loopback TCP on Windows. Agent sessions survive `metrodeck-daemon` restarts and self-updates intact (#325).
+- **Idle-Safe Zero-Disruption `tmux` → `metrodeck-pty` Migration**: Existing legacy `tmux` agent sessions continue running seamlessly and are automatically transitioned into `metrodeck-pty` only when idle, unattached, and resumable — harvesting `conversation_id`, spawning & verifying the resumed `metrodeck-pty` session alive **first**, and only then retiring the old `tmux` session. Includes `GET /api/v1/system/terminal/status`, `POST /api/v1/system/terminal/migrate`, and `metrodeck attach` / `terminal-status` / `terminal-migrate` CLI commands (#325).
+- **Persistent Regular Terminals Across Daemon Restarts**: Persists regular project/host terminals in SQLite and backs Unix shells with detached `tmux` sessions so interactive terminal tabs survive daemon restarts and upgrades (#327).
+- **Operator Fleet Host Resource Budgets & Job Lifecycle Hardening**: Hosts can now enforce aggregate resource budgets across all concurrent compute jobs (`AeComputePolicyPanel`), jobs clean up all transient artifacts/containers cleanly and survive daemon update restarts, with audit logging fixes (#329, #330).
+- **Security Wave 2 Hardening**: Hardened Operator Fleet compute grants, sandbox isolation, container engine setup, and CLI auto-updater integrity checks (#332).
+
+## [v0.3.29] - 2026-12-28
+
+- **Prevent Duplicate Concurrent ACP Sessions on Daemon Restart**: Added a 3-layer defense so restarting `metrodeck-daemon` (under `KillMode=process` or separate `systemd-run --user --scope` slices) never leaves an orphaned ACP agent running concurrently alongside a resumed copy: `SIGTERM`/`SIGINT` graceful shutdown (`AcpManager::close_all_sessions`), per-session process groups (`setpgid(0, 0)`) + Linux `PR_SET_PDEATHSIG(SIGTERM)` with `getppid()` race check, and a PID-reuse-safe durable PID/PGID registry (`acp-pids/`) reaped strictly before `resume_interrupted_acp_turns()` (#319).
+- **Hardened Windows WSL 2 Docker Fallback & Job Observability**: Fixed Windows container jobs falling back to a stopped Windows `docker.exe` (`//./pipe/dockerDesktopLinuxEngine`) when Docker Engine is running in WSL 2 — probing WSL 2 with a Linux-only `PATH`, `unset DOCKER_CONTEXT`, explicit `unix:///var/run/docker.sock` (plus rootless and `wsl-docker-root:<distro>` fallback), 6s timeout + `CREATE_NO_WINDOW`, and removing the blind `which_exists("docker")` fallback. Added `container_runtime` and `host_version` fields to `ComputeJobRecord` so every job result explicitly reports the chosen engine and executing host version (#320).
+- **Fixed Background (`wait=false`) Remote Operator Fleet Jobs Stuck in Queued**: Set `forwarded.wait = true` inside `run_remote_compute_job` (which already executes in the coordinator's background task) so `wait=false` remote jobs return immediately to the caller while tracking `running` → `succeeded`/`failed` with full `exit_code`, stdout/stderr, and artifacts (#323).
+- **Self-Healing Stdio MCP Bridge & 1-Click Reconnect MCP**: Disabled stale localhost keep-alive sockets (`.pool_max_idle_per_host(0)`), added progressive connect-phase retries across ~5.5s for daemon restarts, switched stdio reads to async `tokio::io::stdin()`, raised long tool timeouts to 660s, and tightened `/health` watching to 10s (`version@git_sha@instance_id`) to emit `notifications/tools/list_changed`. Added peer-federated `POST /api/v1/agents/{id}/mcp/reconnect` and a 1-click **Reconnect MCP** button in the WorkView session context menu (#322).
+- **Accurate `/health` Effective Peer Auth Reporting**: `GET /health` now reports the true active peer auth mode (`oidc` / `auth_required: true`) on non-loopback requests (preventing `peer_federation` from downgrading Desktop peer auth to `Disabled` on probe) and exposes `peer_auth_mode` and `peer_listener_active` on loopback requests (#321).
+
+## [v0.3.29] - 2026-12-28
+
+### Features
+
+- **mcp,work**: self-healing stdio MCP bridge across daemon restarts and 1-click Reconnect MCP action (#322)
+
+### Fixes
+
+- **compute**: always wait for remote host result inside background coordinator task so wait=false jobs complete cleanly (#323)
+- **health**: report effective peer auth_mode on non-loopback requests and expose peer_auth_mode (#321)
+- **compute**: harden Windows WSL 2 Docker fallback, prevent dead docker.exe fallback, and report container_runtime + host_version on jobs (#320)
+- **acp,daemon**: terminate and reap ACP child process groups across daemon restarts (#319)
+
+## [v0.3.28] - 2026-12-28
+
+- **Client Cloud Notes Sync — Preserve `.deck.json` Presentations**: Added `.deck.json` support to `isSyncableNotesRelPath`, `normalizeNoteRelPath`, and `contextPathForSpec` in `clientNotesVault` (`mergeBundle.ts`) so agent-created and cross-device presentation decks are preserved across Google Drive / Client Cloud Notes pulls, edits, and pushes instead of being silently dropped or renamed to `.deck.json.md` (#316).
+
+## [v0.3.28] - 2026-12-28
+
+### Fixes
+
+- **cloud-sync**: allow .deck.json presentations in client cloud vault merge & path normalization (#316)
+
+## [v0.3.27] - 2026-12-28
+
+- **Windows Container Engine Auto-Detection (Docker Desktop & WSL 2)**: On Windows Operator Fleet hosts, MetroDeck now automatically detects and uses whichever container engine is installed and running — probing native Windows Docker/Podman first and falling back seamlessly to Docker/Podman inside installed WSL 2 distros (`wsl-docker:<distro>` / `wsl-podman:<distro>`) with automatic Windows-to-WSL path translation (`/workspace`, `/cache`, `--env-file`) and full container hardening. `operator_fleet_container_engine(action='setup'|'start')` on Windows also finds and starts whichever engine is installed (#315).
+- **Calm, Anti-Spam Session Syncing Indicator**: Added a subtle `Syncing…` / `Reconnecting…` indicator pill in the Work stage header that only appears when important syncs (`switch`, `reconnect`, `resume`, `manual`) take noticeable time (`>= 450ms`) or routine background syncs genuinely stall (`>= 2.2s`, with a 12s cooldown), holds a 400ms minimum dwell to prevent single-frame flashes, removes redundant double-fetching on session switch, and skips pointless refetches on fresh idle live-SSE sessions (#313).
+- **Fast Post-Update Terminal Session Recovery**: Prevented `api_list_terminals` from caching an empty `[]` peer terminal list for up to 30s while peers are restarting/unreachable, invalidated the peer terminal cache and emitted `terminal.peer_synced` on peer probe/SSE recovery, persisted `vmTerminals` in IndexedDB (`WorkspaceOfflineSnapshot`) for instant post-reload hydration, and prioritized `listVmTerminals` first in workspace refreshes (#313).
+- **Live MCP Tool Discovery, 16 GiB Default Job Memory & Single-File Sync**: Updated `mcp-stdio` to forward `tools/list` to the live daemon (with local fallback) and emit `notifications/tools/list_changed` on daemon upgrades so long-lived sessions pick up new tools like `operator_fleet_container_engine` automatically; raised default Operator Fleet job and container-VM memory from 4 GiB / 8 GiB to 16 GiB (`16384 MiB`); and enhanced `sync_archive_path` to ship plain single regular files in addition to `.tar`/`.tar.gz` archives (#314).
+- **CI Release Pipeline**: Switched the `darwin-aarch64` build runner from `macos-15` to `macos-latest` (#312).
+
+## [v0.3.27] - 2026-12-28
+
+### Features
+
+- **compute**: auto-detect Docker Desktop or WSL 2 Docker/Podman on Windows (#315)
+- **work,terminals**: add calm session syncing indicator and speed up post-update terminal recovery (#313)
+- **fleet,mcp**: live MCP tools/list forwarding, 16 GiB default memory, single-file sync (#314)
+
+### Other Changes
+
+- **release**: switch macOS desktop/core/tools runner from macos-15 to macos-latest (#312)
+
+## [v0.3.26] - 2026-12-28
+
+- **MetroDeck-Managed Container Engine Lifecycle (`operator_fleet_container_engine`)**: Added operator-approved `container_engine_setup` (`compute.container_engine.manage.<infra_id>`) with cross-host signed `ComputeDelegatedGrant` verification, `operator_fleet_container_engine` MCP tool (`status`, `setup`, `start`, `stop`, `teardown`), and `/api/v1/compute/container-engine` + `/infra/v1/compute/container-engine` endpoints. Runs strictly allowlisted host commands (`brew install docker colima`, `colima start/stop/delete --profile metrodeck --cpu ... --memory ... --disk ...`) outside `sandbox-exec` and `RLIMIT_FSIZE`, and auto-discovers `~/.colima/metrodeck/docker.sock` (plus default Colima/OrbStack sockets and `/opt/homebrew/bin`).
+- **macOS Seatbelt + Homebrew Compatibility & Higher Default Disk Limit**: Exported `HOMEBREW_NO_SANDBOX=1` inside macOS Seatbelt `sandbox_dir` jobs so `brew` no longer crashes on nested `sandbox-exec: sandbox_apply: Operation not permitted` while MetroDeck's outer Seatbelt profile still blocks sensitive owner folders (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, etc.). Raised default `max_disk_mb` from 10 GiB to 64 GiB (configurable up to 1 TiB).
+- **Enforced CPU, Memory & Disk Limits on `sandbox_dir` (macOS & Linux)**: Added a Unix process-group resource watchdog enforcing hard RSS memory limits (`memory_limit_exceeded`), active `SIGSTOP`/`SIGCONT` CPU quota throttling against `max_cpus`, and `sandbox_dir` total directory size enforcement (`disk_limit_exceeded`) alongside `RLIMIT_FSIZE` and `nice`, reported transparently as `process_group_watchdog_and_rlimit`.
+
+## [v0.3.25] - 2026-12-28
+
+- **Default Agent Driving & `WaitingOnSubagents` Responsiveness**: Sessions waiting on background subagents or tasks (both tmux and ACP) now answer incoming user and inter-agent messages immediately without cancelling running background work, with fixed `pane_looks_busy` detection for background-subagent lines, ACP turn-end tail-draining, and automatic `queue_supervisor` draining and stale-`Working` recovery.
+- **Busy-Machine Terminal Retention**: Aligned peer terminal retention grace to 10 minutes (matching federated sessions), raised per-peer terminal fetch timeout to 5s, prevented error payloads from clearing cached terminals, and added client-side terminal reconciliation so terminals in Sessions no longer disappear when a machine is under heavy load.
+- **Ctrl+Enter Queue Head Targeting**: Pressing `Ctrl+Enter` / `Cmd+Enter` with an empty composer now highlights and sends the first (FIFO head) runnable queued message rather than the most recent item across Work and SpecFlow.
+- **Operator Fleet Reliability, Isolation & Windows Hardening**:
+  - Host container capability now requires a reachable container engine (`docker info` / `podman info`), preventing Homebrew/CLI-only installs from locking out `sandbox_dir` jobs, with explicit operator-approved `sandbox_dir` overrides.
+  - Hardened Windows Operator Fleet execution (Docker `-v` verbatim path normalization, Windows `sandbox_dir` env and `cmd /C` fallback, `.cmd`/`.bat` tool detection, process-tree termination, and upgrade guidance for pre-v0.3.24 hosts).
+  - Added per-job `priority` (`low` / `normal` / `high`), target-host CPU ceiling validation, explicit `limits_enforcement` and `isolation_details` reporting, macOS Seatbelt (`sandbox-exec`) & Linux `bwrap` OS sandboxing for `sandbox_dir`, and `sync_workspace` archive/commit/dry-run manifests.
+  - Deduplicated repeated pending/active Operator Fleet & access approval prompts, added `POST /api/v1/mcp/tokens/revoke` for live MCP token revocation/key rotation, and persisted in-flight inter-session messages across daemon restarts with `[MetroDeck Delivery Failed]` sender notifications.
+- **Release Completeness Gate**: CI now verifies all platform release binaries are built before publishing tags, and the daemon updater only advertises updates once a downloadable binary exists for the host's target triple.
+
+## [v0.3.24] - 2026-12-27
+
+### Features
+
+- **operator-fleet, compute**: Added per-job resource limits (`max_cpus`, `max_memory_mb`, `max_disk_mb`, clamped to host policy ceilings with documented defaults) and persistent named `cache_volume` mounts (`/cache` and `$METRODECK_CACHE_DIR`) on `operator_fleet_run` so build caches and outputs persist across jobs (#306).
+
+### Security
+
+- **mcp**: Removed signed MCP session tokens from `?token=` request URLs — `ae-daemon --mcp` now sends `AE_MCP_TOKEN` in the `X-MetroDeck-Mcp-Token` header, and all MCP HTTP/decode errors strip URLs and redact sensitive query parameters and token strings so session tokens never leak into transcripts or logs (#306).
+
+### Fixes
+
+- **operator-fleet, compute**: Fixed approved remote `isolated_build` jobs being rejected with HTTP 403 on the target machine. Coordinating daemons now attach a signed, time-bounded `ComputeDelegatedGrant` proof bound to the requesting session, target host, tier, rule ID, and expiry; target hosts verify it strictly while preserving local Kill Switch/Paused precedence (`503 host_paused_or_cut_off`), explicit local `Deny` rules, and remote revocation on rule deletion. Linux `--cap-drop=ALL` containers now also run as the daemon's non-root `uid:gid` so `0700` `/workspace` and `/cache` bind mounts stay writable (#306).
+- **queue**: "Send now" on a queued prompt can no longer lose the message when a peer connection drops or a busy host takes longer than 15s — delivery now runs on an independent task, returns failed items to the front of the queue, and waits up to 90s/100s (#305).
+- **integrations**: "Sync all sessions" now forwards `?infra_id=` to the machine hosting those sessions, skips sessions already using the target account, and surfaces per-machine sync actions with accurate counts (#304).
+- **updates, work, chat**: Gated "What's New" to this client's own `appVersion` so connecting to a newer remote daemon never opens release notes before this client updates; hardened VM subway-mode chat against overloaded/disconnected VMs (bounded peer timeouts, authoritative `items` in `waiting_for_infra` acks, stable Queue Tray pinning across reconnect retries, and clean error messages); and unwrapped Claude Code's `<pasted_content id="...">` tags in transcripts and chat rendering (#303).
+
+## [Unreleased]
+
+## [v0.3.23] - 2026-12-26
+
+### Features
+
+- **daemon, claude**: The daemon now keeps Claude Code up to date itself. It runs `claude update` 5 minutes after starting and then every 6 hours. Claude Code's own updater only runs inside interactive sessions and can be switched off, which left the homelab 100 releases behind, where "latest Opus" still meant Opus 5.0. New and restarted sessions use the updated CLI. Set `METRODECK_DISABLE_CLI_AUTO_UPDATE=1` to opt out.
+- **daemon, claude, models**: After Claude Code updates, existing sessions move onto the new version too. The daemon restarts each Claude session that is still running an older CLI, but only once it is idle (never mid-turn, never with a pending prompt, permission dialog or half-typed message), and resumes its conversation. Each restart shows a notice. Claude sessions with no model picked are now always launched with `--model default`, because resuming a conversation otherwise keeps the model it started with. That is why sessions stayed on Opus 5.0 after the CLI was updated. Set `METRODECK_DISABLE_CLI_AUTO_RESTART=1` to keep updating without restarting.
+
+### Fixes
+
+- **work, tmux, desktop**: Terminals for sessions on another machine (for example the homelab) now load in the macOS app. The app's web view tried to open a plain `ws://` connection straight to that machine's LAN or Tailscale address, and macOS blocked it before any traffic left the Mac, so the terminal sat on "Reconnecting" forever. The terminal now connects only to your own MetroDeck daemon, which relays it to the session's machine.
+- **net, collab, desktop**: MetroDeck now hands the macOS app addresses its web view can actually open. macOS App Transport Security allows plaintext connections to `*.ts.net` names and LAN IPs but blocks Tailscale/NetBird IPs (`100.x`, `fd7a:…`), and MetroDeck had been preferring exactly those IPs. Collab and other direct connections now prefer the Tailscale hostname.
+- **work, tmux, federation**: Terminals for sessions on another machine no longer dead-end with `[tmux error] not found: agent session …`. When that machine was slow to prepare the terminal (more than 6 seconds, common when it has to resume an idle session), the app gave up and attached to your local daemon, which can't reach remote tmux sessions. It now waits up to 20 seconds, then shows "Waiting for <machine> to answer…" and keeps retrying that machine.
+- **work, models**: The model picker now lists the current Claude models (Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable 5.2, plus Opus 5.5 and Sonnet 5.5) instead of the 4.x generation. When a session uses "latest" or the default, its badge shows the exact version it is running, taken from its newest reply. Versions are always explicit, so `claude-opus-5` reads "Opus 5.0" and can't be mistaken for 5.5.
+- **machines, federation**: A remote machine no longer shows as offline while it's answering. When a machine's endpoint list changed, its old reachability result stayed in the cache, and the Machines status could read that stale failure instead of the current result. So a healthy homelab flickered between online and offline even while its sessions were loading. Stale entries are now dropped, and the status always uses the newest check.
+- **daemon, ids**: Fixed IDs colliding when two were created close together. Short IDs (questions, approvals, terminals, collab clients, note versions and more) took the first characters of a time-ordered UUID, which are the timestamp. Two IDs made in the same millisecond (or, for some, the same minute) came out identical, so for example a second `ask_user` question could fail to save. They now use the UUID's random part.
+- **ci**: Release builds now survive brief outages of GitHub's artifact service: each build upload gets a second attempt after 90 seconds.
+
+## [v0.3.22] - 2026-12-25
+
+### Features
+
+- **notes, presentations, mcp**: Added first-class **Presentations (`.deck.json`)** note type across Notes/Projects, SpecFlow, backend vault/sync, and MCP (#295):
+  - **Slide Builder (PowerPoint-style)**: 8 structured layouts, 5 themes, direct click-to-edit 16:9 canvas, slide filmstrip (add, layout picker, reorder, duplicate, delete), collapsible speaker notes, undo/redo, and fullscreen Presenter Mode with keyboard navigation and speaker notes HUD.
+  - **HTML-Driven Slides**: Custom HTML/CSS/JS slides (with deck-level shared CSS and theme CSS variables) rendered safely inside a sandboxed 16:9 iframe with Split / Preview / Code tabs — freely mixable with structured slides in the same deck.
+  - **Zero-dependency Exports**: Native widescreen 16:9 PowerPoint (`.pptx`), multi-page PDF (`.pdf`), and standalone offline HTML (`.html`) exports with Save As and export completion notifications.
+  - **Backend & MCP (`presentation_define`)**: Full `.deck.json` vault scanning, version history summaries, twin `.context` pairing, cloud/storage sync with 3-way structural slide-ID conflict merging, and the new `presentation_define` MCP tool so agents can create or upsert slides in structured or HTML mode.
+
+### Fixes
+
+- **work, sync, federation**: Question prompts (`ask_user` / `user_question` cards and live TUI/ACP interactive prompts) now stay docked steadily without randomly disappearing and reappearing while actions are running (#296):
+  - Immediately patches and invalidates both `federated_approvals_swr` and `federated_approvals_fallback_cache` whenever remote `approval.*` SSE events arrive or remote decisions complete, and extends transient peer timeout fallback grace from `12s` to `90s`.
+  - Added `reconcileApprovalsSnapshot` with a 90s pending-absence grace window so pending questions survive stale/incomplete polls during active actions while still clearing immediately once answered or dismissed.
+  - Kept live interactive prompts docked across `working` / `waiting_on_subagents` status updates, prevented sidebar `prefetchOnly` transcript fetches from clearing active prompts, and preserved typed Q&A answers/selections across re-renders.
+
+## [v0.3.21] - 2026-12-25
+
 ### Features
 
 - **work, acp, tmux, models**: Added top-level Model & Reasoning Effort selection when creating new Claude, AGY (including Gemini Helium), or Codex sessions — plus live model/effort switching on active ACP and tmux sessions directly from the chat composer pill and session `⋯` menu:
   - Extended `PATCH /api/v1/agents/{id}` with validated `model`, `effort`, and `restart_tmux` fields (with multi-client SSE `agent.updated` sync and peer federation proxying).
   - Added live `AcpManager::set_session_model` (`session/set_model`) for StandardAcp (AGY) so model switches apply in-place without disrupting running subagents, while Claude/Codex ACP sessions respawn on the next turn preserving conversation history and tmux sessions offer one-click **Save & Restart** (relaunching with updated `--model`/`--effort` and resuming the conversation).
   - Wired `--model` and `-c model_reasoning_effort=...` support for Codex across both ACP (`codex app-server`) and tmux launchers, plus Custom Model ID input for any runtime.
+- **acp, engine, work**: Sending a follow-up while an ACP session is mid-turn ("Send now" on a queued prompt, or `Ctrl+Enter` in the composer) now steers the running turn instead of interrupting it, for AGY, Claude and Codex sessions. Interrupting is only the fallback. Tooltips now say which behaviour you'll get for ACP vs tmux sessions (#293).
+
+### Fixes
+
+- **canvas, macos**: Trackpad pinch-to-zoom now works in diagrams in the macOS app. WebKit reports a pinch as `gesturestart`/`gesturechange` events rather than Ctrl+wheel, which the canvas didn't handle, so pinching did nothing on Mac.
+- **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
+- **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
 
 ### Fixes
 

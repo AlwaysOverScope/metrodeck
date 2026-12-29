@@ -598,6 +598,8 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   margin-bottom: 4px;
   font-size: 10.5px;
   letter-spacing: 0.02em;
@@ -610,7 +612,7 @@ defineExpose({
 
 .t3-bubble-error-detail {
   opacity: 0.85;
-  max-width: 280px;
+  max-width: min(280px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

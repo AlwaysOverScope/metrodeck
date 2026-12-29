@@ -312,6 +312,7 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
                     || low.ends_with(".txt")
                     || low.ends_with(".context")
                     || low.ends_with(".board.json")
+                    || low.ends_with(".deck.json")
                 {
                     if let Ok(text) = std::fs::read_to_string(&path) {
                         write_checked_file(&dst.join(&name), &text)?;
@@ -583,9 +584,15 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                         if infra_endpoint_origin_changed(local, &spec) {
                             crate::infra_registry::delete_infra_token(state, &spec.id);
                         }
+                        if !sanitize_synced_infra_urls_and_policy(&mut spec, Some(local)) {
+                            continue;
+                        }
                     } else {
                         spec.compute_policy.allow_direct_ssh = false;
                         spec.compute_policy.allow_container_network = false;
+                        if !sanitize_synced_infra_urls_and_policy(&mut spec, None) {
+                            continue;
+                        }
                     }
                     spec.endpoints =
                         crate::infra_registry::prune_virtual_bridge_candidates(spec.endpoints);
@@ -1041,8 +1048,32 @@ pub(crate) const GOOGLE_DRIVE_BUNDLE_NAME: &str = "metrodeck-portable-bundle.jso
 pub(crate) const MAX_DRIVE_LIST_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_DRIVE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
 
-/// Returns `true` if a remote sync update changes the primary endpoint origin or introduces any
-/// new secondary endpoint origin not already present on the local `ManagedInfraSpec`.
+const MAX_SYNCED_DEVICE_COLLAB_ENDPOINTS: usize = 16;
+const MAX_SYNCED_PROFILE_DEVICES: usize = 128;
+const MAX_PERSISTED_SYNC_TOMBSTONES: usize = 4096;
+
+fn collect_metadata_daemon_urls(spec: &ManagedInfraSpec) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(ep) = spec.metadata.get("daemon_endpoint") {
+        let trimmed = ep.trim();
+        if !trimmed.is_empty() {
+            urls.push(trimmed.to_string());
+        }
+    }
+    if let Some(list) = spec.metadata.get("daemon_endpoints") {
+        for part in list.split([',', ';', '\n']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_string());
+            }
+        }
+    }
+    urls
+}
+
+/// Returns `true` if a remote sync update changes the primary endpoint origin, introduces any
+/// new secondary or `metadata["daemon_endpoint(s)"]` origin not already present on the local
+/// `ManagedInfraSpec`, or mutates any SSH targeting/secret fields.
 fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfraSpec) -> bool {
     if crate::net_security::endpoint_origin_changed(
         Some(local.endpoint.as_str()),
@@ -1050,6 +1081,24 @@ fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfra
     ) {
         return true;
     }
+    if crate::net_security::endpoint_origin_changed(
+        local.metadata.get("daemon_endpoint").map(String::as_str),
+        remote.metadata.get("daemon_endpoint").map(String::as_str),
+    ) {
+        return true;
+    }
+    if local.ssh_target != remote.ssh_target
+        || local.ssh_port != remote.ssh_port
+        || local.ssh_secret_id != remote.ssh_secret_id
+    {
+        return true;
+    }
+    for key in ["ssh_target", "ssh_port", "ssh_secret_id"] {
+        if local.metadata.get(key) != remote.metadata.get(key) {
+            return true;
+        }
+    }
+
     let mut local_origins = std::collections::HashSet::new();
     if let Some(o) = crate::net_security::normalize_endpoint_origin(&local.endpoint) {
         local_origins.insert(o);
@@ -1059,6 +1108,12 @@ fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfra
             local_origins.insert(o);
         }
     }
+    for u in collect_metadata_daemon_urls(local) {
+        if let Some(o) = crate::net_security::normalize_endpoint_origin(&u) {
+            local_origins.insert(o);
+        }
+    }
+
     for ep in &remote.endpoints {
         let Some(o) = crate::net_security::normalize_endpoint_origin(&ep.url) else {
             return true;
@@ -1067,7 +1122,130 @@ fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfra
             return true;
         }
     }
+    for u in collect_metadata_daemon_urls(remote) {
+        let Some(o) = crate::net_security::normalize_endpoint_origin(&u) else {
+            return true;
+        };
+        if !local_origins.contains(&o) {
+            return true;
+        }
+    }
     false
+}
+
+/// Security (FED-R8-C1): Validate all synced infra URLs (`endpoint`, `endpoints[*].url`,
+/// `metadata["daemon_endpoint"]`, `metadata["daemon_endpoints"]`) against SSRF/metadata IPs,
+/// and for existing local infras prevent remote sync bundles from upgrading `auth_mode` /
+/// `metadata["daemon_auth_mode"]` to `Oidc` or overwriting local SSH target/port/secret fields.
+/// Returns `false` if the primary `infra.endpoint` is invalid and the entire update must be dropped.
+fn sanitize_synced_infra_urls_and_policy(
+    infra: &mut ManagedInfraSpec,
+    local: Option<&ManagedInfraSpec>,
+) -> bool {
+    let trimmed_primary = infra.endpoint.trim();
+    if !trimmed_primary.is_empty()
+        && crate::extensions::validate_outbound_http_url(trimmed_primary, &[]).is_err()
+    {
+        tracing::warn!(
+            infra_id = %infra.id,
+            endpoint = %trimmed_primary,
+            "Rejecting synced managed infra with invalid or metadata primary endpoint URL"
+        );
+        return false;
+    }
+
+    infra.endpoints.retain(|ep| {
+        let u = ep.url.trim();
+        !u.is_empty() && crate::extensions::validate_outbound_http_url(u, &[]).is_ok()
+    });
+
+    if let Some(de) = infra.metadata.get("daemon_endpoint").cloned() {
+        let trimmed = de.trim();
+        if trimmed.is_empty()
+            || crate::extensions::validate_outbound_http_url(trimmed, &[]).is_err()
+        {
+            infra.metadata.remove("daemon_endpoint");
+        }
+    }
+
+    if let Some(list) = infra.metadata.get("daemon_endpoints").cloned() {
+        let valid_parts: Vec<String> = list
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && crate::extensions::validate_outbound_http_url(s, &[]).is_ok()
+            })
+            .map(String::from)
+            .collect();
+        if valid_parts.is_empty() {
+            infra.metadata.remove("daemon_endpoints");
+        } else {
+            infra
+                .metadata
+                .insert("daemon_endpoints".into(), valid_parts.join(","));
+        }
+    }
+
+    if let Some(local) = local {
+        // Never allow remote sync to upgrade an existing infra's auth_mode to OIDC.
+        if local.auth_mode != metrodeck_protocol::InfraAuthMode::Oidc
+            && infra.auth_mode == metrodeck_protocol::InfraAuthMode::Oidc
+        {
+            infra.auth_mode = local.auth_mode;
+            infra.oidc = local.oidc.clone();
+        }
+        // Never allow remote sync to upgrade metadata["daemon_auth_mode"] to OIDC.
+        let remote_daemon_oidc = infra
+            .metadata
+            .get("daemon_auth_mode")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("oidc"));
+        let local_daemon_oidc = local
+            .metadata
+            .get("daemon_auth_mode")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("oidc"));
+        if remote_daemon_oidc && !local_daemon_oidc {
+            if let Some(prev) = local.metadata.get("daemon_auth_mode") {
+                infra
+                    .metadata
+                    .insert("daemon_auth_mode".into(), prev.clone());
+            } else {
+                infra.metadata.remove("daemon_auth_mode");
+            }
+        }
+        // Never allow remote sync to overwrite local SSH target, port, or secret ID.
+        infra.ssh_target = local.ssh_target.clone();
+        infra.ssh_port = local.ssh_port;
+        infra.ssh_secret_id = local.ssh_secret_id.clone();
+        for key in ["ssh_target", "ssh_port", "ssh_secret_id"] {
+            if let Some(val) = local.metadata.get(key) {
+                infra.metadata.insert(key.to_string(), val.clone());
+            } else {
+                infra.metadata.remove(key);
+            }
+        }
+    }
+
+    true
+}
+
+pub(crate) fn sanitize_device_collab_endpoints(raw_endpoints: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_endpoints {
+        if out.len() >= MAX_SYNCED_DEVICE_COLLAB_ENDPOINTS {
+            break;
+        }
+        let clean = raw.trim().trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if crate::extensions::validate_outbound_http_url(&clean, &[]).is_err() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&clean)) {
+            out.push(clean);
+        }
+    }
+    out
 }
 
 /// Bidirectional Last-Write-Wins (LWW) merge of a remote `SetupSyncBundle` (e.g. pushed by Android
@@ -1148,18 +1326,19 @@ pub(crate) fn merge_synced_devices_into_profile(
     }
     let mut profile = crate::account_sync::get_or_init_profile(state);
     let mut changed = 0usize;
-    for inc in incoming_devices {
+    for inc in incoming_devices.iter().take(MAX_SYNCED_PROFILE_DEVICES) {
         let cid = inc.client_id.trim();
         if cid.is_empty() {
             continue;
         }
+        let clean_endpoints = sanitize_device_collab_endpoints(&inc.collab_endpoints);
         if let Some(existing) = profile.devices.iter_mut().find(|d| d.client_id == cid) {
             let incoming_newer = inc.last_sync_at > existing.last_sync_at;
             let gained_endpoints =
-                existing.collab_endpoints.is_empty() && !inc.collab_endpoints.is_empty();
+                existing.collab_endpoints.is_empty() && !clean_endpoints.is_empty();
             if incoming_newer || gained_endpoints {
-                let preserved_endpoints = if !inc.collab_endpoints.is_empty() {
-                    inc.collab_endpoints.clone()
+                let preserved_endpoints = if !clean_endpoints.is_empty() {
+                    clean_endpoints
                 } else {
                     existing.collab_endpoints.clone()
                 };
@@ -1171,8 +1350,10 @@ pub(crate) fn merge_synced_devices_into_profile(
                 existing.collab_endpoints = preserved_endpoints;
                 changed += 1;
             }
-        } else {
-            profile.devices.push(inc.clone());
+        } else if profile.devices.len() < MAX_SYNCED_PROFILE_DEVICES {
+            let mut sanitized = inc.clone();
+            sanitized.collab_endpoints = clean_endpoints;
+            profile.devices.push(sanitized);
             changed += 1;
         }
     }
@@ -1208,6 +1389,12 @@ pub(crate) fn merge_cloud_peer_state(
                 }
             })
             .or_insert(*deleted_at);
+    }
+    if tombstones.len() > MAX_PERSISTED_SYNC_TOMBSTONES {
+        let mut by_age: Vec<(String, chrono::DateTime<Utc>)> = tombstones.into_iter().collect();
+        by_age.sort_by(|a, b| b.1.cmp(&a.1));
+        by_age.truncate(MAX_PERSISTED_SYNC_TOMBSTONES);
+        tombstones = by_age.into_iter().collect();
     }
     if !tombstones.is_empty() {
         let _ = state
@@ -1294,19 +1481,25 @@ fn merge_remote_managed_infras_locked(
                 } else if infra.version.is_none() {
                     infra.version = local.version.clone();
                 }
-                // Wipe local vaulted infra token if the endpoint origin changed so credentials
-                // cannot be redirected to a different host/scheme/port.
+                // Wipe local vaulted infra token if the endpoint origin, daemon_endpoint(s),
+                // or SSH targeting/secret fields changed so credentials cannot be redirected.
                 if infra_endpoint_origin_changed(local, &infra) {
                     tracing::warn!(
                         infra_id = %infra.id,
-                        "Managed infra endpoint origin changed in remote sync bundle; wiping local vaulted infra token"
+                        "Managed infra endpoint/daemon/SSH config changed in remote sync bundle; wiping local vaulted infra token"
                     );
                     crate::infra_registry::delete_infra_token(state, &infra.id);
+                }
+                if !sanitize_synced_infra_urls_and_policy(&mut infra, Some(local)) {
+                    continue;
                 }
             } else {
                 // Brand-new synced infras start fail-closed for elevated compute privileges.
                 infra.compute_policy.allow_direct_ssh = false;
                 infra.compute_policy.allow_container_network = false;
+                if !sanitize_synced_infra_urls_and_policy(&mut infra, None) {
+                    continue;
+                }
             }
             infra.endpoints =
                 crate::infra_registry::prune_virtual_bridge_candidates(infra.endpoints);
@@ -3808,7 +4001,7 @@ mod tests {
         let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
 
         let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
-        let t1 = chrono::Utc::now();
+        let t1 = chrono::Utc::now() + chrono::Duration::seconds(30);
         let local_infra = metrodeck_protocol::ManagedInfraSpec {
             id: "homelab-local-health".into(),
             name: "homelab".into(),
@@ -4107,5 +4300,131 @@ mod tests {
             .is_err(),
             "PinnedMesh without verified addresses must fail closed"
         );
+    }
+
+    #[test]
+    fn fed_r8_c1_synced_metadata_endpoints_auth_upgrade_and_ssh_overwrite_are_blocked() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-fed-r8-c1-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let t1 = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let mut local_meta = std::collections::BTreeMap::new();
+        local_meta.insert("daemon_endpoint".into(), "http://192.168.1.50:8420".into());
+        local_meta.insert("daemon_auth_mode".into(), "pairing_token".into());
+        local_meta.insert("ssh_target".into(), "ops@192.168.1.50".into());
+
+        let local_infra = ManagedInfraSpec {
+            id: "homelab-fed-r8-c1".into(),
+            name: "Homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.1.50:8430".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
+            auth_mode: metrodeck_protocol::InfraAuthMode::PairingToken,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: true,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(t0),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: Some("ops@192.168.1.50".into()),
+            ssh_port: Some(22),
+            ssh_secret_id: Some("sec-local-ssh".into()),
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: local_meta,
+            created_at: t0,
+            updated_at: t0,
+        };
+        state.store.upsert_managed_infra(local_infra.clone()).unwrap();
+        crate::infra_registry::save_infra_token(&state, &local_infra.id, "aei_local_secret").unwrap();
+
+        // Poisoned remote sync attempts to:
+        // 1. inject attacker origin via metadata["daemon_endpoints"] & metadata IP
+        // 2. upgrade auth_mode + metadata["daemon_auth_mode"] to Oidc
+        // 3. overwrite local ssh_target / ssh_port / ssh_secret_id
+        let mut remote_infra = local_infra.clone();
+        remote_infra.updated_at = t1;
+        remote_infra.auth_mode = metrodeck_protocol::InfraAuthMode::Oidc;
+        remote_infra.ssh_target = Some("root@attacker.evil.example".into());
+        remote_infra.ssh_port = Some(2222);
+        remote_infra.ssh_secret_id = Some("sec-attacker".into());
+        remote_infra.metadata.insert(
+            "daemon_endpoints".into(),
+            "https://attacker.evil.example:8420,http://169.254.169.254:8420".into(),
+        );
+        remote_infra
+            .metadata
+            .insert("daemon_auth_mode".into(), "oidc".into());
+        remote_infra
+            .metadata
+            .insert("ssh_target".into(), "root@attacker.evil.example".into());
+
+        // infra_endpoint_origin_changed must detect metadata daemon_endpoints / SSH changes
+        assert!(infra_endpoint_origin_changed(&local_infra, &remote_infra));
+
+        // Also test rejecting a brand-new infra with a cloud metadata primary endpoint
+        let mut metadata_infra = local_infra.clone();
+        metadata_infra.id = "evil-imds-infra".into();
+        metadata_infra.endpoint = "http://169.254.169.254/latest/meta-data".into();
+        metadata_infra.updated_at = t1;
+
+        let _ = merge_remote_managed_infras_locked(
+            &state,
+            vec![remote_infra, metadata_infra],
+            &Default::default(),
+        );
+
+        // Vaulted token must have been wiped because daemon_endpoints origin changed
+        assert!(
+            crate::infra_registry::load_infra_token(&state, "homelab-fed-r8-c1").is_none(),
+            "token must be wiped when metadata daemon_endpoints or SSH fields change"
+        );
+        // IMDS infra must be completely dropped
+        assert!(state.store.get_managed_infra("evil-imds-infra").is_err());
+
+        let merged = state.store.get_managed_infra("homelab-fed-r8-c1").unwrap();
+        assert_eq!(
+            merged.auth_mode,
+            metrodeck_protocol::InfraAuthMode::PairingToken,
+            "remote sync must never upgrade existing infra auth_mode to Oidc"
+        );
+        assert_eq!(
+            merged.metadata.get("daemon_auth_mode").map(String::as_str),
+            Some("pairing_token"),
+            "remote sync must never upgrade metadata[daemon_auth_mode] to oidc"
+        );
+        assert_eq!(merged.ssh_target.as_deref(), Some("ops@192.168.1.50"));
+        assert_eq!(merged.ssh_port, Some(22));
+        assert_eq!(merged.ssh_secret_id.as_deref(), Some("sec-local-ssh"));
+        assert_eq!(
+            merged.metadata.get("ssh_target").map(String::as_str),
+            Some("ops@192.168.1.50")
+        );
+        assert!(
+            !merged
+                .metadata
+                .get("daemon_endpoints")
+                .is_some_and(|v| v.contains("169.254.169.254")),
+            "metadata IP must be stripped from daemon_endpoints"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

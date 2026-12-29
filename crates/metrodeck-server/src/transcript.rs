@@ -1251,6 +1251,7 @@ fn find_pinned_across_profiles(
     runtime: &AgentRuntime,
     pinned_cid: &str,
 ) -> Option<PathBuf> {
+    let pinned_cid = crate::net_security::validate_conversation_id(pinned_cid).ok()?;
     let creds_root = state.integrations.credentials_dir();
     let entries = std::fs::read_dir(creds_root).ok()?;
     for entry in entries.flatten() {
@@ -1343,10 +1344,11 @@ pub async fn api_agent_transcript(
             } else {
                 format!("?{}", qs_parts.join("&"))
             };
-            let val = crate::peer_federation::proxy_peer_get(
+            let val = crate::peer_federation::proxy_peer_get_with_timeout(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/transcript{suffix}"),
+                std::time::Duration::from_secs(15),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
@@ -1680,27 +1682,51 @@ pub async fn api_agent_transcript(
         }))
     };
 
-    let make_paginated_arc_response = |source: &str,
+    let make_paginated_arc_response = |source: &'static str,
                                        conversation_id: Option<String>,
                                        all_messages: Arc<Vec<TranscriptMessage>>,
                                        partial: bool| {
-        let (messages, total_count, start_index, has_more) = paginate_arc_with_overlay(
-            &state,
-            &spec,
-            all_messages,
-            query.limit,
-            query.before_index,
-            query.before_id.as_deref(),
-        );
-        build_response(
-            source,
-            conversation_id,
-            messages,
-            total_count,
-            start_index,
-            has_more,
-            partial,
-        )
+        let state_bg = state.clone();
+        let spec_bg = spec.clone();
+        let limit = query.limit;
+        let before_index = query.before_index;
+        let before_id = query.before_id.clone();
+        let queued_prompts_bg = queued_prompts.clone();
+        let interactive_prompt_bg = interactive_prompt.clone();
+        let live_activity_bg = live_activity.clone();
+        async move {
+            let (messages, total_count, start_index, mut has_more) =
+                tokio::task::spawn_blocking(move || {
+                    paginate_arc_with_overlay(
+                        &state_bg,
+                        &spec_bg,
+                        all_messages,
+                        limit,
+                        before_index,
+                        before_id.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), 0, 0, false));
+            if partial {
+                has_more = true;
+            }
+            Ok(Json(TranscriptResponse {
+                ok: true,
+                source: source.into(),
+                conversation_id,
+                messages,
+                total_count,
+                start_index,
+                has_more,
+                partial,
+                queued_prompts: queued_prompts_bg,
+                queue_seq,
+                status: Some(spec.status),
+                interactive_prompt: interactive_prompt_bg,
+                activity: live_activity_bg,
+            }))
+        }
     };
 
     let make_paginated_annotated_response = |source: &str,
@@ -1757,7 +1783,7 @@ pub async fn api_agent_transcript(
             _ => None,
         };
         if let Some(source) = src {
-            return make_paginated_arc_response(source, Some(conv_id), messages_arc, is_partial);
+            return make_paginated_arc_response(source, Some(conv_id), messages_arc, is_partial).await;
         }
     }
 
@@ -1854,7 +1880,7 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    return make_paginated_arc_response("agy_jsonl", Some(conv_id), messages_arc, is_partial);
+                    return make_paginated_arc_response("agy_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if home_dir.is_some() {
                 let mut messages = vec![];
@@ -1910,7 +1936,7 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    return make_paginated_arc_response("claude_jsonl", Some(conv_id), messages_arc, is_partial);
+                    return make_paginated_arc_response("claude_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if spec.conversation_id.is_some() {
                 let mut messages = vec![];
@@ -1968,7 +1994,7 @@ pub async fn api_agent_transcript(
                             updated.conversation_id = Some(conv_id.clone());
                             let _ = state.store.upsert_agent_session(updated);
                         }
-                        return make_paginated_arc_response("codex_jsonl", Some(conv_id), messages_arc, is_partial);
+                        return make_paginated_arc_response("codex_jsonl", Some(conv_id), messages_arc, is_partial).await;
                     }
                 }
             }
@@ -2013,6 +2039,7 @@ fn find_agy_transcript(
     let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let logs_dir = brain_dir
             .join(cid)
             .join(".system_generated")
@@ -2066,6 +2093,7 @@ fn find_claude_transcript(
     let proj_entries = std::fs::read_dir(&projects_dir).ok()?;
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let target = format!("{cid}.jsonl");
         for proj in proj_entries.flatten() {
             if !proj.path().is_dir() {
@@ -2185,6 +2213,7 @@ fn find_codex_transcript(
     created_cutoff: Option<SystemTime>,
 ) -> Option<(String, PathBuf)> {
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let key = codex_cache_key(codex_dir, cid);
         if let Ok(mut guard) = codex_transcript_path_cache().lock() {
             if let Some(cached) = guard.get(&key).cloned() {
@@ -2936,6 +2965,68 @@ fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<Transcrip
     }
 }
 
+/// Unwraps Claude Code's `<pasted_content id="c103">...</pasted_content id="c103">` (and
+/// `<pasted_content ...>...</pasted_content>` / unclosed trailing `<pasted_content ...>`)
+/// wrappers that Claude Code writes around bracketed-pasted user messages in its `.jsonl`
+/// transcripts, returning clean human-readable prompt text.
+pub(crate) fn unwrap_claude_pasted_content_tags(text: &str) -> String {
+    if !text.contains("<pasted_content") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("<pasted_content") else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_start;
+        let after_name = tag_start + "<pasted_content".len();
+        let next_byte = bytes.get(after_name).copied();
+        let valid_delim = matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'));
+        if !valid_delim {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let search_limit = (after_name + 256).min(text.len());
+        let Some(rel_gt) = text[after_name..search_limit].find('>') else {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        };
+        let open_end = after_name + rel_gt;
+        let open_inner = &text[tag_start + 1..open_end];
+        if open_inner.contains('<') || open_inner.contains('\n') {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+
+        out.push_str(&text[cursor..tag_start]);
+        let body_start = open_end + 1;
+        let exact_close = format!("</{open_inner}>");
+        if let Some(rel_close) = text[body_start..].find(&exact_close) {
+            out.push_str(&text[body_start..body_start + rel_close]);
+            cursor = body_start + rel_close + exact_close.len();
+        } else if open_inner != "pasted_content" {
+            if let Some(rel_close) = text[body_start..].find("</pasted_content>") {
+                out.push_str(&text[body_start..body_start + rel_close]);
+                cursor = body_start + rel_close + "</pasted_content>".len();
+            } else {
+                // Unclosed `<pasted_content ...>` extending to EOF
+                out.push_str(&text[body_start..]);
+                cursor = text.len();
+            }
+        } else {
+            out.push_str(&text[body_start..]);
+            cursor = text.len();
+        }
+    }
+    out
+}
+
 /// Returns `true` when a Claude Code JSONL user/attachment text payload is an internal runtime
 /// XML envelope (background task notifications, system reminders, local slash-command noise)
 /// that should never be rendered as a user chat bubble.
@@ -3009,7 +3100,7 @@ fn parse_claude_jsonl_lines_impl(
                 let content = v
                     .get("content")
                     .and_then(|x| x.as_str())
-                    .map(|s| s.trim().to_string())
+                    .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                     .unwrap_or_default();
                 match op {
                     "enqueue" if !content.is_empty() && !is_internal_claude_xml_envelope(&content) => {
@@ -3054,7 +3145,7 @@ fn parse_claude_jsonl_lines_impl(
                         let prompt = att
                             .get("prompt")
                             .and_then(|x| x.as_str())
-                            .map(|s| s.trim().to_string())
+                            .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                             .unwrap_or_default();
                         if !prompt.is_empty() && !is_internal_claude_xml_envelope(&prompt) {
                             let att_ts = att
@@ -3096,7 +3187,7 @@ fn parse_claude_jsonl_lines_impl(
                 }
                 let content = msg.and_then(|m| m.get("content"));
                 let mut user_images: Vec<String> = Vec::new();
-                let text = match content {
+                let raw_text = match content {
                     Some(Value::String(s)) => s.trim().to_string(),
                     Some(Value::Array(blocks)) => {
                         for b in blocks {
@@ -3125,6 +3216,9 @@ fn parse_claude_jsonl_lines_impl(
                     }
                     _ => String::new(),
                 };
+                let text = unwrap_claude_pasted_content_tags(&raw_text)
+                    .trim()
+                    .to_string();
                 if text.contains("[Request interrupted by user") {
                     // User interrupted the active turn — any prior `live_queue` entries were
                     // aborted and must not remain pinned at the bottom of the transcript.
@@ -3697,7 +3791,8 @@ fn prompt_has_attached_image_marker(raw: &str) -> bool {
 }
 
 fn normalize_prompt_text(s: &str) -> String {
-    let stripped = strip_attached_image_markers(s);
+    let unwrapped = unwrap_claude_pasted_content_tags(s);
+    let stripped = strip_attached_image_markers(&unwrapped);
     strip_metrodeck_system_notices(&stripped)
         .replace("\r\n", "\n")
         .lines()
@@ -6945,5 +7040,86 @@ mod messaging_hardening_tests {
         assert_eq!(fb_page.len(), 30);
         assert_eq!(fb_page.first().unwrap().id, "agy-60");
         assert_eq!(fb_page.last().unwrap().id, "agy-89");
+    }
+
+    #[test]
+    fn unwrap_claude_pasted_content_tags_handles_id_closing_standard_and_mixed_text() {
+        // Exact Claude Code tmux bracketed-paste format with id repeated on closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="c103">fix the login bug</pasted_content id="c103">"#
+            ),
+            "fix the login bug"
+        );
+        // Standard XML closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="a1b2">multi\nline\npaste</pasted_content>"#
+            ),
+            r#"multi\nline\npaste"#
+        );
+        // Mixed prose + multiple pasted blocks
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"Check this: <pasted_content id="c103">first block</pasted_content id="c103"> and <pasted_content id="d404">second block</pasted_content id="d404">!"#
+            ),
+            "Check this: first block and second block!"
+        );
+        // Unclosed tag at EOF
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(r#"<pasted_content id="f900">unclosed text"#),
+            "unclosed text"
+        );
+        // Plain text untouched
+        assert_eq!(
+            unwrap_claude_pasted_content_tags("normal user message"),
+            "normal user message"
+        );
+        // Full Claude JSONL transcript parsing + prompt_match_key dedup
+        let jsonl = concat!(
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-26T10:00:00Z","message":{"role":"user","content":"<pasted_content id=\"c103\">hello from tmux paste</pasted_content id=\"c103\">"}}"#,
+            "\n",
+            r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-26T10:00:05Z","content":"<pasted_content id=\"b202\">queued follow up</pasted_content id=\"b202\">"}"#,
+            "\n"
+        );
+        let msgs = parse_claude_transcript_str(jsonl).expect("parse claude jsonl");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "hello from tmux paste");
+        assert!(!msgs[0].queued);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].text, "queued follow up");
+        assert!(msgs[1].queued);
+        assert_eq!(
+            prompt_match_key(r#"<pasted_content id="c103">hello from tmux paste</pasted_content id="c103">"#),
+            prompt_match_key("hello from tmux paste")
+        );
+    }
+
+    #[test]
+    fn transcript_discovery_rejects_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-transcript-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let brain = tmp.join(".gemini").join("antigravity-cli").join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        let claude_projs = tmp.join("projects").join("p1");
+        std::fs::create_dir_all(&claude_projs).unwrap();
+        // Plant an out-of-tree target file that traversal `../secret` would hit if unvalidated
+        std::fs::write(tmp.join("projects").join("secret.jsonl"), "{}\n").unwrap();
+
+        let empty_claimed = HashSet::new();
+        for bad in ["../secret", "..", "a/b", r"a\b", "bad\0id"] {
+            assert!(
+                find_claude_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "claude discovery must reject traversal cid '{bad}'"
+            );
+            assert!(
+                find_agy_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "agy discovery must reject traversal cid '{bad}'"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

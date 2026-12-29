@@ -119,14 +119,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_request_access",
-            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports three least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
+            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports four least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), 'container_engine_setup' (provision, start, stop, or tear down a MetroDeck-managed container engine such as Colima/Docker on macOS outside the job sandbox using allowlisted host commands), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "access_tier": {
                         "type": "string",
-                        "enum": ["catalog", "isolated_build", "direct_ssh"],
-                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'direct_ssh' only when direct host shell access is truly required)."
+                        "enum": ["catalog", "isolated_build", "container_engine_setup", "direct_ssh"],
+                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'container_engine_setup' to install/start/stop MetroDeck's Colima/Docker engine on macOS; 'direct_ssh' only when direct host shell access is truly required)."
                     },
                     "infra_id": {
                         "type": "string",
@@ -143,7 +143,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "ttl_seconds": {
                         "type": "integer",
-                        "description": "Requested grant duration in seconds (default 3600 for isolated_build, capped at host max_direct_ssh_ttl_secs for direct_ssh)."
+                        "description": "Requested grant duration in seconds (default 3600 for isolated_build; supports up to 28800 (8h) or 86400 (24h) for isolated_build, capped at host max_direct_ssh_ttl_secs for direct_ssh). Running jobs finish cleanly even if a grant expires mid-job; only the Kill Switch or explicit revocation aborts in-flight jobs."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -172,12 +172,29 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "isolation": {
                         "type": "string",
                         "enum": ["auto", "vm", "container", "sandbox_dir", "direct_ssh"],
-                        "description": "Isolation strategy (default 'auto')."
+                        "description": "Isolation strategy (default 'auto'). Pass 'container' to guarantee container-only isolation (never falls back to sandbox_dir, and fails fast if Docker isn't running)."
                     },
                     "sync_workspace": {
                         "type": "string",
                         "enum": ["none", "git_patch", "archive"],
-                        "description": "Optional workspace sync mode before executing (default 'none')."
+                        "description": "Optional workspace sync mode before executing (default 'none'). 'archive' packs tracked + non-ignored workspace files (excluding .git/, target/, node_modules/) and returns an exact sync_manifest."
+                    },
+                    "sync_dry_run": {
+                        "type": "boolean",
+                        "description": "When true, compute and return the exact workspace sync_manifest (source path, git commit/branch, file count, byte size, file list) WITHOUT executing any command."
+                    },
+                    "sync_commit": {
+                        "type": "string",
+                        "description": "Optional git commit or ref to export cleanly via `git archive <commit>` (excludes untracked files and .git)."
+                    },
+                    "sync_archive_path": {
+                        "type": "string",
+                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive (up to 50 MiB) OR a single regular file inside the workspace or uploads directory to ship directly to /workspace."
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high"],
+                        "description": "Scheduling priority (default 'normal'; 'low' maps to Docker --cpu-shares=256, Unix nice -n 10, Windows BELOW_NORMAL_PRIORITY_CLASS)."
                     },
                     "workdir": {
                         "type": "string",
@@ -185,11 +202,31 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "container_image": {
                         "type": "string",
-                        "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim')."
+                        "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim'). The host container daemon pulls the image automatically before starting the isolated container, even when container network egress is disabled (--network=none)."
+                    },
+                    "cleanup_image": {
+                        "type": "boolean",
+                        "description": "When true with container isolation and an explicit container_image, remove that container image from the host after the job finishes (without --force so active jobs are unaffected) to avoid polluting test hosts."
                     },
                     "timeout_secs": {
                         "type": "integer",
                         "description": "Max execution timeout in seconds (5..=3600, default 600)."
+                    },
+                    "max_cpus": {
+                        "type": "number",
+                        "description": "Optional per-job CPU core limit (0.25..=256, clamped to the host policy's CPU cap). Default when omitted: host policy max_cpu_pct% of available cores (typically 75%, min 0.5)."
+                    },
+                    "max_memory_mb": {
+                        "type": "integer",
+                        "description": "Optional per-job memory limit in MiB (128..=1048576, clamped to host policy max_memory_mb if configured). Default when omitted: host policy max_memory_mb or 16384 MiB (16 GiB)."
+                    },
+                    "max_disk_mb": {
+                        "type": "integer",
+                        "description": "Optional per-job scratch and cache disk limit in MiB (64..=1048576). Default when omitted: 65536 MiB (64 GiB)."
+                    },
+                    "cache_volume": {
+                        "type": "string",
+                        "description": "Optional named persistent per-project cache folder (1..=64 chars: [a-zA-Z0-9][a-zA-Z0-9_.-]*, e.g. 'cargo-target') mounted at /cache (and exported via $METRODECK_CACHE_DIR) that persists between jobs subject to the host's max_cache_mb / max_disk_mb cap and can be cleared anytime from Machine Policy."
                     },
                     "env": {
                         "type": "object",
@@ -199,11 +236,15 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "fetch_artifacts": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional relative artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
+                        "description": "Optional relative file or directory paths inside /workspace to copy back to .metrodeck/artifacts/<job_id>/ on both local and remote hosts (collected on both succeeded and failed test runs)."
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll operator_fleet_job_status)."
+                        "description": "Wait for job completion before returning (default true; set false to return job_id immediately and poll operator_fleet_job_status). Long synchronous jobs automatically hand back the live job_id after wait_timeout_secs (default 45s) while continuing undisturbed in the background."
+                    },
+                    "wait_timeout_secs": {
+                        "type": "integer",
+                        "description": "Max seconds to wait synchronously when wait=true before returning the running job_id so long builds never hit MCP client timeouts (default 45, range 0..=600; 0 waits up to timeout_secs)."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -240,6 +281,46 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "operator_fleet_container_engine",
+            "description": "Inspect, provision, start, stop, tear down, or clean up cached images on a MetroDeck-managed container engine (Docker Desktop, WSL 2 Docker, Colima, Podman) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' and 'list_images' are read-only; 'remove_image' (alias 'delete_image') and 'prune_images' work with either 'isolated_build' or 'container_engine_setup' access so test jobs can clean up images they pulled; 'setup', 'start', 'stop', and 'teardown' require 'container_engine_setup' access.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "infra_id": {
+                        "type": "string",
+                        "description": "Target Operator Fleet host ID from operator_fleet_catalog (e.g. 'host-macbook-...' or 'local-pc')."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "setup", "start", "stop", "teardown", "list_images", "remove_image", "prune_images"],
+                        "description": "Action to perform (default 'status'). Use 'list_images' to inspect cached images, 'remove_image' (with 'image') to delete a specific OCI image without --force, or 'prune_images' to remove dangling/untagged image layers."
+                    },
+                    "image": {
+                        "type": "string",
+                        "description": "Target OCI container image name/tag/digest to delete when action='remove_image' (e.g. 'rust:1.85-slim')."
+                    },
+                    "cpus": {
+                        "type": "integer",
+                        "description": "Optional CPU core count for the container VM (1..=64, clamped to host policy ceiling)."
+                    },
+                    "memory_gb": {
+                        "type": "integer",
+                        "description": "Optional memory allocation in GiB for the container VM (1..=256, default 16)."
+                    },
+                    "disk_gb": {
+                        "type": "integer",
+                        "description": "Optional virtual disk size in GiB for the container VM (10..=512, default 60)."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional Colima profile name (default 'metrodeck')."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["infra_id"]
             }
         }),
     ]
@@ -303,7 +384,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt to another MetroDeck session. Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Choose `mode`: `'queue'` (default) delivers immediately if the target is idle, or waits in its daemon-owned FIFO prompt queue until idle without interrupting active work; `'steer'` force-sends immediately, interrupting any in-flight turn so the target pivots right away. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
+            "description": "Send a message or prompt to another MetroDeck session. Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Choose `mode`: `'queue'` (default) delivers immediately if the target is idle or waiting on background subagents (without interrupting background work), or waits in its daemon-owned FIFO prompt queue and drains automatically as soon as the current turn finishes; `'steer'` force-sends immediately, steering or interrupting any in-flight turn so the target pivots right away. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -318,7 +399,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "mode": {
                         "type": "string",
                         "enum": ["queue", "steer"],
-                        "description": "Delivery mode (default 'queue'). 'queue' sends right away if idle, or appends to the target's daemon prompt queue to wait until idle (never interrupts active work or input prompts). 'steer' force-sends immediately, interrupting/cancelling any in-flight turn to redirect the target session."
+                        "description": "Delivery mode (default 'queue'). 'queue' sends right away if idle or waiting on background subagents (leaving background work untouched), or appends to the target's daemon prompt queue to drain automatically when the active turn finishes (never interrupts active work or input prompts). 'steer' force-sends immediately, steering/interrupting any in-flight turn to redirect the target session."
                     },
                     "project_id": {
                         "type": "string",
@@ -400,7 +481,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_list",
-            "description": "List all Markdown spec notes, twin .context files, folders, and FigJam .board.json canvases in the project's .metrodeck/notes/ vault.",
+            "description": "List all Markdown spec notes, twin .context files, folders, FigJam .board.json canvases, and .deck.json presentations in the project's .metrodeck/notes/ vault.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,6 +1215,46 @@ fn subagent_pool_mcp_tool_definitions() -> Vec<Value> {
 }
 
 fn canvas_mcp_tool_definitions() -> Vec<Value> {
+    let presentation_slide_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Optional slide ID (auto-generated as slide_1, slide_2, ... if omitted)." },
+            "kind": { "type": "string", "enum": ["slide", "structured", "html"], "description": "Slide engine: 'structured'/'slide' (structured layout) or 'html' (custom HTML/CSS/JS). Defaults to 'html' when html is provided or deck mode is 'html'." },
+            "layout": { "type": "string", "enum": ["title", "bullets", "two_column", "metrics", "code", "quote", "section", "blank", "html"] },
+            "title": { "type": "string" },
+            "subtitle": { "type": "string" },
+            "kicker": { "type": "string" },
+            "body": { "type": "string" },
+            "bullets": { "type": "array", "items": { "type": "string" } },
+            "left_title": { "type": "string" },
+            "left_bullets": { "type": "array", "items": { "type": "string" } },
+            "right_title": { "type": "string" },
+            "right_bullets": { "type": "array", "items": { "type": "string" } },
+            "metrics": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "string" },
+                        "label": { "type": "string" },
+                        "detail": { "type": "string" }
+                    },
+                    "required": ["value", "label"]
+                }
+            },
+            "code": { "type": "string" },
+            "code_language": { "type": "string" },
+            "quote": { "type": "string" },
+            "quote_author": { "type": "string" },
+            "html": { "type": "string", "description": "Custom HTML markup for HTML-driven slides (rendered inside a sandboxed 1280x720 16:9 frame)." },
+            "css": { "type": "string", "description": "Optional slide-scoped CSS for HTML-driven slides." },
+            "js": { "type": "string", "description": "Optional slide-scoped JS executed inside the sandboxed iframe." },
+            "notes": { "type": "string", "description": "Optional speaker notes." },
+            "accent": { "type": "string", "description": "Optional hex accent override (e.g. '#38BDF8')." },
+            "background": { "type": "string", "description": "Optional CSS background override." }
+        }
+    });
+
     vec![json!({
         "name": "canvas_define_api_flow",
         "description": "Create or update a modern API Flow sequence diagram (vertical API service lifelines with top-to-bottom horizontal call-stack actions, HTTP/gRPC/SQL/event method badges, activation bars, latency pills, and phase groups) inside a Spatial Canvas board (.board.json) in .metrodeck/notes/. Automatically creates the .board.json if it does not exist, or upserts the api_flow node on an existing board while preserving all other nodes, connectors, and strokes. Use `notes_read` to inspect existing boards.",
@@ -1197,6 +1318,52 @@ fn canvas_mcp_tool_definitions() -> Vec<Value> {
                 "project_id": { "type": "string" }
             },
             "required": ["path", "services", "steps"]
+        }
+    }),
+    json!({
+        "name": "presentation_define",
+        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports both PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND fully custom HTML/CSS/JS slides (kind='html') rendered in a sandboxed 16:9 slide viewport so agents can build bespoke visual/interactive decks. Also supports mixing structured and HTML slides in one deck, speaker notes, custom deck-level CSS, and merge_mode='upsert_slides' to update individual slides by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative path under .metrodeck/notes/ (e.g. 'Reviews/Q3Roadmap.deck.json' or 'Q3Roadmap'; '.deck.json' is appended automatically if omitted)."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Presentation title (defaults to filename stem)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["slides", "html"],
+                    "description": "Default authoring flavor: 'slides' for PowerPoint-style structured layouts or 'html' for HTML/CSS/JS driven decks."
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["obsidian", "porcelain", "midnight", "warm_paper", "terminal"],
+                    "description": "Visual theme preset (default 'obsidian')."
+                },
+                "custom_css": {
+                    "type": "string",
+                    "description": "Optional shared CSS injected into every HTML slide in the presentation."
+                },
+                "merge_mode": {
+                    "type": "string",
+                    "enum": ["replace", "upsert_slides"],
+                    "description": "'replace' (default) replaces slides with the provided array; 'upsert_slides' updates matching slide IDs in-place and appends new slides."
+                },
+                "slides": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered list of slides. Each slide may be a structured PowerPoint-style slide (kind='structured'/'slide') or custom HTML slide (kind='html').",
+                    "items": presentation_slide_schema
+                },
+                "summary": { "type": "string", "description": "Optional version history commit summary." },
+                "base_version": { "type": "integer", "description": "Optional optimistic-concurrency version_count from notes_read." },
+                "project_id": { "type": "string" }
+            },
+            "required": ["path", "slides"]
         }
     })]
 }
@@ -1477,7 +1644,9 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {
-            "tools": {}
+            "tools": {
+                "listChanged": true
+            }
         },
         "serverInfo": {
             "name": "metrodeck",
@@ -1609,6 +1778,9 @@ pub struct McpHttpQuery {
     pub token: Option<String>,
 }
 
+/// Default rolling TTL for signed MCP session tokens (7 days).
+pub const MCP_SESSION_TOKEN_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpSessionClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1618,6 +1790,158 @@ pub struct McpSessionClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
+}
+
+const MCP_REVOKED_TOKENS_SETTING_KEY: &str = "mcp_revoked_tokens";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedMcpTokenRevocations {
+    #[serde(default)]
+    revoked_token_hashes: std::collections::HashSet<String>,
+    #[serde(default)]
+    revoked_before_by_agent: std::collections::HashMap<String, i64>,
+}
+
+fn sha256_hex_token_digest(raw_token: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, raw_token.trim().as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn load_mcp_token_revocations(state: &AppState) -> PersistedMcpTokenRevocations {
+    state
+        .store
+        .get_system_setting::<PersistedMcpTokenRevocations>(MCP_REVOKED_TOKENS_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_mcp_token_revocations(
+    state: &AppState,
+    rev: &PersistedMcpTokenRevocations,
+) -> Result<(), String> {
+    state
+        .store
+        .set_system_setting(MCP_REVOKED_TOKENS_SETTING_KEY, rev)
+        .map_err(|e| e.to_string())
+}
+
+/// Revoke a specific exposed MCP token (by SHA-256 hash, so plaintext is never stored),
+/// revoke all prior tokens for a given `agent_id`, and/or rotate the daemon's MCP HMAC signing key.
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeMcpTokensRequest {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub rotate_signing_key: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/mcp/tokens/revoke` — Operator endpoint to revoke an exposed session MCP token
+/// or rotate the daemon's MCP signing key immediately.
+pub async fn api_revoke_mcp_tokens(
+    State(state): State<AppState>,
+    Json(req): Json<RevokeMcpTokensRequest>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let token_opt = req
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent_opt = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if token_opt.is_none() && agent_opt.is_none() && !req.rotate_signing_key {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "specify at least one of 'token', 'agent_id', or 'rotate_signing_key: true'"
+            })),
+        ));
+    }
+
+    let mut rev = load_mcp_token_revocations(&state);
+    let mut token_hash_prefix: Option<String> = None;
+    let now_ts = chrono::Utc::now().timestamp();
+
+    if let Some(tok) = token_opt {
+        let digest = sha256_hex_token_digest(tok);
+        token_hash_prefix = Some(digest[..12].to_string());
+        rev.revoked_token_hashes.insert(digest);
+    }
+    if let Some(aid) = agent_opt {
+        // Cutoff set to now + 1 so tokens minted in the same second as exposure are invalidated,
+        // while any token freshly minted afterwards (or with a later iat) stays valid.
+        let cutoff = now_ts + 1;
+        rev.revoked_before_by_agent.insert(aid.to_string(), cutoff);
+    }
+    if token_opt.is_some() || agent_opt.is_some() {
+        save_mcp_token_revocations(&state, &rev).map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    }
+
+    if req.rotate_signing_key {
+        state.rotate_mcp_signing_key().map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    }
+
+    let _ = state.store.append_event(
+        "mcp.token_revoked",
+        agent_opt.map(String::from),
+        None,
+        json!({
+            "token_revoked": token_opt.is_some(),
+            "token_digest_prefix": token_hash_prefix,
+            "agent_id": agent_opt,
+            "signing_key_rotated": req.rotate_signing_key,
+            "reason": req.reason.as_deref().map(redact_sensitive_error_text),
+        }),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "token_revoked": token_opt.is_some(),
+        "token_digest_prefix": token_hash_prefix,
+        "agent_id": agent_opt,
+        "signing_key_rotated": req.rotate_signing_key,
+    })))
+}
+
+/// Immediately revoke all previously minted MCP session tokens for `agent_id`.
+pub fn revoke_mcp_agent_tokens(state: &AppState, agent_id: &str) -> Result<(), String> {
+    let aid = agent_id.trim();
+    if aid.is_empty() {
+        return Ok(());
+    }
+    let mut rev = load_mcp_token_revocations(state);
+    let cutoff = chrono::Utc::now().timestamp() + 1;
+    rev.revoked_before_by_agent.insert(aid.to_string(), cutoff);
+    save_mcp_token_revocations(state, &rev)
 }
 
 /// Mint an HMAC-SHA256 signed MCP session token binding `(agent_id, project_id, agent_name, role)`
@@ -1630,6 +1954,7 @@ pub fn sign_mcp_session_token(
     agent_name: Option<&str>,
     agent_role: &str,
 ) -> String {
+    let now_ts = chrono::Utc::now().timestamp();
     let claims = McpSessionClaims {
         agent_id: agent_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
         project_id: project_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
@@ -1638,10 +1963,14 @@ pub fn sign_mcp_session_token(
             let r = agent_role.trim();
             if r.is_empty() { "worker".to_string() } else { r.to_string() }
         },
+        iat: Some(now_ts),
+        exp: Some(now_ts + MCP_SESSION_TOKEN_TTL_SECS),
+        jti: Some(crate::short_id::random_hex(16)),
     };
     let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    let signing_bytes = state.mcp_signing_key_bytes();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
     let sig = ring::hmac::sign(&key, payload_b64.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
     format!("v1.{payload_b64}.{sig_b64}")
@@ -1659,21 +1988,94 @@ pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSess
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| "invalid MCP session token signature encoding".to_string())?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    let signing_bytes = state.mcp_signing_key_bytes();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
     ring::hmac::verify(&key, payload_b64.as_bytes(), &sig_bytes)
         .map_err(|_| "invalid or tampered MCP session token".to_string())?;
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| "invalid MCP session token payload encoding".to_string())?;
-    serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
-        .map_err(|_| "invalid MCP session token claims".to_string())
+    let claims = serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
+        .map_err(|_| "invalid MCP session token claims".to_string())?;
+
+    if let Some(exp) = claims.exp {
+        let now_ts = chrono::Utc::now().timestamp();
+        if now_ts >= exp {
+            return Err("MCP session token has expired".into());
+        }
+    }
+
+    let rev = load_mcp_token_revocations(state);
+    if !rev.revoked_token_hashes.is_empty() {
+        let digest = sha256_hex_token_digest(trimmed);
+        if rev.revoked_token_hashes.contains(&digest) {
+            return Err("MCP session token has been revoked".into());
+        }
+    }
+    if let Some(ref aid) = claims.agent_id {
+        let clean_aid = aid.trim();
+        if !clean_aid.is_empty() {
+            if let Some(&cutoff) = rev.revoked_before_by_agent.get(clean_aid) {
+                // Legacy tokens without `iat` are treated as issued at 0, so revoking by `agent_id`
+                // immediately invalidates leaked legacy tokens too.
+                let issued_at = claims.iat.unwrap_or(0);
+                if issued_at < cutoff {
+                    return Err("MCP session token has been revoked for this session".into());
+                }
+            }
+            match state.store.get_agent_session(clean_aid) {
+                Ok(spec) if spec.status != metrodeck_protocol::EntityStatus::Stopped => {}
+                Ok(_) => {
+                    return Err(
+                        "MCP session token is no longer valid: agent session is stopped".into(),
+                    );
+                }
+                Err(_) => {
+                    return Err(
+                        "MCP session token is no longer valid: agent session does not exist".into(),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(claims)
+}
+
+/// Header carrying the signed MCP session token so it never needs to appear in request URLs.
+pub const MCP_SESSION_TOKEN_HEADER: &str = "x-metrodeck-mcp-token";
+
+fn extract_mcp_token_from_headers<'a>(headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+    if let Some(tok) = headers
+        .get(MCP_SESSION_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    if let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| s.starts_with("v1."))
+    {
+        return Some(bearer);
+    }
+    None
 }
 
 fn resolve_verified_mcp_context(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     q: &McpHttpQuery,
 ) -> Result<McpHttpQuery, String> {
-    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // Prefer HTTP header (`X-MetroDeck-Mcp-Token` or `Authorization: Bearer v1...`) so tokens
+    // stay out of URLs/logs; retain `?token=` fallback strictly for legacy already-running bridges.
+    let raw_token = extract_mcp_token_from_headers(headers)
+        .or_else(|| q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(tok) = raw_token {
         let claims = verify_mcp_session_token(state, tok)?;
         return Ok(McpHttpQuery {
             project_id: claims.project_id,
@@ -1714,9 +2116,10 @@ fn resolve_verified_mcp_context(
     })
 }
 
-/// Streamable HTTP MCP endpoint: `POST /mcp`
-pub async fn api_mcp_http(
+/// Streamable HTTP MCP endpoint: `POST /mcp` (preferred route accepting header-carried tokens).
+pub async fn api_mcp_http_with_headers(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<McpHttpQuery>,
     Json(req): Json<Value>,
 ) -> Json<Value> {
@@ -1724,7 +2127,7 @@ pub async fn api_mcp_http(
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let verified_ctx = match resolve_verified_mcp_context(&state, &q) {
+    let verified_ctx = match resolve_verified_mcp_context(&state, &headers, &q) {
         Ok(ctx) => ctx,
         Err(msg) => {
             if method == "tools/call" {
@@ -1775,6 +2178,15 @@ pub async fn api_mcp_http(
     Json(resp)
 }
 
+/// Backwards-compatible wrapper for direct callers/tests without HTTP headers.
+pub async fn api_mcp_http(
+    state: State<AppState>,
+    q: Query<McpHttpQuery>,
+    req: Json<Value>,
+) -> Json<Value> {
+    api_mcp_http_with_headers(state, axum::http::HeaderMap::new(), q, req).await
+}
+
 /// Collect Git integration IDs explicitly bound to a project (via `metadata.git_integration_id`
 /// or any linked resource's `metadata.integration_id`).
 fn project_allowed_git_integration_ids(
@@ -1807,6 +2219,222 @@ fn project_allowed_git_integration_ids(
         }
     }
     (primary, allowed)
+}
+
+/// Check whether an operator has granted an active (unexpired) `AccessRequest` approval
+/// for `(agent_id, resource_kind, target)` (APP-R7-H1 / APP-R7-H2).
+fn has_approved_operator_grant(
+    state: &AppState,
+    agent_id: Option<&str>,
+    resource_kind: &str,
+    target: Option<&str>,
+) -> bool {
+    let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    state
+        .store
+        .list_approvals(false)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|a| {
+            a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                && a.status == metrodeck_protocol::ApprovalStatus::Approved
+                && a.requester_entity_id.as_deref() == Some(aid)
+                && a.expires_at.map(|exp| exp > now).unwrap_or(true)
+                && a.preview.get("resource_kind").and_then(|v| v.as_str()) == Some(resource_kind)
+                && match target {
+                    Some(t) => a.target.as_deref() == Some(t),
+                    None => true,
+                }
+        })
+}
+
+/// Security (APP-R7-M3): Enforce strict project scoping on SpecFlow task MCP tools.
+fn resolve_specflow_task_pid(
+    ctx: &McpHttpQuery,
+    project_id: &Option<String>,
+    is_global_role: bool,
+    resolve_pid: &impl Fn() -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    if is_global_role {
+        return Ok(resolve_pid().ok().or_else(|| project_id.clone()));
+    }
+    let bound = ctx
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "forbidden: SpecFlow task tools require a project-scoped session or global_orchestrator/admin role"
+                .to_string()
+        })?;
+    Ok(Some(bound.to_string()))
+}
+
+/// Security (APP-R7-M3): Enforce caller ownership/role authorization before mutating SpecFlow
+/// exploration tasks (`specflow_task_assign`, `specflow_task_update`, `specflow_task_claim_delta`,
+/// `specflow_task_complete`).
+fn authorize_specflow_task_mutation(
+    state: &AppState,
+    ctx: &McpHttpQuery,
+    is_global_role: bool,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    allow_participant: bool,
+) -> Result<(), String> {
+    if is_global_role {
+        return Ok(());
+    }
+    let live_session = ctx
+        .agent_id
+        .as_deref()
+        .and_then(|aid| state.store.get_agent_session(aid).ok());
+    let eff_role = live_session
+        .as_ref()
+        .map(|s| s.role.as_str())
+        .or(ctx.agent_role.as_deref())
+        .unwrap_or("")
+        .trim();
+    if crate::specflow_tasks::is_specflow_coordinator_role(eff_role)
+        || eff_role.eq_ignore_ascii_case("orchestrator")
+    {
+        return Ok(());
+    }
+    let caller_id = ctx
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = caller_id {
+        if let Ok((_, sf)) = crate::specflow::load_specflow_state(state, project_id) {
+            let task_opt = if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                sf.tasks.iter().find(|t| t.id == tid)
+            } else {
+                sf.tasks.iter().find(|t| t.is_active_in_queue())
+            };
+            if let Some(task) = task_opt {
+                if task.coordinator_agent_id.as_deref() == Some(cid) {
+                    return Ok(());
+                }
+                if sf
+                    .specs
+                    .get(&task.spec_path)
+                    .and_then(|m| m.owner_agent_id.as_deref())
+                    == Some(cid)
+                {
+                    return Ok(());
+                }
+                if allow_participant && task.participant_agent_ids.iter().any(|p| p == cid) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(
+        "forbidden: only the SpecFlow Coordinator, assigned document owner, project orchestrator, or global_orchestrator may perform this SpecFlow task mutation"
+            .to_string(),
+    )
+}
+
+const NOTIFY_USER_WINDOW_SECS: u64 = 60;
+const NOTIFY_USER_MAX_PER_SESSION: usize = 10;
+const NOTIFY_USER_MAX_PER_PROJECT: usize = 30;
+const NOTIFY_USER_MAX_BUCKETS: usize = 1024;
+const NOTIFY_WEBHOOK_MAX_CONCURRENCY: usize = 8;
+
+struct NotifyRateLimiterState {
+    per_session: std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    per_project: std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+}
+
+fn check_notify_user_rate_limit(session_key: &str, project_key: &str) -> Result<(), String> {
+    static LIMITER: std::sync::OnceLock<std::sync::Mutex<NotifyRateLimiterState>> =
+        std::sync::OnceLock::new();
+    let lock = LIMITER.get_or_init(|| {
+        std::sync::Mutex::new(NotifyRateLimiterState {
+            per_session: std::collections::HashMap::new(),
+            per_project: std::collections::HashMap::new(),
+        })
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let window = std::time::Duration::from_secs(NOTIFY_USER_WINDOW_SECS);
+
+    let prune_map = |map: &mut std::collections::HashMap<
+        String,
+        std::collections::VecDeque<std::time::Instant>,
+    >| {
+        if map.len() > NOTIFY_USER_MAX_BUCKETS {
+            map.retain(|_, dq| {
+                while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                    dq.pop_front();
+                }
+                !dq.is_empty()
+            });
+        }
+    };
+    prune_map(&mut guard.per_session);
+    prune_map(&mut guard.per_project);
+
+    {
+        let dq = guard
+            .per_session
+            .entry(session_key.to_string())
+            .or_default();
+        while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            dq.pop_front();
+        }
+        if dq.len() >= NOTIFY_USER_MAX_PER_SESSION {
+            return Err(format!(
+                "rate limit exceeded: session may send at most {NOTIFY_USER_MAX_PER_SESSION} notifications per {NOTIFY_USER_WINDOW_SECS}s"
+            ));
+        }
+    }
+    {
+        let dq = guard
+            .per_project
+            .entry(project_key.to_string())
+            .or_default();
+        while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            dq.pop_front();
+        }
+        if dq.len() >= NOTIFY_USER_MAX_PER_PROJECT {
+            return Err(format!(
+                "rate limit exceeded: project may send at most {NOTIFY_USER_MAX_PER_PROJECT} notifications per {NOTIFY_USER_WINDOW_SECS}s"
+            ));
+        }
+    }
+
+    guard
+        .per_session
+        .entry(session_key.to_string())
+        .or_default()
+        .push_back(now);
+    guard
+        .per_project
+        .entry(project_key.to_string())
+        .or_default()
+        .push_back(now);
+    Ok(())
+}
+
+fn notify_webhook_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::net_security::build_remote_http_client(std::time::Duration::from_secs(5))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn notify_webhook_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(NOTIFY_WEBHOOK_MAX_CONCURRENCY)))
 }
 
 async fn execute_mcp_tool_direct(
@@ -2016,15 +2644,22 @@ async fn execute_mcp_tool_direct(
             Err(e) => mcp_tool_err(e),
         },
         "subagent_pool_list" => {
-            let pid_filter = args
-                .get("project_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| project_id.clone());
+            let pid_filter = if is_global_role {
+                args.get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| project_id.clone())
+            } else {
+                project_id.clone()
+            };
             match state.store.list_subagent_pool_members(pid_filter.as_deref()) {
                 Ok(mut members) => {
+                    if !is_global_role {
+                        // Non-global agents only see pool members scoped to their own project.
+                        members.retain(|m| m.project_id.is_some() && m.project_id == ctx.project_id);
+                    }
                     for m in &mut members {
                         crate::subagent_pool::refresh_pool_member_live_state(state, m);
                     }
@@ -2049,6 +2684,17 @@ async fn execute_mcp_tool_direct(
             if pool_id.is_empty() || prompt.trim().is_empty() {
                 return mcp_tool_err("pool_id and prompt are required");
             }
+            let member = match state.store.get_subagent_pool_member(pool_id) {
+                Ok(m) => m,
+                Err(e) => return mcp_tool_err(format!("subagent pool member not found: {e}")),
+            };
+            if !is_global_role {
+                if member.project_id.is_none() || member.project_id != ctx.project_id {
+                    return mcp_tool_err(format!(
+                        "cross-project access denied: session cannot dispatch subagent pool member '{pool_id}'"
+                    ));
+                }
+            }
             let resume_mode = args
                 .get("resume_mode")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResumeMode>(v.clone()).ok())
@@ -2060,11 +2706,14 @@ async fn execute_mcp_tool_direct(
             let req = metrodeck_protocol::DispatchSubagentPoolRequest {
                 prompt: prompt.to_string(),
                 requested_by_agent_id: ctx.agent_id.clone(),
-                project_id: args
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| project_id.clone()),
+                project_id: if is_global_role {
+                    args.get("project_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| project_id.clone())
+                } else {
+                    ctx.project_id.clone()
+                },
                 resume_mode,
                 workspace_mode,
                 clear_scratch_before_dispatch: args
@@ -2088,6 +2737,24 @@ async fn execute_mcp_tool_direct(
                 .trim();
             if pool_id.is_empty() {
                 return mcp_tool_err("pool_id is required");
+            }
+            let member = match state.store.get_subagent_pool_member(pool_id) {
+                Ok(m) => m,
+                Err(e) => return mcp_tool_err(format!("subagent pool member not found: {e}")),
+            };
+            let is_self_active_agent = ctx
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+                && ctx.agent_id == member.active_agent_id;
+            if !is_global_role && !is_self_active_agent {
+                if member.project_id.is_none() || member.project_id != ctx.project_id {
+                    return mcp_tool_err(format!(
+                        "cross-project access denied: session cannot modify subagent pool member '{pool_id}'"
+                    ));
+                }
             }
             let req = metrodeck_protocol::SaveSubagentPoolNotesRequest {
                 last_worked_on: args
@@ -2142,6 +2809,11 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_str())
                 .unwrap_or("specialist")
                 .to_string();
+            if crate::capsules::is_privileged_role(&role) {
+                return mcp_tool_err(format!(
+                    "permission denied: privileged role '{role}' cannot be registered via MCP subagent_pool_register"
+                ));
+            }
             let runtime = match args.get("runtime") {
                 None | Some(Value::Null) => metrodeck_protocol::AgentRuntime::Claude,
                 Some(v) => match serde_json::from_value::<metrodeck_protocol::AgentRuntime>(v.clone()) {
@@ -2152,14 +2824,41 @@ async fn execute_mcp_tool_direct(
                     Err(_) => return mcp_tool_err("invalid runtime; allowed: claude, agy, codex"),
                 },
             };
-            let security_profile = args
+            let requested_profile = args
                 .get("security_profile")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::AgentSecurityProfile>(v.clone()).ok())
                 .unwrap_or_default();
+            if requested_profile == metrodeck_protocol::AgentSecurityProfile::Spicy {
+                return mcp_tool_err(
+                    "permission denied: security_profile 'spicy' (YOLO) cannot be registered via MCP subagent_pool_register",
+                );
+            }
+            let caller_profile = ctx
+                .agent_id
+                .as_deref()
+                .and_then(|aid| state.store.get_agent_session(aid).ok())
+                .map(|s| {
+                    metrodeck_protocol::AgentSecurityProfile::from_agent_flags(
+                        s.yolo,
+                        s.permission_mode.as_deref(),
+                    )
+                });
+            let security_profile = if caller_profile
+                == Some(metrodeck_protocol::AgentSecurityProfile::Isolated)
+            {
+                metrodeck_protocol::AgentSecurityProfile::Isolated
+            } else {
+                requested_profile
+            };
             let residency_mode = args
                 .get("residency_mode")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResidencyMode>(v.clone()).ok())
                 .unwrap_or_default();
+            if residency_mode == metrodeck_protocol::SubagentResidencyMode::AlwaysWarm {
+                return mcp_tool_err(
+                    "permission denied: residency_mode 'always_warm' is not permitted via MCP subagent_pool_register; use 'warm_ttl' or 'on_demand'",
+                );
+            }
             let req = metrodeck_protocol::RegisterSubagentPoolRequest {
                 pool_id: None,
                 name,
@@ -2179,11 +2878,14 @@ async fn execute_mcp_tool_direct(
                 security_profile,
                 model: None,
                 effort: None,
-                project_id: args
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| project_id.clone()),
+                project_id: if is_global_role {
+                    args.get("project_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| project_id.clone())
+                } else {
+                    project_id.clone()
+                },
                 infra_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),
@@ -2204,7 +2906,13 @@ async fn execute_mcp_tool_direct(
                 seed_from_agent_id: None,
                 seed_from_capsule_id: None,
             };
-            match crate::subagent_pool::register_subagent_pool_member(state, req).await {
+            match crate::subagent_pool::register_subagent_pool_member_from_mcp(
+                state,
+                req,
+                caller_profile,
+            )
+            .await
+            {
                 Ok(member) => mcp_tool_ok(json!({ "member": member })),
                 Err(e) => mcp_tool_err(e),
             }
@@ -2412,6 +3120,97 @@ async fn execute_mcp_tool_direct(
                 Err(e) => mcp_tool_err(e),
             }
         }
+        "presentation_define" => {
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_path.is_empty() {
+                return mcp_tool_err("`path` is required (e.g. 'Q3Roadmap.deck.json')");
+            }
+            let deck_path = normalize_deck_path(raw_path);
+            let existing_content = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .read_note(state, project_id.as_deref(), &deck_path)
+                    .await
+                    .ok()
+                    .map(|n| n.content)
+            } else {
+                read_note(state, project_id.as_deref(), &deck_path)
+                    .ok()
+                    .map(|n| n.content)
+            };
+            let fallback_title = deck_path
+                .rsplit('/')
+                .next()
+                .unwrap_or("Presentation")
+                .trim_end_matches(".deck.json")
+                .trim_end_matches(".DECK.JSON");
+            let upserted = match build_presentation_deck_update(
+                existing_content.as_deref(),
+                args,
+                fallback_title,
+            ) {
+                Ok(u) => u,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    Some(format!(
+                        "{} {} presentation '{}' ({} slide{})",
+                        if upserted.updated_existing {
+                            "Updated"
+                        } else {
+                            "Created"
+                        },
+                        if upserted.mode == "html" { "HTML" } else { "slide" },
+                        upserted.title,
+                        upserted.slide_count,
+                        if upserted.slide_count == 1 { "" } else { "s" }
+                    ))
+                });
+            let wreq = WriteNoteRequest {
+                project_id,
+                path: deck_path.clone(),
+                content: upserted.deck_json,
+                author_kind: Some("session".into()),
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                runtime: None,
+                summary,
+                base_version: args
+                    .get("base_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            };
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .write_note_checked(state, &wreq)
+                    .await
+                    .map_err(crate::notes::NoteWriteError::into_string)
+            } else {
+                write_note_with_meta(state, &wreq)
+            };
+            match res {
+                Ok(note) => mcp_tool_ok(json!({
+                    "path": note.rel_path,
+                    "title": upserted.title,
+                    "mode": upserted.mode,
+                    "theme": upserted.theme,
+                    "slide_count": upserted.slide_count,
+                    "html_slide_count": upserted.html_slide_count,
+                    "updated_existing": upserted.updated_existing,
+                    "version_count": note.version_count,
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
         "specflow_comment_open" | "specflow_comment_reply" | "specflow_comment_close" => {
             let action = match tool_name {
                 "specflow_comment_open" => "open",
@@ -2534,10 +3333,14 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_read" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
             let task_id = args.get("task_id").and_then(|v| v.as_str());
             match crate::specflow_tasks::read_exploration_task(
                 state,
-                project_id.as_deref(),
+                scoped_pid.as_deref(),
                 task_id,
             ) {
                 Ok(view) => mcp_tool_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
@@ -2545,10 +3348,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_assign" => {
-            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let resolved_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                resolved_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskAssignRequest {
                 project_id: resolved_pid,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                task_id: task_id.map(String::from),
                 target: args.get("target").and_then(|v| v.as_str()).map(String::from),
                 spawn_name: args
                     .get("spawn_name")
@@ -2581,9 +3398,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_update" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                scoped_pid.as_deref(),
+                task_id,
+                true,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskUpdateRequest {
-                project_id,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                project_id: scoped_pid,
+                task_id: task_id.map(String::from),
                 summary: args
                     .get("summary")
                     .and_then(|v| v.as_str())
@@ -2603,10 +3435,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_claim_delta" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
             let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                scoped_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             match crate::specflow_tasks::claim_task_delta(
                 state,
-                project_id.as_deref(),
+                scoped_pid.as_deref(),
                 task_id,
                 Some(&sender_label),
             ) {
@@ -2622,10 +3468,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_complete" => {
-            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let resolved_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                resolved_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskCompleteRequest {
                 project_id: resolved_pid,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                task_id: task_id.map(String::from),
                 outcome: args.get("outcome").and_then(|v| v.as_str()).map(String::from),
                 summary: args
                     .get("summary")
@@ -2656,8 +3516,22 @@ async fn execute_mcp_tool_direct(
         }
         "project_list" => match state.store.list_projects() {
             Ok(projects) => {
+                // Security (APP-R7-H2): scope project_list for non-global callers to their
+                // bound `ctx.project_id` (or empty list if unbound).
+                let bound_pid = ctx
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let summary: Vec<Value> = projects
                     .into_iter()
+                    .filter(|p| {
+                        if is_global_role {
+                            true
+                        } else {
+                            bound_pid.is_some_and(|bp| p.id == bp)
+                        }
+                    })
                     .map(|p| {
                         json!({
                             "id": p.id,
@@ -2680,6 +3554,20 @@ async fn execute_mcp_tool_direct(
             Err(e) => mcp_tool_err(format!("failed to list projects: {e}")),
         },
         "project_create" => {
+            // Security (APP-R7-H2): restrict project_create to global_orchestrator/admin roles
+            // or callers with an explicit approved operator grant.
+            if !is_global_role
+                && !has_approved_operator_grant(
+                    state,
+                    ctx.agent_id.as_deref(),
+                    "project_create",
+                    None,
+                )
+            {
+                return mcp_tool_err(
+                    "forbidden: project_create requires global_orchestrator/admin role or explicit operator approval (use request_access with resource_kind='project_create')",
+                );
+            }
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -2740,14 +3628,55 @@ async fn execute_mcp_tool_direct(
                 }
             };
 
-            let git = git_mode.map(|mode| metrodeck_protocol::ProjectGitSetup {
-                mode,
-                integration_id: args
-                    .get("integration_id")
-                    .and_then(|v| v.as_str())
+            let mut req_integration_id = args
+                .get("integration_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            // Security (APP-R7-H2): even with an approved project_create grant, non-global callers
+            // may only link/use Git integrations explicitly allowed on their bound project.
+            if !is_global_role
+                && matches!(
+                    git_mode,
+                    Some(
+                        metrodeck_protocol::ProjectGitMode::Clone
+                            | metrodeck_protocol::ProjectGitMode::CreateRemote
+                    )
+                )
+            {
+                let Some(bound_pid) = ctx
+                    .project_id
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(String::from),
+                else {
+                    return mcp_tool_err(
+                        "forbidden: non-global project_create with remote Git integration requires a project-bound Git integration",
+                    );
+                };
+                let (primary_int, allowed_ints) =
+                    project_allowed_git_integration_ids(state, bound_pid);
+                if let Some(ref req_int) = req_integration_id {
+                    if !allowed_ints.contains(req_int) {
+                        return mcp_tool_err(format!(
+                            "forbidden: Git integration '{req_int}' is not bound to project '{bound_pid}'"
+                        ));
+                    }
+                } else if let Some(prim) = primary_int.or_else(|| allowed_ints.iter().next().cloned())
+                {
+                    req_integration_id = Some(prim);
+                } else {
+                    return mcp_tool_err(format!(
+                        "forbidden: project '{bound_pid}' has no authorized Git integrations for remote project creation"
+                    ));
+                }
+            }
+
+            let git = git_mode.map(|mode| metrodeck_protocol::ProjectGitSetup {
+                mode,
+                integration_id: req_integration_id,
                 remote_url,
                 additional_remote_urls: Vec::new(),
                 repo_name,
@@ -3152,10 +4081,9 @@ async fn execute_mcp_tool_direct(
                 "warning" => "high",
                 _ => "normal",
             };
-            let channel = match level {
-                "attention" | "warning" | "error" => "approvals",
-                _ => "agents",
-            };
+            // Security (APP-R7-M4): agent notifications MUST route to `agent_notifications`
+            // and never spoof the privileged `approvals` channel.
+            let channel = "agent_notifications";
             let play_sound = args
                 .get("play_sound")
                 .and_then(|v| v.as_bool())
@@ -3172,6 +4100,19 @@ async fn execute_mcp_tool_direct(
                 .ok()
                 .or_else(|| live_sender.as_ref().and_then(|s| s.project_id.clone()))
                 .or_else(|| project_id.clone());
+
+            // Security (APP-R7-M4): per-session & per-project rate limiting on notify_user.
+            let rl_session = ctx
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("anon");
+            let rl_project = resolved_pid.as_deref().unwrap_or("global");
+            if let Err(msg) = check_notify_user_rate_limit(rl_session, rl_project) {
+                return mcp_tool_err(msg);
+            }
+
             let notif_id = format!("notif_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let notif = metrodeck_protocol::NotificationRecord {
                 id: notif_id,
@@ -3201,19 +4142,54 @@ async fn execute_mcp_tool_direct(
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                     {
-                        let t = saved.title.clone();
-                        let b = saved.body.clone();
-                        let p = saved.priority.clone();
-                        tokio::spawn(async move {
-                            let client = reqwest::Client::new();
-                            let _ = client
-                                .post(&webhook_url)
-                                .header("Title", t)
-                                .header("Priority", p)
-                                .body(b)
-                                .send()
-                                .await;
-                        });
+                        // Security (APP-R7-M4): validate webhook URL against SSRF, reuse shared
+                        // hardened client (Policy::none + SsrfBlockingResolver + 5s timeout),
+                        // and bound concurrent webhook deliveries via semaphore.
+                        match crate::extensions::validate_outbound_remote_http_url(&webhook_url, &[]) {
+                            Ok(_) => match notify_webhook_http_client() {
+                                Ok(client) => {
+                                    if let Ok(permit) =
+                                        notify_webhook_semaphore().clone().try_acquire_owned()
+                                    {
+                                        let t: String = saved
+                                            .title
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .collect();
+                                        let b = saved.body.clone();
+                                        let p: String = saved
+                                            .priority
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .collect();
+                                        let client = client.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let _ = client
+                                                .post(&webhook_url)
+                                                .header("Title", t)
+                                                .header("Priority", p)
+                                                .body(b)
+                                                .send()
+                                                .await;
+                                        });
+                                    } else {
+                                        tracing::warn!(
+                                            "dropping notify_user webhook delivery: max concurrent webhook limit reached"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "notify_user webhook client unavailable");
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "blocked notify_user push_webhook_url by SSRF guard"
+                                );
+                            }
+                        }
                     }
                     mcp_tool_ok(json!({
                         "ok": true,
@@ -3280,7 +4256,7 @@ async fn execute_mcp_tool_direct(
             let now = chrono::Utc::now();
             let title: String = question.chars().take(96).collect();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_q_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_q_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::UserQuestion,
                 title,
                 summary: context.clone().unwrap_or_else(|| question.to_string()),
@@ -3354,26 +4330,73 @@ async fn execute_mcp_tool_direct(
         }
         "git_signing_status" | "git_signing_enable" | "git_signing_rotate"
         | "git_signing_disable" => {
-            // Default to whichever account the project already pushes with, so signing identity
-            // and push identity cannot drift apart by accident.
-            let integration_id = match args
+            // Security (APP-R7-H1): non-global callers are strictly scoped to their bound
+            // project's Git integrations, and key mutation tools additionally require
+            // global_orchestrator/admin role or explicit operator approval.
+            let bound_pid = ctx
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let explicit_int = args
                 .get("integration_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                Some(id) => id.to_string(),
-                None => {
-                    let from_project = resolve_pid()
-                        .ok()
-                        .and_then(|id| state.store.get_project(&id).ok())
-                        .and_then(|p| p.metadata.get("git_integration_id").cloned());
-                    match from_project {
+                .map(String::from);
+
+            let integration_id = if !is_global_role {
+                let Some(pid) = bound_pid else {
+                    return mcp_tool_err(format!(
+                        "forbidden: {tool_name} requires a project-bound session or global_orchestrator/admin role"
+                    ));
+                };
+                let (primary_int, allowed_ints) = project_allowed_git_integration_ids(state, pid);
+                let chosen = match explicit_int {
+                    Some(id) => id,
+                    None => match primary_int {
                         Some(id) => id,
                         None => {
                             return mcp_tool_err(
                                 "integration_id is required (this project has no active Git account — see git_list_accounts)",
                             )
+                        }
+                    },
+                };
+                if !allowed_ints.contains(&chosen) {
+                    return mcp_tool_err(format!(
+                        "forbidden: Git integration '{chosen}' is not bound to project '{pid}'"
+                    ));
+                }
+                if tool_name != "git_signing_status"
+                    && !has_approved_operator_grant(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        "git_signing",
+                        Some(&chosen),
+                    )
+                {
+                    return mcp_tool_err(format!(
+                        "forbidden: {tool_name} requires global_orchestrator/admin role or explicit operator approval (use request_access with resource_kind='git_signing', target='{chosen}')"
+                    ));
+                }
+                chosen
+            } else {
+                match explicit_int {
+                    Some(id) => id,
+                    None => {
+                        let from_project = resolve_pid()
+                            .ok()
+                            .and_then(|id| state.store.get_project(&id).ok())
+                            .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                        match from_project {
+                            Some(id) => id,
+                            None => {
+                                return mcp_tool_err(
+                                    "integration_id is required (this project has no active Git account — see git_list_accounts)",
+                                )
+                            }
                         }
                     }
                 }
@@ -3397,11 +4420,29 @@ async fn execute_mcp_tool_direct(
             }
         }
         "git_list_accounts" => {
-            let pid = resolve_pid().ok();
-            let active_integration_id = pid
-                .as_deref()
-                .and_then(|id| state.store.get_project(id).ok())
-                .and_then(|p| p.metadata.get("git_integration_id").cloned());
+            // Security (APP-R7-H1): non-global callers may only view Git accounts explicitly
+            // bound to their own project (empty list if unbound or no Git account bound).
+            let pid = if is_global_role {
+                resolve_pid().ok()
+            } else {
+                ctx.project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            let (active_integration_id, allowed_filter) = if is_global_role {
+                let active = pid
+                    .as_deref()
+                    .and_then(|id| state.store.get_project(id).ok())
+                    .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                (active, None)
+            } else if let Some(ref bound_pid) = pid {
+                let (primary, allowed) = project_allowed_git_integration_ids(state, bound_pid);
+                (primary, Some(allowed))
+            } else {
+                (None, Some(std::collections::HashSet::new()))
+            };
             let all = state
                 .store
                 .list_provider_integrations()
@@ -3409,6 +4450,10 @@ async fn execute_mcp_tool_direct(
             let accounts: Vec<Value> = all
                 .into_iter()
                 .filter(|i| i.provider.is_git_provider())
+                .filter(|i| match allowed_filter {
+                    Some(ref allowed) => allowed.contains(&i.id),
+                    None => true,
+                })
                 .map(|i| {
                     let is_active = active_integration_id.as_deref() == Some(i.id.as_str());
                     json!({
@@ -3517,7 +4562,7 @@ async fn execute_mcp_tool_direct(
 
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_sug_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_sug_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::Suggestion,
                 title: title.to_string(),
                 summary: summary.to_string(),
@@ -3630,9 +4675,29 @@ async fn execute_mcp_tool_direct(
                 .as_ref()
                 .map(|p| format!("project:{p}"))
                 .or_else(|| Some("global".into()));
+            // Deduplicate: if an identical Pending AccessRequest already exists for this session
+            // and `(resource_kind, effective_target)`, return it instead of spamming Inbox.
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(effective_target.as_str())
+                        && a.preview.get("resource_kind").and_then(|v| v.as_str())
+                            == Some(resource_kind)
+                }) {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "note": "An identical pending access request already exists in operator Inbox; poll get_approval_status to check approval.",
+                    }));
+                }
+            }
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_acc_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_acc_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::AccessRequest,
                 title,
                 summary: reason.to_string(),
@@ -3766,9 +4831,27 @@ async fn execute_mcp_tool_direct(
                 .as_ref()
                 .map(|p| format!("project:{p}"))
                 .or_else(|| Some("global".into()));
+            // Deduplicate pending MCP access requests for the same `(session, mcp.id)`.
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(mcp.id.as_str())
+                        && a.preview.get("resource_kind").and_then(|v| v.as_str()) == Some("mcp")
+                }) {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "note": "An identical pending MCP access request already exists in operator Inbox; poll get_approval_status to check approval.",
+                    }));
+                }
+            }
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_mcp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_mcp_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::AccessRequest,
                 title: format!("MCP access request: {}", mcp.name),
                 summary: reason.to_string(),
@@ -3997,7 +5080,7 @@ async fn execute_mcp_tool_direct(
                 .unwrap_or_else(|| "extension".into());
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_ext_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_ext_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::ExtensionInstall,
                 title: format!("Install extension: {display_target}"),
                 summary: reason.to_string(),
@@ -4200,10 +5283,13 @@ async fn execute_mcp_tool_direct(
             let access_tier = match tier_str {
                 "catalog" => metrodeck_protocol::ComputeAccessTier::Catalog,
                 "isolated_build" => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
+                "container_engine_setup" => {
+                    metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup
+                }
                 "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
                 _ => {
                     return mcp_tool_err(
-                        "access_tier must be one of: 'catalog', 'isolated_build', 'direct_ssh'",
+                        "access_tier must be one of: 'catalog', 'isolated_build', 'container_engine_setup', 'direct_ssh'",
                     );
                 }
             };
@@ -4223,7 +5309,7 @@ async fn execute_mcp_tool_direct(
             }
             if access_tier != metrodeck_protocol::ComputeAccessTier::Catalog && infra_id.is_none() {
                 return mcp_tool_err(
-                    "infra_id is required when requesting 'isolated_build' or 'direct_ssh' access",
+                    "infra_id is required when requesting 'isolated_build', 'container_engine_setup', or 'direct_ssh' access",
                 );
             }
             let isolation = args
@@ -4238,6 +5324,122 @@ async fn execute_mcp_tool_direct(
                 });
             let ttl_seconds = args.get("ttl_seconds").and_then(|v| v.as_u64());
             let pid = resolve_pid().ok();
+
+            // 1. Short-circuit if this session ALREADY holds an active, non-expiring Allow rule
+            // for this `(access_tier, infra_id)` (and explicit sandbox_dir if requested on a
+            // container-enabled host) so retries never spam duplicate Inbox approvals.
+            let existing_auth = crate::compute::check_compute_authorization(
+                state,
+                ctx.agent_id.as_deref(),
+                pid.as_deref(),
+                access_tier,
+                infra_id.as_deref(),
+            );
+            let sandbox_dir_needed = access_tier
+                == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                && isolation == metrodeck_protocol::ComputeIsolationMode::SandboxDir
+                && infra_id
+                    .as_deref()
+                    .is_some_and(|iid| crate::compute::host_has_running_container_engine(state, iid));
+            let sandbox_dir_already_ok = !sandbox_dir_needed
+                || infra_id.as_deref().is_some_and(|iid| {
+                    crate::compute::has_explicit_sandbox_dir_approval(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        iid,
+                    )
+                });
+            let auto_allowed_isolated = access_tier
+                == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                && sandbox_dir_already_ok
+                && infra_id.as_deref().is_some_and(|iid| {
+                    crate::compute::infra_auto_allows_isolated_build(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        iid,
+                    )
+                });
+            if auto_allowed_isolated {
+                return mcp_tool_ok(json!({
+                    "ok": true,
+                    "already_authorized": true,
+                    "status": "approved",
+                    "access_tier": access_tier,
+                    "infra_id": infra_id,
+                    "auto_allowed_by_host_policy": true,
+                    "note": "This host has 'Ask before isolated builds' disabled in Machine Policy (no Inbox approval needed). Proceed directly with operator_fleet_run.",
+                }));
+            }
+            if existing_auth.effect == metrodeck_protocol::PolicyEffect::Allow
+                && sandbox_dir_already_ok
+            {
+                let matched_rule = existing_auth.matched_rule_id.as_deref().and_then(|rid| {
+                    state
+                        .store
+                        .list_permission_rules()
+                        .ok()
+                        .and_then(|rules| rules.into_iter().find(|r| r.id == rid))
+                });
+                let has_plenty_of_ttl = matched_rule
+                    .as_ref()
+                    .and_then(|r| r.expires_at)
+                    .map(|exp| exp > chrono::Utc::now() + chrono::Duration::seconds(60))
+                    .unwrap_or(true);
+                if has_plenty_of_ttl {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "already_authorized": true,
+                        "status": "approved",
+                        "access_tier": access_tier,
+                        "infra_id": infra_id,
+                        "rule_id": existing_auth.matched_rule_id,
+                        "expires_at": matched_rule.as_ref().and_then(|r| r.expires_at),
+                        "note": "This session is already authorized for the requested Operator Fleet host and tier (no new Inbox approval needed). Proceed directly with operator_fleet_run. If a remote host still refuses with HTTP 403 mentioning 'compute.exec.isolated.local-pc', update MetroDeck on that remote host to v0.3.24+.",
+                    }));
+                }
+            }
+
+            // 2. Deduplicate: if an identical Pending ComputeAccess approval already exists for
+            // this `(requester_entity_id, infra_id, access_tier, isolation)`, return that same
+            // `approval_id` instead of creating repeated Inbox prompts!
+            let target_key = infra_id
+                .clone()
+                .unwrap_or_else(|| "compute.catalog".to_string());
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::ComputeAccess
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(target_key.as_str())
+                        && matches!(
+                            &a.on_approve_action,
+                            Some(metrodeck_protocol::ApprovalContinuation::GrantComputeAccess {
+                                access_tier: existing_tier,
+                                isolation: existing_iso,
+                                ..
+                            }) if *existing_tier == access_tier
+                                && existing_iso.unwrap_or_default() == isolation
+                        )
+                }) {
+                    let risk_level = match access_tier {
+                        metrodeck_protocol::ComputeAccessTier::Catalog => "low",
+                        metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                        metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => "medium",
+                        metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
+                    };
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "access_tier": access_tier,
+                        "risk_level": risk_level,
+                        "note": "An identical Operator Fleet access request is already pending in operator Inbox; poll get_approval_status instead of creating duplicate prompts.",
+                    }));
+                }
+            }
 
             let mut host_name = infra_id
                 .clone()
@@ -4260,6 +5462,7 @@ async fn execute_mcp_tool_direct(
             let risk_level = match access_tier {
                 metrodeck_protocol::ComputeAccessTier::Catalog => "low",
                 metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => "medium",
                 metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
             };
             let title = match access_tier {
@@ -4269,13 +5472,16 @@ async fn execute_mcp_tool_direct(
                 metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
                     format!("Isolated Build on {host_name}")
                 }
+                metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => {
+                    format!("Manage Container Engine on {host_name}")
+                }
                 metrodeck_protocol::ComputeAccessTier::DirectSsh => {
                     format!("Elevated Direct SSH: {host_name}")
                 }
             };
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_cmp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_cmp_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::ComputeAccess,
                 title,
                 summary: reason.to_string(),
@@ -4300,6 +5506,8 @@ async fn execute_mcp_tool_direct(
                     "requester_name": sender_label,
                     "security_note": if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
                         "SSH private keys remain strictly in MetroDeck's Host-Brokered Vault and are never shown to the agent. Access is time-bounded and can be terminated instantaneously via the host Kill Switch."
+                    } else if access_tier == metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup {
+                        "MetroDeck runs ONLY allowlisted container-engine commands (brew install docker colima / colima start|stop|delete) outside the job sandbox with zero arbitrary shell execution. Respects host Kill Switch."
                     } else if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild {
                         "Command runs inside an isolated VM/container/sandbox with scrubbed credentials and resource caps. Host Kill Switch can abort immediately."
                     } else {
@@ -4377,25 +5585,42 @@ async fn execute_mcp_tool_direct(
                     .ok()
                     .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                     .unwrap_or(false);
-                let host_has_docker = if infra_id == "local-pc" {
-                    state.compute.probe_local_capabilities().docker_available
-                } else {
-                    state.store.get_managed_infra(&infra_id).ok().is_some_and(|s| {
-                        s.compute_policy.default_container_image.is_some()
-                            || s.drivers.iter().any(|d| {
-                                d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
-                            })
-                    })
-                };
-                if host_has_docker && !allow_downgrade {
+                let pid_for_check = resolve_pid().ok();
+                let explicit_sandbox_approved = crate::compute::has_explicit_sandbox_dir_approval(
+                    state,
+                    ctx.agent_id.as_deref(),
+                    pid_for_check.as_deref(),
+                    &infra_id,
+                );
+                let host_has_running_engine =
+                    crate::compute::host_has_running_container_engine(state, &infra_id);
+                if host_has_running_engine && !allow_downgrade && !explicit_sandbox_approved {
                     return mcp_tool_err(format!(
-                        "isolation downgrade to 'sandbox_dir' is forbidden on Docker-capable host '{infra_id}'; use 'container' or 'auto'"
+                        "isolation downgrade to 'sandbox_dir' is forbidden on container-enabled host '{infra_id}'; use 'container' or 'auto' (or request explicit sandbox_dir approval via operator_fleet_request_access(access_tier='isolated_build', infra_id='{infra_id}', isolation='sandbox_dir', ...))"
                     ));
                 }
             }
             let sync_workspace = args
                 .get("sync_workspace")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeWorkspaceSyncMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let sync_dry_run = args
+                .get("sync_dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sync_commit = args
+                .get("sync_commit")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sync_archive_path = args
+                .get("sync_archive_path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let priority = args
+                .get("priority")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeJobPriority>(v.clone()).ok())
                 .unwrap_or_default();
             let workdir = args
                 .get("workdir")
@@ -4405,7 +5630,19 @@ async fn execute_mcp_tool_direct(
                 .get("container_image")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let cleanup_image = args
+                .get("cleanup_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let max_cpus = args.get("max_cpus").and_then(|v| v.as_f64());
+            let max_memory_mb = args.get("max_memory_mb").and_then(|v| v.as_u64());
+            let max_disk_mb = args.get("max_disk_mb").and_then(|v| v.as_u64());
+            let cache_volume = args
+                .get("cache_volume")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let env: std::collections::BTreeMap<String, String> = args
                 .get("env")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -4415,6 +5652,16 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+            let wait_timeout_secs = args
+                .get("wait_timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.min(600))
+                .unwrap_or(45);
+            let max_sync_wait = if wait && wait_timeout_secs > 0 {
+                Some(std::time::Duration::from_secs(wait_timeout_secs))
+            } else {
+                None
+            };
             let pid = resolve_pid().ok();
 
             let req = metrodeck_protocol::ComputeExecRequest {
@@ -4432,12 +5679,64 @@ async fn execute_mcp_tool_direct(
                 requester_entity_id: ctx.agent_id.clone(),
                 workspace_patch: None,
                 wait,
+                max_cpus,
+                max_memory_mb,
+                max_disk_mb,
+                priority,
+                cache_volume,
+                sync_dry_run,
+                sync_commit,
+                sync_archive_path,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image,
             };
-            match crate::compute::start_compute_job(state, req, false).await {
-                Ok(job) => mcp_tool_ok(json!({
-                    "ok": true,
-                    "job": job,
-                })),
+            if sync_dry_run {
+                if let Err((status, err)) =
+                    crate::compute::authorize_workspace_sync_preview(state, &req)
+                {
+                    return mcp_tool_ok(json!({
+                        "ok": false,
+                        "status_code": status.as_u16(),
+                        "error": err,
+                    }));
+                }
+                return match crate::compute::preview_workspace_sync(state, &req).await {
+                    Ok(manifest) => mcp_tool_ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "sync_manifest": manifest,
+                    })),
+                    Err(e) => mcp_tool_err(format!("workspace sync dry-run failed: {e}")),
+                };
+            }
+            match crate::compute::start_compute_job_with_wait_cap(state, req, false, max_sync_wait)
+                .await
+            {
+                Ok(job) => {
+                    let still_running = matches!(
+                        job.status,
+                        metrodeck_protocol::ComputeJobStatus::Queued
+                            | metrodeck_protocol::ComputeJobStatus::Syncing
+                            | metrodeck_protocol::ComputeJobStatus::Running
+                    );
+                    if wait && still_running {
+                        mcp_tool_ok(json!({
+                            "ok": true,
+                            "still_running": true,
+                            "job": job,
+                            "note": format!(
+                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
+                                job.job_id, wait_timeout_secs, job.job_id
+                            ),
+                        }))
+                    } else {
+                        mcp_tool_ok(json!({
+                            "ok": true,
+                            "job": job,
+                        }))
+                    }
+                }
                 Err((status, err)) => mcp_tool_ok(json!({
                     "ok": false,
                     "status_code": status.as_u16(),
@@ -4452,7 +5751,7 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match state.compute.get_job(jid) {
+                match state.compute.get_job_and_mark_fetched(state, jid) {
                     Some(job) => {
                         // Security (SRV-R4-H4): Enforce project_id / requester_entity_id scoping
                         // so an agent in Project A cannot inspect Project B's compute jobs.
@@ -4486,7 +5785,9 @@ async fn execute_mcp_tool_direct(
                 } else {
                     ctx.project_id.clone().or_else(|| resolve_pid().ok())
                 };
-                let mut jobs = state.compute.list_jobs(infra_filter, pid.as_deref());
+                let mut jobs = state
+                    .compute
+                    .list_jobs_hydrated(state, infra_filter, pid.as_deref());
                 if !is_global_role {
                     if let Some(bound_pid) = ctx.project_id.as_deref() {
                         jobs.retain(|j| j.project_id.as_deref() == Some(bound_pid));
@@ -4498,6 +5799,77 @@ async fn execute_mcp_tool_direct(
                     "ok": true,
                     "jobs": jobs,
                 }))
+            }
+        }
+        "operator_fleet_container_engine" | "compute_container_engine" => {
+            let infra_id = args
+                .get("infra_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if infra_id.is_empty() {
+                return mcp_tool_err("infra_id is required");
+            }
+            let action = match args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("status")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "status" => metrodeck_protocol::ContainerEngineAction::Status,
+                "setup" => metrodeck_protocol::ContainerEngineAction::Setup,
+                "start" => metrodeck_protocol::ContainerEngineAction::Start,
+                "stop" => metrodeck_protocol::ContainerEngineAction::Stop,
+                "teardown" => metrodeck_protocol::ContainerEngineAction::Teardown,
+                "list_images" => metrodeck_protocol::ContainerEngineAction::ListImages,
+                "remove_image" | "delete_image" => {
+                    metrodeck_protocol::ContainerEngineAction::RemoveImage
+                }
+                "prune_images" => metrodeck_protocol::ContainerEngineAction::PruneImages,
+                other => {
+                    return mcp_tool_err(format!(
+                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown', 'list_images', 'remove_image', 'prune_images'"
+                    ));
+                }
+            };
+            let req = metrodeck_protocol::ContainerEngineRequest {
+                infra_id,
+                action,
+                cpus: args.get("cpus").and_then(|v| v.as_u64()).map(|n| n as u32),
+                memory_gb: args
+                    .get("memory_gb")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                disk_gb: args
+                    .get("disk_gb")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                profile: args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                image: args
+                    .get("image")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                requester_entity_id: ctx.agent_id.clone(),
+                project_id: resolve_pid().ok(),
+                delegated_grant: None,
+            };
+            match crate::compute::manage_container_engine(state, req, false).await {
+                Ok(res) => mcp_tool_ok(json!(res)),
+                Err((status, err)) => mcp_tool_ok(json!({
+                    "ok": false,
+                    "status_code": status.as_u16(),
+                    "error": err,
+                })),
             }
         }
         "operator_fleet_cancel_job" | "compute_cancel_job" => {
@@ -4621,6 +5993,150 @@ async fn execute_mcp_tool_direct(
     }
 }
 
+/// Strip any sensitive query parameters (`token=`, `access_token=`, `ticket=`, `secret=`, `key=`)
+/// or signed `v1.<b64>.<b64>` MCP session tokens from error strings so credentials can never leak
+/// into agent transcripts, MCP tool outputs, or daemon logs.
+pub(crate) fn redact_sensitive_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_param = [
+            "token=",
+            "access_token=",
+            "pairing_token=",
+            "refresh_token=",
+            "id_token=",
+            "loopback_token=",
+            "ticket=",
+            "secret=",
+            "api_key=",
+            "key=",
+            "authorization: bearer ",
+            "x-metrodeck-mcp-token: ",
+        ]
+        .iter()
+        .filter_map(|needle| lower.find(needle).map(|pos| (pos, needle.len())))
+        .min_by_key(|(pos, _)| *pos);
+
+        if let Some((pos, key_len)) = next_param {
+            let val_start = pos + key_len;
+            out.push_str(&rest[..val_start]);
+            out.push_str("[REDACTED]");
+            let after_val = rest[val_start..]
+                .find(|c: char| matches!(c, '&' | ')' | '"' | '\'' | ' ' | '\t' | '\n' | '\r' | ','))
+                .map(|rel| val_start + rel)
+                .unwrap_or(rest.len());
+            rest = &rest[after_val..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+
+    // Defense in depth: also redact any standalone `v1.<base64url>.<base64url>` signed MCP token.
+    let mut final_out = String::with_capacity(out.len());
+    let mut scan = out.as_str();
+    while let Some(pos) = scan.find("v1.") {
+        let candidate = &scan[pos..];
+        let end = candidate
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .unwrap_or(candidate.len());
+        let token_slice = &candidate[..end];
+        let parts: Vec<&str> = token_slice.split('.').collect();
+        if parts.len() == 3 && parts[1].len() >= 16 && parts[2].len() >= 16 {
+            final_out.push_str(&scan[..pos]);
+            final_out.push_str("[REDACTED_MCP_TOKEN]");
+            scan = &scan[pos + end..];
+        } else {
+            final_out.push_str(&scan[..pos + 3]);
+            scan = &scan[pos + 3..];
+        }
+    }
+    final_out.push_str(scan);
+    final_out
+}
+
+fn format_sanitized_mcp_http_error(daemon_url: &str, err: reqwest::Error) -> String {
+    let clean_base = redact_sensitive_error_text(daemon_url);
+    let clean_err = redact_sensitive_error_text(&err.without_url().to_string());
+    format!("failed to reach ae-daemon at {clean_base}: {clean_err}")
+}
+
+const MCP_BRIDGE_RETRY_BACKOFF_MS: &[u64] = &[150, 300, 600, 1000, 1500, 2000];
+
+fn is_retryable_mcp_transport_error(err: &reqwest::Error) -> bool {
+    // Only retry when the daemon could not be reached or dropped the connection before responding
+    // (typical during a 1–5s daemon restart/upgrade). Never retry after a client read timeout on
+    // a mutating tool call so we never risk double execution.
+    if err.is_timeout() {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection closed before message completed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("connection refused")
+        || msg.contains("hyper::error(incomplete")
+}
+
+/// Forward one JSON-RPC MCP message to the live daemon with automatic retry across brief daemon
+/// restarts (`ConnectionRefused`, `ConnectionReset`, `HTTP 502/503`).
+async fn post_mcp_json_with_restart_retry(
+    client: &reqwest::Client,
+    endpoint: &str,
+    mcp_token: Option<&str>,
+    msg: &Value,
+    request_timeout: std::time::Duration,
+    allow_timeout_retry: bool,
+) -> Result<Value, String> {
+    let mut attempt = 0usize;
+    loop {
+        let mut req_builder = client.post(endpoint).timeout(request_timeout).json(msg);
+        if let Some(tok) = mcp_token {
+            req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok);
+        }
+        match req_builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                ) && attempt < MCP_BRIDGE_RETRY_BACKOFF_MS.len()
+                {
+                    let delay = MCP_BRIDGE_RETRY_BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return resp.json::<Value>().await.map_err(|e| {
+                    format!(
+                        "daemon MCP decode error: {}",
+                        redact_sensitive_error_text(&e.without_url().to_string())
+                    )
+                });
+            }
+            Err(err) => {
+                let can_retry = attempt < MCP_BRIDGE_RETRY_BACKOFF_MS.len()
+                    && (is_retryable_mcp_transport_error(&err)
+                        || (allow_timeout_retry && err.is_timeout()));
+                if can_retry {
+                    let delay = MCP_BRIDGE_RETRY_BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return Err(format_sanitized_mcp_http_error(endpoint, err));
+            }
+        }
+    }
+}
+
 /// Stdio MCP server loop invoked via `ae-daemon --mcp`.
 /// Forwards every MCP request over HTTP to the running `ae-daemon` (`POST /mcp`) so it never
 /// opens SQLite concurrently and always sees live in-memory daemon state & tmux sessions.
@@ -4635,16 +6151,20 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
     let agent_role = std::env::var("AE_AGENT_ROLE").ok().filter(|s| !s.trim().is_empty());
     let mcp_token = std::env::var("AE_MCP_TOKEN").ok().filter(|s| !s.trim().is_empty());
 
+    // Disable idle keep-alive pooling on localhost so a daemon restart never leaves half-closed
+    // pooled TCP sockets that fail the next MCP tool call, and allow long-running tool calls
+    // (such as `operator_fleet_run(wait=true)` / `operator_fleet_container_engine`) up to 11 min.
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(660))
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
+    // Never place `AE_MCP_TOKEN` in the request URL query string — pass it via
+    // `X-MetroDeck-Mcp-Token` header so transport errors and logs can never leak session tokens.
     let mut endpoint = format!("{}/mcp", daemon_url.trim_end_matches('/'));
     let mut query_parts: Vec<String> = Vec::new();
-    if let Some(ref tok) = mcp_token {
-        query_parts.push(format!("token={}", url_encode(tok)));
-    }
     if let Some(ref pid) = project_id {
         query_parts.push(format!("project_id={}", url_encode(pid)));
     }
@@ -4662,14 +6182,56 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
         endpoint.push_str(&query_parts.join("&"));
     }
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let health_url = format!("{}/health", daemon_url.trim_end_matches('/'));
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(io::stdout()));
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    // Watch the live daemon's version/git_sha/instance_id so whenever the daemon restarts or
+    // upgrades while a long-lived CLI session is open, we emit `notifications/tools/list_changed`
+    // and let the MCP client refresh its tool definitions automatically without manual reconnect.
+    let watcher_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| client.clone());
+    let watcher_stdout = stdout.clone();
+    let watcher_handle = tokio::spawn(async move {
+        let mut last_sig: Option<String> = None;
+        loop {
+            if let Ok(resp) = watcher_client.get(&health_url).send().await {
+                if let Ok(body) = resp.json::<Value>().await {
+                    let ver = body.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                    let sha = body.get("git_sha").and_then(|v| v.as_str()).unwrap_or("");
+                    let inst = body
+                        .get("instance_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !ver.is_empty() || !sha.is_empty() || !inst.is_empty() {
+                        let sig = format!("{ver}@{sha}@{inst}");
+                        if let Some(ref prev) = last_sig {
+                            if prev != &sig {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/tools/list_changed"
+                                });
+                                if let Ok(mut out) = watcher_stdout.lock() {
+                                    let _ = writeln!(out, "{}", notif);
+                                    let _ = out.flush();
+                                }
+                            }
+                        }
+                        last_sig = Some(sig);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+
+    use tokio::io::AsyncBufReadExt as _;
+    let mut stdin_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+
+    while let Ok(Some(line)) = stdin_lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -4682,8 +6244,10 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
                 });
-                let _ = writeln!(stdout, "{}", err_resp);
-                let _ = stdout.flush();
+                if let Ok(mut out) = stdout.lock() {
+                    let _ = writeln!(out, "{}", err_resp);
+                    let _ = out.flush();
+                }
                 continue;
             }
         };
@@ -4696,7 +6260,8 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
             continue;
         }
 
-        // Fast-path initialize / ping / tools/list locally so MCP handshake works instantaneously
+        // Fast-path initialize / ping locally; forward `tools/list` and tool calls to the live
+        // daemon with automatic restart-retry so long-lived sessions never go stale across restarts.
         let resp: Value = match method {
             "initialize" => {
                 let env_mode = detect_env_pipeline_mode();
@@ -4711,34 +6276,55 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                 "id": msg["id"],
                 "result": {}
             }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": { "tools": mcp_tool_definitions() }
-            }),
-            _ => match client.post(&endpoint).json(&msg).send().await {
-                Ok(r) => match r.json::<Value>().await {
-                    Ok(v) => v,
-                    Err(e) => json!({
+            "tools/list" => {
+                let live_resp = post_mcp_json_with_restart_retry(
+                    &client,
+                    &endpoint,
+                    mcp_token.as_deref(),
+                    &msg,
+                    std::time::Duration::from_secs(3),
+                    true,
+                )
+                .await
+                .ok()
+                .filter(|v| v.get("result").and_then(|r| r.get("tools")).is_some());
+                live_resp.unwrap_or_else(|| {
+                    json!({
                         "jsonrpc": "2.0",
                         "id": msg["id"],
-                        "result": mcp_tool_err(format!("daemon MCP decode error: {e}"))
-                    }),
-                },
-                Err(e) => json!({
+                        "result": { "tools": mcp_tool_definitions() }
+                    })
+                })
+            }
+            _ => match post_mcp_json_with_restart_retry(
+                &client,
+                &endpoint,
+                mcp_token.as_deref(),
+                &msg,
+                std::time::Duration::from_secs(660),
+                false,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err_msg) => json!({
                     "jsonrpc": "2.0",
                     "id": msg["id"],
-                    "result": mcp_tool_err(format!("failed to reach ae-daemon at {daemon_url}: {e}"))
+                    "result": mcp_tool_err(err_msg)
                 }),
             },
         };
 
-        if writeln!(stdout, "{}", resp).is_err() {
+        let write_ok = stdout
+            .lock()
+            .map(|mut out| writeln!(out, "{}", resp).is_ok() && out.flush().is_ok())
+            .unwrap_or(false);
+        if !write_ok {
             break;
         }
-        let _ = stdout.flush();
     }
 
+    watcher_handle.abort();
     Ok(())
 }
 
@@ -5200,6 +6786,326 @@ fn build_api_flow_board_update(
     })
 }
 
+struct PresentationDeckUpsert {
+    deck_json: String,
+    title: String,
+    mode: String,
+    theme: String,
+    slide_count: usize,
+    html_slide_count: usize,
+    updated_existing: bool,
+}
+
+fn normalize_deck_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".deck.json") {
+        trimmed.to_string()
+    } else if lower.ends_with(".md") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 3])
+    } else if lower.ends_with(".html") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 5])
+    } else if lower.ends_with(".json") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 5])
+    } else {
+        format!("{trimmed}.deck.json")
+    }
+}
+
+fn build_presentation_deck_update(
+    existing_deck_json: Option<&str>,
+    args: &Value,
+    fallback_title: &str,
+) -> Result<PresentationDeckUpsert, String> {
+    const VALID_THEMES: &[&str] = &["obsidian", "porcelain", "midnight", "warm_paper", "terminal"];
+    const VALID_LAYOUTS: &[&str] = &[
+        "title",
+        "bullets",
+        "two_column",
+        "metrics",
+        "code",
+        "quote",
+        "section",
+        "blank",
+        "html",
+    ];
+
+    let raw_slides = args
+        .get("slides")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "`slides` must be a non-empty array".to_string())?;
+    if raw_slides.is_empty() {
+        return Err("`slides` must contain at least one slide".into());
+    }
+
+    let existing_val = existing_deck_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|v| v.is_object());
+    let updated_existing = existing_val.is_some();
+
+    let default_mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "slides" || s == "html")
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(String::from))
+                .filter(|s| s == "slides" || s == "html")
+        })
+        .unwrap_or_else(|| {
+            let any_html = raw_slides.iter().any(|s| {
+                s.get("kind").and_then(|k| k.as_str()) == Some("html")
+                    || s.get("layout").and_then(|l| l.as_str()) == Some("html")
+                    || s.get("html")
+                        .and_then(|h| h.as_str())
+                        .map(|h| !h.trim().is_empty())
+                        .unwrap_or(false)
+            });
+            if any_html {
+                "html".to_string()
+            } else {
+                "slides".to_string()
+            }
+        });
+
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(String::from))
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| fallback_title.to_string());
+
+    let theme = args
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| VALID_THEMES.contains(&s.as_str()))
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(String::from))
+                .filter(|s| VALID_THEMES.contains(&s.as_str()))
+        })
+        .unwrap_or_else(|| "obsidian".to_string());
+
+    let custom_css = args
+        .get("custom_css")
+        .or_else(|| args.get("customCss"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("customCss").and_then(|c| c.as_str()).map(String::from))
+        });
+
+    let merge_mode = args
+        .get("merge_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "replace".to_string());
+
+    let str_arr = |obj: &serde_json::Map<String, Value>, k1: &str, k2: &str| -> Option<Vec<Value>> {
+        obj.get(k1)
+            .or_else(|| obj.get(k2))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                    .collect()
+            })
+    };
+
+    let mut normalized_slides: Vec<Value> = Vec::with_capacity(raw_slides.len());
+    for (idx, item) in raw_slides.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("slides[{idx}] must be an object"))?;
+        let slide_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("slide_{}", idx + 1));
+
+        let html_val = obj.get("html").and_then(|v| v.as_str()).map(String::from);
+        let explicit_kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let explicit_layout = obj
+            .get("layout")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| VALID_LAYOUTS.contains(&s.as_str()));
+
+        let is_html = matches!(explicit_kind.as_deref(), Some("html"))
+            || matches!(explicit_layout.as_deref(), Some("html"))
+            || html_val.as_deref().map(|h| !h.trim().is_empty()).unwrap_or(false)
+            || (explicit_kind.is_none() && explicit_layout.is_none() && default_mode == "html");
+
+        let kind = if is_html { "html" } else { "slide" };
+        let layout = if is_html {
+            "html".to_string()
+        } else {
+            explicit_layout.unwrap_or_else(|| {
+                if idx == 0 && obj.get("bullets").is_none() && obj.get("metrics").is_none() && obj.get("code").is_none() {
+                    "title".to_string()
+                } else if obj.get("metrics").is_some() {
+                    "metrics".to_string()
+                } else if obj.get("code").is_some() {
+                    "code".to_string()
+                } else if obj.get("quote").is_some() {
+                    "quote".to_string()
+                } else if obj.get("left_bullets").is_some() || obj.get("leftBullets").is_some() {
+                    "two_column".to_string()
+                } else {
+                    "bullets".to_string()
+                }
+            })
+        };
+
+        let slide_title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let mut map = serde_json::Map::new();
+        map.insert("id".into(), Value::String(slide_id));
+        map.insert("kind".into(), Value::String(kind.into()));
+        map.insert("layout".into(), Value::String(layout));
+        map.insert(
+            "title".into(),
+            Value::String(if slide_title.is_empty() {
+                format!("Slide {}", idx + 1)
+            } else {
+                slide_title
+            }),
+        );
+
+        for (src1, src2, dst) in [
+            ("subtitle", "subtitle", "subtitle"),
+            ("kicker", "kicker", "kicker"),
+            ("body", "body", "body"),
+            ("left_title", "leftTitle", "leftTitle"),
+            ("right_title", "rightTitle", "rightTitle"),
+            ("code", "code", "code"),
+            ("code_language", "codeLanguage", "codeLanguage"),
+            ("quote", "quote", "quote"),
+            ("quote_author", "quoteAuthor", "quoteAuthor"),
+            ("css", "css", "css"),
+            ("js", "js", "js"),
+            ("notes", "notes", "notes"),
+            ("accent", "accent", "accent"),
+            ("background", "background", "background"),
+        ] {
+            if let Some(s) = obj.get(src1).or_else(|| obj.get(src2)).and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    map.insert(dst.into(), Value::String(s.to_string()));
+                }
+            }
+        }
+        if let Some(html) = html_val {
+            map.insert("html".into(), Value::String(html));
+        }
+        if let Some(b) = str_arr(obj, "bullets", "bullets") {
+            map.insert("bullets".into(), Value::Array(b));
+        }
+        if let Some(b) = str_arr(obj, "left_bullets", "leftBullets") {
+            map.insert("leftBullets".into(), Value::Array(b));
+        }
+        if let Some(b) = str_arr(obj, "right_bullets", "rightBullets") {
+            map.insert("rightBullets".into(), Value::Array(b));
+        }
+        if let Some(metrics) = obj.get("metrics").and_then(|v| v.as_array()) {
+            let clean_metrics: Vec<Value> = metrics
+                .iter()
+                .filter_map(|m| {
+                    let mo = m.as_object()?;
+                    let value = mo.get("value").and_then(|v| v.as_str())?.trim();
+                    let label = mo.get("label").and_then(|v| v.as_str())?.trim();
+                    let mut out = serde_json::Map::new();
+                    out.insert("value".into(), Value::String(value.to_string()));
+                    out.insert("label".into(), Value::String(label.to_string()));
+                    if let Some(d) = mo.get("detail").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        out.insert("detail".into(), Value::String(d.trim().to_string()));
+                    }
+                    Some(Value::Object(out))
+                })
+                .collect();
+            if !clean_metrics.is_empty() {
+                map.insert("metrics".into(), Value::Array(clean_metrics));
+            }
+        }
+
+        normalized_slides.push(Value::Object(map));
+    }
+
+    let final_slides: Vec<Value> = if merge_mode == "upsert_slides" {
+        let mut merged = existing_val
+            .as_ref()
+            .and_then(|v| v.get("slides").and_then(|s| s.as_array()).cloned())
+            .unwrap_or_default();
+        for incoming in normalized_slides {
+            let incoming_id = incoming.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(pos) = merged
+                .iter()
+                .position(|s| s.get("id").and_then(|v| v.as_str()) == Some(incoming_id))
+            {
+                merged[pos] = incoming;
+            } else {
+                merged.push(incoming);
+            }
+        }
+        merged
+    } else {
+        normalized_slides
+    };
+
+    let html_slide_count = final_slides
+        .iter()
+        .filter(|s| s.get("kind").and_then(|v| v.as_str()) == Some("html"))
+        .count();
+
+    let mut deck_obj = serde_json::Map::new();
+    deck_obj.insert("version".into(), json!(1));
+    deck_obj.insert("title".into(), Value::String(title.clone()));
+    deck_obj.insert("mode".into(), Value::String(default_mode.clone()));
+    deck_obj.insert("theme".into(), Value::String(theme.clone()));
+    deck_obj.insert("aspectRatio".into(), Value::String("16:9".into()));
+    if let Some(css) = custom_css {
+        if !css.trim().is_empty() {
+            deck_obj.insert("customCss".into(), Value::String(css));
+        }
+    }
+    deck_obj.insert("slides".into(), Value::Array(final_slides.clone()));
+
+    let deck_json = serde_json::to_string_pretty(&Value::Object(deck_obj))
+        .map_err(|e| format!("Failed to serialize presentation deck JSON: {e}"))?;
+
+    Ok(PresentationDeckUpsert {
+        deck_json,
+        title,
+        mode: default_mode,
+        theme,
+        slide_count: final_slides.len(),
+        html_slide_count,
+        updated_existing,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5222,6 +7128,7 @@ mod tests {
         assert!(names.contains(&"notes_write"));
         assert!(names.contains(&"notes_check"));
         assert!(names.contains(&"canvas_define_api_flow"));
+        assert!(names.contains(&"presentation_define"));
         assert!(names.contains(&"specflow_context_read"));
         assert!(names.contains(&"specflow_context_write"));
         assert!(names.contains(&"specflow_task_read"));
@@ -5641,6 +7548,41 @@ mod tests {
 
         // 7. SRV-R3-C2: Signed worker token binds (agent_id, project_id, role) and overrides
         //    forged query params (`agent_role=admin&project_id=proj_b`)
+        let now = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "worker_1".into(),
+                name: "worker-1".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_w1".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj_a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("worker_1".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
         let worker_tok = sign_mcp_session_token(
             &state,
             Some("worker_1"),
@@ -5982,12 +7924,23 @@ mod tests {
             stdout_tail: "SECRET_FROM_PROJ_B".into(),
             stderr_tail: String::new(),
             artifacts_fetched: vec![],
+            artifacts_archive_b64: None,
             error: None,
             kill_reason: None,
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(10),
+            effective_cpus: None,
+            effective_memory_mb: None,
+            effective_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: None,
+            limits_enforcement: None,
+            isolation_details: None,
+            sync_manifest: None,
+            container_runtime: None,
+            host_version: None,
         });
         let res_job = execute_mcp_tool_direct(
             &state,
@@ -6089,8 +8042,43 @@ mod tests {
             .sign_scoped_git_broker_token(&["int_github".into()]);
         drop(state1);
 
-        // Boot 2 (simulated daemon restart / upgrade): tokens from Boot 1 MUST still verify!
+        // Boot 2 (simulated daemon restart / upgrade): persisted session & tokens from Boot 1 MUST still verify!
         let state2 = make_state();
+        let now = chrono::Utc::now();
+        state2
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "agent-surviving-1".into(),
+                name: "worker-one".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_surv_1".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj-1".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("agent-surviving-1".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
         let claims = verify_mcp_session_token(&state2, &mcp_tok)
             .expect("MCP session token signed before daemon restart must remain valid");
         assert_eq!(claims.agent_id.as_deref(), Some("agent-surviving-1"));
@@ -6172,7 +8160,7 @@ mod tests {
         let stored = state.store.list_notifications(false).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].id, notif_id);
-        assert_eq!(stored[0].channel, "approvals");
+        assert_eq!(stored[0].channel, "agent_notifications");
         assert_eq!(stored[0].title, "PR checks passed");
         assert_eq!(stored[0].body, "Ready for your merge confirmation.");
         assert_eq!(stored[0].data["source"], "mcp_notify_user");
@@ -6229,7 +8217,7 @@ mod tests {
             project_id: None,
             agent_id: Some("agt-builder".into()),
             agent_name: Some("Builder".into()),
-            agent_role: Some("orchestrator".into()),
+            agent_role: Some("global_orchestrator".into()),
             token: None,
         };
 
@@ -6279,14 +8267,14 @@ mod tests {
             false,
             Some("DC Claude A"),
             Some("worker"),
-            Some("panascais-data-cente-1-cccd840b"),
+            Some("acme-data-cente-1-cccd840b"),
             Some("proj-1"),
             Some("proj-1"),
             "Check the router",
         );
         assert_eq!(
             same_proj,
-            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"panascais-data-cente-1-cccd840b\"]"
+            "[From DC Claude A (worker, id=acme-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"acme-data-cente-1-cccd840b\"]"
         );
 
         let cross_proj = format_outgoing_message(
@@ -6305,7 +8293,7 @@ mod tests {
             true,
             Some("DC Claude A"),
             Some("worker"),
-            Some("panascais-data-cente-1-cccd840b"),
+            Some("acme-data-cente-1-cccd840b"),
             Some("proj-1"),
             Some("proj-1"),
             "raw text",
@@ -6772,5 +8760,1018 @@ mod tests {
         let err = build_api_flow_board_update(None, &bad_args, "Bad").unwrap_err();
         assert!(err.contains("ghost_svc"));
         assert!(err.contains("web"));
+    }
+
+    #[test]
+    fn presentation_define_supports_slides_html_and_upsert_mode() {
+        assert_eq!(normalize_deck_path("Q3Roadmap"), "Q3Roadmap.deck.json");
+        assert_eq!(normalize_deck_path("Reviews/Q3.deck.json"), "Reviews/Q3.deck.json");
+        assert_eq!(normalize_deck_path("Pitch.html"), "Pitch.deck.json");
+
+        let args = json!({
+            "path": "Reviews/Q3Roadmap",
+            "title": "Q3 Architecture",
+            "mode": "slides",
+            "theme": "midnight",
+            "slides": [
+                {
+                    "id": "s_cover",
+                    "layout": "title",
+                    "kicker": "Q3 Review",
+                    "title": "MetroDeck Q3 Roadmap",
+                    "subtitle": "Presentations + Canvas"
+                },
+                {
+                    "id": "s_html",
+                    "kind": "html",
+                    "title": "Custom Topology",
+                    "html": "<div class=\"hero\">Custom Agent Visual</div>",
+                    "css": ".hero { font-size: 48px; }",
+                    "notes": "Explain custom topology"
+                }
+            ]
+        });
+        let created = build_presentation_deck_update(None, &args, "Q3Roadmap").unwrap();
+        assert!(!created.updated_existing);
+        assert_eq!(created.slide_count, 2);
+        assert_eq!(created.html_slide_count, 1);
+        assert_eq!(created.theme, "midnight");
+
+        // Upsert updates s_html in-place and appends s_metrics while keeping s_cover
+        let upsert_args = json!({
+            "path": "Reviews/Q3Roadmap.deck.json",
+            "merge_mode": "upsert_slides",
+            "slides": [
+                {
+                    "id": "s_html",
+                    "kind": "html",
+                    "title": "Custom Topology v2",
+                    "html": "<div>Updated HTML</div>"
+                },
+                {
+                    "id": "s_metrics",
+                    "layout": "metrics",
+                    "title": "Key KPIs",
+                    "metrics": [
+                        { "value": "99.99%", "label": "Uptime", "detail": "+0.04% QoQ" }
+                    ]
+                }
+            ]
+        });
+        let updated = build_presentation_deck_update(
+            Some(&created.deck_json),
+            &upsert_args,
+            "Q3Roadmap",
+        )
+        .unwrap();
+        assert!(updated.updated_existing);
+        assert_eq!(updated.slide_count, 3);
+        let parsed: Value = serde_json::from_str(&updated.deck_json).unwrap();
+        let slides = parsed["slides"].as_array().unwrap();
+        assert_eq!(slides[0]["id"], "s_cover");
+        assert_eq!(slides[1]["title"], "Custom Topology v2");
+        assert_eq!(slides[2]["layout"], "metrics");
+    }
+
+    #[tokio::test]
+    async fn mcp_session_token_works_via_header_and_is_redacted_from_errors() {
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.auth_mode = metrodeck_protocol::InfraAuthMode::PairingToken;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "test-agent-token-1".into(),
+                name: "test-agent".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_test1".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("test-proj-token-1".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let token = sign_mcp_session_token(
+            &state,
+            Some("test-agent-token-1"),
+            Some("test-proj-token-1"),
+            Some("test-agent"),
+            "worker",
+        );
+
+        // 1. Token passed via `X-MetroDeck-Mcp-Token` header authenticates without `?token=` in URL
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            MCP_SESSION_TOKEN_HEADER,
+            axum::http::HeaderValue::from_str(&token).unwrap(),
+        );
+        let ctx = resolve_verified_mcp_context(&state, &headers, &McpHttpQuery::default())
+            .expect("header-carried MCP token must verify");
+        assert_eq!(ctx.agent_id.as_deref(), Some("test-agent-token-1"));
+        assert_eq!(ctx.project_id.as_deref(), Some("test-proj-token-1"));
+
+        // 2. Token passed via `Authorization: Bearer v1...` also authenticates
+        let mut bearer_headers = axum::http::HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let ctx2 = resolve_verified_mcp_context(&state, &bearer_headers, &McpHttpQuery::default())
+            .expect("bearer MCP token must verify");
+        assert_eq!(ctx2.agent_id.as_deref(), Some("test-agent-token-1"));
+
+        // 3. Error redaction strips both `?token=` query params and raw `v1.<b64>.<b64>` tokens
+        let leaked = format!(
+            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=test-agent-token-1): connection refused"
+        );
+        let redacted = redact_sensitive_error_text(&leaked);
+        assert!(
+            !redacted.contains(&token),
+            "signed token must NEVER appear in redacted error: {redacted}"
+        );
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(redacted.contains("agent_id=test-agent-token-1"));
+
+        let standalone = format!("unexpected auth token {token} in log");
+        let redacted2 = redact_sensitive_error_text(&standalone);
+        assert!(!redacted2.contains(&token));
+        assert!(redacted2.contains("[REDACTED_MCP_TOKEN]"));
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_bridge_retries_across_transient_503_daemon_restart() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(move || {
+                let c = hits_clone.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({ "error": "restarting" })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 7,
+                                "result": { "tools": [{ "name": "operator_fleet_container_engine" }] }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let endpoint = format!("http://{addr}/mcp");
+        let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" });
+        let resp = post_mcp_json_with_restart_retry(
+            &client,
+            &endpoint,
+            None,
+            &req,
+            std::time::Duration::from_secs(3),
+            true,
+        )
+        .await
+        .expect("bridge should recover across transient 503 restart responses");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            resp["result"]["tools"][0]["name"],
+            "operator_fleet_container_engine"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cap_r8_c3_h2_m3_mcp_subagent_pool_privilege_isolation_and_residency() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-pool-r8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        // Insert an Isolated worker in proj_a
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "agt_iso_a".into(),
+                name: "Isolated Worker A".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_ia".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj_a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("agt_iso_a".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: Some("manual".into()),
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let worker_a = McpHttpQuery {
+            project_id: Some("proj_a".into()),
+            agent_id: Some("agt_iso_a".into()),
+            agent_name: Some("Isolated Worker A".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. MCP subagent_pool_register rejects privileged roles, spicy, and always_warm
+        for bad_args in [
+            json!({ "name": "Bad1", "role": "global_orchestrator" }),
+            json!({ "name": "Bad2", "role": "admin" }),
+            json!({ "name": "Bad3", "role": "specialist", "security_profile": "spicy" }),
+            json!({ "name": "Bad4", "role": "specialist", "residency_mode": "always_warm" }),
+        ] {
+            let r = execute_mcp_tool_direct(&state, &worker_a, "subagent_pool_register", &bad_args)
+                .await;
+            assert_eq!(r["isError"], true, "expected rejection for {bad_args}");
+        }
+
+        // 2. Isolated caller requesting guarded is capped at isolated
+        let reg_ok = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "subagent_pool_register",
+            &json!({
+                "name": "Safe Spec",
+                "role": "specialist",
+                "security_profile": "guarded",
+                "residency_mode": "on_demand"
+            }),
+        )
+        .await;
+        assert_eq!(reg_ok["isError"], false, "unexpected err: {reg_ok:?}");
+        let reg_body: Value =
+            serde_json::from_str(reg_ok["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reg_body["member"]["security_profile"], "isolated");
+        assert_eq!(reg_body["member"]["project_id"], "proj_a");
+
+        // 3. Cross-project IDOR & global member protection on dispatch and save_notes
+        let member_b = crate::subagent_pool::register_subagent_pool_member(
+            &state,
+            metrodeck_protocol::RegisterSubagentPoolRequest {
+                pool_id: Some("pool-b-only".into()),
+                name: "Proj B Spec".into(),
+                role: "specialist".into(),
+                description: String::new(),
+                capabilities: vec![],
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
+                security_profile: Default::default(),
+                model: None,
+                effort: None,
+                project_id: Some("proj_b".into()),
+                infra_id: None,
+                integration_id: None,
+                mcp_ids: vec![],
+                residency_mode: Default::default(),
+                warm_ttl_secs: 900,
+                auto_clear_scratch: true,
+                cold_resume_turn_threshold: 40,
+                initial_handoff_notes: None,
+                seed_from_agent_id: None,
+                seed_from_capsule_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut global_member = crate::subagent_pool::register_subagent_pool_member(
+            &state,
+            metrodeck_protocol::RegisterSubagentPoolRequest {
+                pool_id: Some("pool-global-only".into()),
+                name: "Global Spec".into(),
+                role: "specialist".into(),
+                description: String::new(),
+                capabilities: vec![],
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
+                security_profile: Default::default(),
+                model: None,
+                effort: None,
+                project_id: None,
+                infra_id: None,
+                integration_id: None,
+                mcp_ids: vec![],
+                residency_mode: Default::default(),
+                warm_ttl_secs: 900,
+                auto_clear_scratch: true,
+                cold_resume_turn_threshold: 40,
+                initial_handoff_notes: None,
+                seed_from_agent_id: None,
+                seed_from_capsule_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        global_member.active_agent_id = Some("agt_global_self".into());
+        state.store.upsert_subagent_pool_member(&global_member).unwrap();
+
+        // Worker A cannot dispatch or save_notes on proj_b or global member
+        for target_pool in [&member_b.pool_id, &global_member.pool_id] {
+            let d = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                "subagent_pool_dispatch",
+                &json!({ "pool_id": target_pool, "prompt": "hi" }),
+            )
+            .await;
+            assert_eq!(d["isError"], true, "worker_a must not dispatch {target_pool}");
+
+            let s = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                "subagent_pool_save_notes",
+                &json!({ "pool_id": target_pool, "handoff_notes": "tamper", "hibernate_now": true }),
+            )
+            .await;
+            assert_eq!(s["isError"], true, "worker_a must not save_notes on {target_pool}");
+        }
+
+        // Global member's own active agent CAN call subagent_pool_save_notes on itself
+        let self_ctx = McpHttpQuery {
+            project_id: None,
+            agent_id: Some("agt_global_self".into()),
+            agent_name: Some("Global Spec".into()),
+            agent_role: Some("specialist".into()),
+            token: None,
+        };
+        let self_save = execute_mcp_tool_direct(
+            &state,
+            &self_ctx,
+            "subagent_pool_save_notes",
+            &json!({
+                "pool_id": global_member.pool_id,
+                "handoff_notes": "self checkpoint",
+                "snapshot_capsule": false
+            }),
+        )
+        .await;
+        assert_eq!(self_save["isError"], false, "active agent should save its own notes");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cap_r8_h3_mcp_token_ttl_liveness_shutdown_revocation_and_private_config() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-h3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        let agent = metrodeck_protocol::AgentSessionSpec {
+            entity_id: "agt_h3_1".into(),
+            name: "H3 Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx_h3".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj_h3".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some("agt_h3_1".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(agent.clone()).unwrap();
+
+        // 1. Fresh token has rolling exp (~7 days) and verifies while active
+        let tok = sign_mcp_session_token(
+            &state,
+            Some(&agent.entity_id),
+            agent.project_id.as_deref(),
+            Some(&agent.name),
+            &agent.role,
+        );
+        let claims = verify_mcp_session_token(&state, &tok).unwrap();
+        assert!(claims.exp.is_some());
+        assert!(claims.exp.unwrap() > now.timestamp() + MCP_SESSION_TOKEN_TTL_SECS - 60);
+
+        // 2. Expired token (`exp` in the past) is rejected
+        let expired_claims = McpSessionClaims {
+            agent_id: Some(agent.entity_id.clone()),
+            project_id: agent.project_id.clone(),
+            agent_name: Some(agent.name.clone()),
+            agent_role: agent.role.clone(),
+            iat: Some(now.timestamp() - 3600),
+            exp: Some(now.timestamp() - 10),
+            jti: Some("expired-jti".into()),
+        };
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired_claims).unwrap());
+        let signing_bytes = state.mcp_signing_key_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
+        let sig_b64 = URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, payload_b64.as_bytes()).as_ref());
+        let expired_tok = format!("v1.{payload_b64}.{sig_b64}");
+        let exp_err = verify_mcp_session_token(&state, &expired_tok).unwrap_err();
+        assert!(exp_err.contains("expired"), "expected expired error, got: {exp_err}");
+
+        // 3. Claude per-session MCP config is isolated in <credentials_dir>/mcp-sessions/<id>/mcp.json
+        //    with 0700 dir & 0600 file perms, NOT in shared CLAUDE_CONFIG_DIR/mcp-sessions/
+        let shared_claude_dir = tmp.join("shared_claude");
+        std::fs::create_dir_all(&shared_claude_dir).unwrap();
+        let env_map = std::collections::BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".into(),
+            shared_claude_dir.to_string_lossy().into_owned(),
+        )]);
+        let cfg_path = crate::tmux::seed_session_mcp_config(&state, &agent, &env_map)
+            .expect("Claude MCP config path");
+        assert!(cfg_path.starts_with(state.config.credentials_dir.join("mcp-sessions")));
+        assert!(!cfg_path.starts_with(&shared_claude_dir));
+        assert!(cfg_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(cfg_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // 4. Stopped agent status immediately invalidates token
+        let mut stopped = agent.clone();
+        stopped.status = metrodeck_protocol::EntityStatus::Stopped;
+        state.store.upsert_agent_session(stopped).unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_err());
+
+        // Restore active status before testing shutdown_agent
+        state.store.upsert_agent_session(agent.clone()).unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_ok());
+
+        // 5. shutdown_agent immediately revokes MCP token AND deletes per-session MCP config dir!
+        let _ = crate::routes::api::shutdown_agent(
+            State(state.clone()),
+            axum::extract::Path(agent.entity_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_err());
+        assert!(
+            !cfg_path.exists(),
+            "per-session MCP config file must be deleted on shutdown_agent"
+        );
+        assert!(
+            !cfg_path.parent().unwrap().exists(),
+            "per-session MCP config directory must be deleted on shutdown_agent"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h1_git_accounts_and_signing_tools_enforce_project_scoping_and_authz() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-h1-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        for (id, name) in [("int_gh_a", "GH A"), ("int_gh_b", "GH B")] {
+            state
+                .store
+                .upsert_provider_integration(metrodeck_protocol::ProviderIntegration {
+                    id: id.into(),
+                    name: name.into(),
+                    provider: metrodeck_protocol::AiProviderKind::Github,
+                    auth_method: metrodeck_protocol::IntegrationAuthMethod::ApiKey,
+                    status: metrodeck_protocol::IntegrationStatus::Connected,
+                    is_default: id == "int_gh_a",
+                    account_label: Some(name.into()),
+                    credential_hint: None,
+                    cli_binary: None,
+                    default_model: None,
+                    isolate_from_host_user: true,
+                    supported_runtimes: Vec::new(),
+                    last_verified_at: Some(now),
+                    last_error: None,
+                    metadata: std::collections::BTreeMap::from([(
+                        "git_user_email".into(),
+                        format!("{id}@example.com"),
+                    )]),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-a".into(),
+                name: "Proj A".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::from([(
+                    "git_integration_id".into(),
+                    "int_gh_a".into(),
+                )]),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let worker_a = McpHttpQuery {
+            agent_id: Some("agt-worker-a".into()),
+            project_id: Some("proj-a".into()),
+            agent_name: Some("Worker A".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. git_list_accounts for Project A worker only returns int_gh_a (never int_gh_b)
+        let listed = execute_mcp_tool_direct(&state, &worker_a, "git_list_accounts", &json!({})).await;
+        assert_ne!(listed["isError"], true);
+        let parsed: Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let ids: Vec<&str> = parsed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["int_gh_a"]);
+
+        // 2. Unbound non-global caller gets empty account list
+        let unbound_worker = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        let unbound_listed =
+            execute_mcp_tool_direct(&state, &unbound_worker, "git_list_accounts", &json!({})).await;
+        let unbound_parsed: Value =
+            serde_json::from_str(unbound_listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(unbound_parsed["accounts"].as_array().unwrap().len(), 0);
+
+        // 3. Cross-project git_signing_status against int_gh_b must be rejected
+        let cross_status = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "git_signing_status",
+            &json!({ "integration_id": "int_gh_b" }),
+        )
+        .await;
+        assert_eq!(cross_status["isError"], true);
+
+        // 4. Own-project git_signing_status is allowed
+        let own_status = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "git_signing_status",
+            &json!({ "integration_id": "int_gh_a" }),
+        )
+        .await;
+        assert_ne!(own_status["isError"], true);
+
+        // 5. git_signing_{enable,rotate,disable} blocked for worker without operator approval
+        for tool in ["git_signing_enable", "git_signing_rotate", "git_signing_disable"] {
+            let res = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                tool,
+                &json!({ "integration_id": "int_gh_a" }),
+            )
+            .await;
+            assert_eq!(res["isError"], true, "{tool} must fail for unapproved worker");
+        }
+
+        // 6. Global orchestrator sees both accounts
+        let global_ctx = McpHttpQuery {
+            agent_id: Some("agt-global".into()),
+            project_id: None,
+            agent_name: Some("Global".into()),
+            agent_role: Some("global_orchestrator".into()),
+            token: None,
+        };
+        let global_listed =
+            execute_mcp_tool_direct(&state, &global_ctx, "git_list_accounts", &json!({})).await;
+        let global_parsed: Value =
+            serde_json::from_str(global_listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let global_ids: Vec<&str> = global_parsed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(global_ids.contains(&"int_gh_a"));
+        assert!(global_ids.contains(&"int_gh_b"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h2_project_list_is_scoped_and_project_create_requires_global_or_approval() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-h2-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        for (id, name) in [("proj-1", "Project 1"), ("proj-2", "Project 2")] {
+            state
+                .store
+                .create_project(metrodeck_protocol::Project {
+                    id: id.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    category: "app".into(),
+                    status: metrodeck_protocol::ProjectStatus::Active,
+                    workspace_seed: None,
+                    default_host_id: None,
+                    default_infra_id: None,
+                    infra_bindings: Vec::new(),
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: std::collections::BTreeMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        let worker_1 = McpHttpQuery {
+            agent_id: Some("agt-w1".into()),
+            project_id: Some("proj-1".into()),
+            agent_name: Some("W1".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. Scoped worker sees ONLY proj-1 in project_list
+        let list_res = execute_mcp_tool_direct(&state, &worker_1, "project_list", &json!({})).await;
+        let parsed: Value = serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let pids: Vec<&str> = parsed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(pids, vec!["proj-1"]);
+
+        // 2. Unbound non-global caller gets empty project_list
+        let unbound = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        let unbound_res = execute_mcp_tool_direct(&state, &unbound, "project_list", &json!({})).await;
+        let unbound_parsed: Value =
+            serde_json::from_str(unbound_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(unbound_parsed["projects"].as_array().unwrap().is_empty());
+
+        // 3. Non-global caller without operator approval cannot call project_create
+        let create_err = execute_mcp_tool_direct(
+            &state,
+            &worker_1,
+            "project_create",
+            &json!({ "name": "Rogue Project" }),
+        )
+        .await;
+        assert_eq!(create_err["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_m3_specflow_task_tools_enforce_role_and_ownership_authz() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-m3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-sf".into(),
+                name: "SF Proj".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        write_note_with_meta(
+            &state,
+            &WriteNoteRequest {
+                project_id: Some("proj-sf".into()),
+                path: "Plan.md".into(),
+                content: "# Plan\n- [ ] Build feature\n".into(),
+                author_kind: Some("user".into()),
+                author_label: Some("You".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: None,
+            },
+        )
+        .unwrap();
+
+        let (task, _, _) = crate::specflow_tasks::launch_exploration_task(
+            &state,
+            &crate::specflow_tasks::LaunchExplorationTaskRequest {
+                project_id: Some("proj-sf".into()),
+                spec_path: "Plan.md".into(),
+                user_instruction: None,
+                max_heartbeats: Some(3),
+                auto_dispatch: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+        let random_worker = McpHttpQuery {
+            agent_id: Some("agt-random-worker".into()),
+            project_id: Some("proj-sf".into()),
+            agent_name: Some("Random Worker".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // Random worker cannot assign, update, claim_delta, or complete the task
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_assign",
+                &json!({ "task_id": task.id, "spawn_name": "evil", "prompt": "hi" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_update",
+                &json!({ "task_id": task.id, "summary": "hijack" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_claim_delta",
+                &json!({ "task_id": task.id }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_complete",
+                &json!({ "task_id": task.id, "summary": "premature close" }),
+            )
+            .await["isError"],
+            true
+        );
+
+        // Unbound worker cannot even read tasks
+        let unbound = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        assert_eq!(
+            execute_mcp_tool_direct(&state, &unbound, "specflow_task_read", &json!({})).await
+                ["isError"],
+            true
+        );
+
+        // SpecFlow Coordinator in the same project CAN update & complete the task
+        let coordinator = McpHttpQuery {
+            agent_id: Some("agt-sf-coord".into()),
+            project_id: Some("proj-sf".into()),
+            agent_name: Some("SpecFlow Coordinator".into()),
+            agent_role: Some(crate::specflow_tasks::SPECFLOW_COORDINATOR_ROLE.into()),
+            token: None,
+        };
+        assert_ne!(
+            execute_mcp_tool_direct(
+                &state,
+                &coordinator,
+                "specflow_task_update",
+                &json!({ "task_id": task.id, "summary": "progress" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_ne!(
+            execute_mcp_tool_direct(
+                &state,
+                &coordinator,
+                "specflow_task_complete",
+                &json!({ "task_id": task.id, "summary": "done", "notify_user": false }),
+            )
+            .await["isError"],
+            true
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_m4_notify_user_rate_limits_and_never_routes_to_approvals() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-m4-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        // SSRF-blocked metadata URL must not cause any error/panic and must be blocked by SSRF guard
+        cfg.push_webhook_url = Some("http://169.254.169.254/latest/meta-data".into());
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let unique_agent = format!("agt-rl-{}", uuid::Uuid::new_v4().simple());
+        let unique_proj = format!("proj-rl-{}", uuid::Uuid::new_v4().simple());
+        let ctx = McpHttpQuery {
+            agent_id: Some(unique_agent),
+            project_id: Some(unique_proj),
+            agent_name: Some("Spammer".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        for i in 0..NOTIFY_USER_MAX_PER_SESSION {
+            let res = execute_mcp_tool_direct(
+                &state,
+                &ctx,
+                "notify_user",
+                &json!({
+                    "title": format!("Alert {i}"),
+                    "message": "Body",
+                    "level": "error"
+                }),
+            )
+            .await;
+            assert_ne!(res["isError"], true, "call {i} should succeed");
+        }
+
+        // Next call in same window must be rate-limited
+        let limited = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "notify_user",
+            &json!({
+                "title": "Over limit",
+                "message": "Body",
+                "level": "attention"
+            }),
+        )
+        .await;
+        assert_eq!(limited["isError"], true);
+        assert!(limited["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rate limit"));
+
+        // Every stored notification must route to `agent_notifications`, NEVER `approvals`
+        let stored = state.store.list_notifications(false).unwrap();
+        assert_eq!(stored.len(), NOTIFY_USER_MAX_PER_SESSION);
+        for n in stored {
+            assert_eq!(n.channel, "agent_notifications");
+            assert_ne!(n.channel, "approvals");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

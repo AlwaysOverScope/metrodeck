@@ -310,6 +310,7 @@ jobs:
             -p metrodeck-host \
             -p metrodeck-tools-bridge \
             -p metrodeck-clawtree \
+            -p metrodeck-pty \
             -p metrodeck-server \
             -p metrodeck-cli
       - name: Print Subway & Responsiveness SLA Scorecard
@@ -460,15 +461,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build metrodeck-daemon & metrodeck release binaries
-        run: cargo build --release -p metrodeck-server -p metrodeck-cli
+      - name: Build metrodeck-daemon, metrodeck-pty & metrodeck release binaries
+        run: cargo build --release -p metrodeck-server -p metrodeck-cli -p metrodeck-pty
 
       - name: Package core binaries
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-core
-          for bin in metrodeck-daemon metrodeck; do
+          for bin in metrodeck-daemon metrodeck-pty metrodeck; do
             SRC="target/release/${bin}${{ matrix.ext }}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
@@ -478,7 +479,20 @@ jobs:
           done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_1
+        continue-on-error: true
         with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_1.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_1.outcome == 'failure'
+        with:
+          overwrite: true
           name: core-${{ matrix.suffix }}
           path: dist-core/*
 
@@ -548,7 +562,20 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_2
+        continue-on-error: true
         with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_2.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_2.outcome == 'failure'
+        with:
+          overwrite: true
           name: tools-${{ matrix.suffix }}
           path: dist-tools/*
 
@@ -580,7 +607,20 @@ jobs:
           mkdir -p dist-ui-web
           tar -czf dist-ui-web/metrodeck-ui-web.tar.gz -C ui/dist .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_3
+        continue-on-error: true
         with:
+          name: ui-web
+          path: dist-ui-web/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_3.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_3.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-web
           path: dist-ui-web/*
 
@@ -595,7 +635,7 @@ jobs:
           - os: ubuntu-latest
             suffix: linux-x86_64
             triple: x86_64-unknown-linux-gnu
-          - os: macos-15
+          - os: macos-latest
             suffix: darwin-aarch64
             triple: aarch64-apple-darwin
           - os: windows-latest
@@ -950,7 +990,21 @@ jobs:
           ls -la dist-ui-desktop
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_4
+        continue-on-error: true
         with:
+          name: ui-desktop-${{ matrix.suffix }}
+          path: dist-ui-desktop/*
+          if-no-files-found: warn
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_4.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_4.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-desktop-${{ matrix.suffix }}
           path: dist-ui-desktop/*
           if-no-files-found: warn
@@ -963,9 +1017,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --target "${{ matrix.triple }}" -p metrodeck-server -p metrodeck-cli
+          cargo build --release --target "${{ matrix.triple }}" -p metrodeck-server -p metrodeck-cli -p metrodeck-pty
           mkdir -p dist-core
-          for bin in metrodeck-daemon metrodeck; do
+          for bin in metrodeck-daemon metrodeck-pty metrodeck; do
             SRC="target/${{ matrix.triple }}/release/${bin}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}"
             cp "$SRC" "$OUT"
@@ -973,8 +1027,21 @@ jobs:
           done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_5
+        continue-on-error: true
         if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.core == 'true'
         with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_5.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_5.outcome == 'failure'
+        with:
+          overwrite: true
           name: core-${{ matrix.suffix }}
           path: dist-core/*
 
@@ -994,8 +1061,21 @@ jobs:
           tar -czf "dist-tools/metrodeck-tools-${{ matrix.suffix }}.tar.gz" -C stage-tools "metrodeck-tools-${{ matrix.suffix }}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_6
+        continue-on-error: true
         if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.tools == 'true'
         with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_6.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_6.outcome == 'failure'
+        with:
+          overwrite: true
           name: tools-${{ matrix.suffix }}
           path: dist-tools/*
 
@@ -1086,17 +1166,23 @@ jobs:
             sleep "${DELAY}"
           done
 
-      - name: Align, sign & verify Android APK
+      - name: Align, sign & verify Android APK (signed release)
+        if: >-
+          github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))
         shell: bash
         env:
-          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
-          EVENT_NAME: ${{ github.event_name }}
           MD_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           MD_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           MD_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           MD_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "${MD_ANDROID_KEYSTORE_B64:-}" || -z "${MD_ANDROID_KEYSTORE_PASS:-}" || -z "${MD_ANDROID_KEY_ALIAS:-}" ]]; then
+            echo "::error::Release Android build requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets; refusing to publish APK signed with ephemeral keystore."
+            exit 1
+          fi
           VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
           UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
           if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
@@ -1114,47 +1200,77 @@ jobs:
 
           "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
 
-          if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
-            echo "Signing APK with configured release keystore"
-            install -m 600 /dev/null "${KS_PATH}"
-            printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
-            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
-            "${BUILD_TOOLS}/apksigner" sign \
-              --v4-signing-enabled false \
-              --ks "${KS_PATH}" \
-              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
-              --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
-              --key-pass env:MD_ANDROID_KEY_PASS \
-              --out "${SIGNED}" \
-              "${ALIGNED}"
-          elif [[ "${IS_RELEASE}" == "true" && "${EVENT_NAME}" != "pull_request" ]]; then
-            echo "::error::Release Android build requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets; refusing to publish APK signed with ephemeral keystore."
-            exit 1
-          else
-            echo "::warning::Non-release build without ANDROID_KEYSTORE_BASE64; signing verification APK with ephemeral keystore"
-            export MD_ANDROID_KEYSTORE_PASS="$(openssl rand -hex 24)"
-            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEYSTORE_PASS}"
-            keytool -genkeypair \
-              -keystore "${KS_PATH}" \
-              -storepass:env MD_ANDROID_KEYSTORE_PASS \
-              -alias metrodeck \
-              -keypass:env MD_ANDROID_KEY_PASS \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=MetroDeck Alpha, OU=Release, O=AlwaysOverScope, C=US" >/dev/null 2>&1
-            "${BUILD_TOOLS}/apksigner" sign \
-              --v4-signing-enabled false \
-              --ks "${KS_PATH}" \
-              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
-              --ks-key-alias metrodeck \
-              --key-pass env:MD_ANDROID_KEY_PASS \
-              --out "${SIGNED}" \
-              "${ALIGNED}"
-          fi
+          echo "Signing release APK with configured production release keystore"
+          install -m 600 /dev/null "${KS_PATH}"
+          printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+          export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --v4-signing-enabled false \
+            --ks "${KS_PATH}" \
+            --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
+            --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
+            --key-pass env:MD_ANDROID_KEY_PASS \
+            --out "${SIGNED}" \
+            "${ALIGNED}"
           rm -f "${SIGNED}.idsig"
-
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+
+      - name: Align, sign & verify Android APK (ephemeral verification)
+        if: >-
+          ${{ !(github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
+          if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
+            echo "::error::Could not locate built release-unsigned APK"
+            find ui/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          mkdir -p dist-android
+          ALIGNED="/tmp/metrodeck-aligned.apk"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          KS_PATH="/tmp/metrodeck-ephemeral.jks"
+          trap 'rm -f "${ALIGNED}" "${KS_PATH}"' EXIT
+
+          "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
+
+          echo "Non-release / PR build; signing verification APK with ephemeral keystore (no production secrets mapped)"
+          export MD_EPHEMERAL_KS_PASS="$(openssl rand -hex 24)"
+          keytool -genkeypair \
+            -keystore "${KS_PATH}" \
+            -storepass:env MD_EPHEMERAL_KS_PASS \
+            -alias metrodeck \
+            -keypass:env MD_EPHEMERAL_KS_PASS \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=MetroDeck Alpha, OU=Verification, O=AlwaysOverScope, C=US" >/dev/null 2>&1
+          "${BUILD_TOOLS}/apksigner" sign \
+            --v4-signing-enabled false \
+            --ks "${KS_PATH}" \
+            --ks-pass env:MD_EPHEMERAL_KS_PASS \
+            --ks-key-alias metrodeck \
+            --key-pass env:MD_EPHEMERAL_KS_PASS \
+            --out "${SIGNED}" \
+            "${ALIGNED}"
+          rm -f "${SIGNED}.idsig"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+
+      - name: Verify Android APK manifest, icon & native symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          test -f "${SIGNED}"
+
           # Verify native Android bridge, @JavascriptInterface annotation, Chrome Custom Tabs,
           # metrodeck:// deep-link intent filter, singleTask, and LiveStatusService survived R8.
           MANIFEST_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file AndroidManifest.xml)"
@@ -1192,7 +1308,20 @@ jobs:
           ls -lh "${SIGNED}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_7
+        continue-on-error: true
         with:
+          name: ui-android
+          path: dist-android/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_7.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_7.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-android
           path: dist-android/*
 
@@ -1231,7 +1360,20 @@ jobs:
           CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'metrodeck-site' }}
         run: npx --yes wrangler@3.114.17 pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_8
+        continue-on-error: true
         with:
+          name: site-web
+          path: dist-site/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_8.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_8.outcome == 'failure'
+        with:
+          overwrite: true
           name: site-web
           path: dist-site/*
 
@@ -1255,22 +1397,25 @@ jobs:
       - build-ui-desktop
       - build-ui-android
       - build-site
+    # A cancelled build (e.g. GitHub never assigning a macOS runner) must block publishing just like a
+    # failure: otherwise the release ships without that platform's installers. Re-run the failed jobs
+    # (`gh run rerun <id> --failed`) to finish the release once runners are available.
     if: |
       always() &&
       !cancelled() &&
       needs.changes.outputs.deploy == 'true' &&
       needs.changes.result == 'success' &&
-      needs.test-core.result != 'failure' &&
-      needs.test-tools.result != 'failure' &&
-      needs.test-ui.result != 'failure' &&
-      needs.test-ui-e2e.result != 'failure' &&
-      needs.test-site.result != 'failure' &&
-      needs.build-core.result != 'failure' &&
-      needs.build-tools.result != 'failure' &&
-      needs.build-ui-web.result != 'failure' &&
-      needs.build-ui-desktop.result != 'failure' &&
-      needs.build-ui-android.result != 'failure' &&
-      needs.build-site.result != 'failure' &&
+      needs.test-core.result != 'failure' && needs.test-core.result != 'cancelled' &&
+      needs.test-tools.result != 'failure' && needs.test-tools.result != 'cancelled' &&
+      needs.test-ui.result != 'failure' && needs.test-ui.result != 'cancelled' &&
+      needs.test-ui-e2e.result != 'failure' && needs.test-ui-e2e.result != 'cancelled' &&
+      needs.test-site.result != 'failure' && needs.test-site.result != 'cancelled' &&
+      needs.build-core.result != 'failure' && needs.build-core.result != 'cancelled' &&
+      needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' &&
+      needs.build-ui-web.result != 'failure' && needs.build-ui-web.result != 'cancelled' &&
+      needs.build-ui-desktop.result != 'failure' && needs.build-ui-desktop.result != 'cancelled' &&
+      needs.build-ui-android.result != 'failure' && needs.build-ui-android.result != 'cancelled' &&
+      needs.build-site.result != 'failure' && needs.build-site.result != 'cancelled' &&
       (
         needs.build-core.result == 'success' ||
         needs.build-tools.result == 'success' ||
@@ -1315,6 +1460,63 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify all platform release artifacts are complete before publishing
+        if: needs.changes.outputs.is_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # GitHub Actions matrix jobs with `fail-fast: false` can still allow `publish-release` to
+          # run when one platform leg (e.g. macOS runner acquisition timeout) was cancelled while
+          # sibling legs succeeded. Hard-gate on every required platform binary BEFORE cutting tags
+          # or publishing releases so clients never see a partial release missing their architecture.
+          missing=()
+          require_file() {
+            local label="$1"
+            local glob_pat="$2"
+            if ! compgen -G "${glob_pat}" >/dev/null; then
+              missing+=("${label} (${glob_pat})")
+            fi
+          }
+
+          # Core daemon, PTY sidecar & CLI binaries (all 4 platforms)
+          require_file "core linux-x86_64 daemon"   "artifacts-raw/core-linux-x86_64/metrodeck-daemon-linux-x86_64"
+          require_file "core linux-aarch64 daemon"  "artifacts-raw/core-linux-aarch64/metrodeck-daemon-linux-aarch64"
+          require_file "core darwin-aarch64 daemon" "artifacts-raw/core-darwin-aarch64/metrodeck-daemon-darwin-aarch64"
+          require_file "core windows-x86_64 daemon" "artifacts-raw/core-windows-x86_64/metrodeck-daemon-windows-x86_64.exe"
+          require_file "core linux-x86_64 pty"      "artifacts-raw/core-linux-x86_64/metrodeck-pty-linux-x86_64"
+          require_file "core linux-aarch64 pty"     "artifacts-raw/core-linux-aarch64/metrodeck-pty-linux-aarch64"
+          require_file "core darwin-aarch64 pty"    "artifacts-raw/core-darwin-aarch64/metrodeck-pty-darwin-aarch64"
+          require_file "core windows-x86_64 pty"    "artifacts-raw/core-windows-x86_64/metrodeck-pty-windows-x86_64.exe"
+          require_file "core linux-x86_64 cli"      "artifacts-raw/core-linux-x86_64/metrodeck-linux-x86_64"
+          require_file "core linux-aarch64 cli"     "artifacts-raw/core-linux-aarch64/metrodeck-linux-aarch64"
+          require_file "core darwin-aarch64 cli"    "artifacts-raw/core-darwin-aarch64/metrodeck-darwin-aarch64"
+          require_file "core windows-x86_64 cli"    "artifacts-raw/core-windows-x86_64/metrodeck-windows-x86_64.exe"
+
+          # Desktop, Android, and Web UI bundles
+          require_file "ui web bundle"              "artifacts-raw/ui-web/metrodeck-ui-web.tar.gz"
+          require_file "ui desktop linux-x86_64"    "artifacts-raw/ui-desktop-linux-x86_64/*.AppImage"
+          require_file "ui desktop darwin-aarch64"  "artifacts-raw/ui-desktop-darwin-aarch64/*.dmg"
+          require_file "ui desktop windows-x86_64"  "artifacts-raw/ui-desktop-windows-x86_64/*-setup.exe"
+          require_file "ui android arm64 apk"       "artifacts-raw/ui-android/*.apk"
+
+          # Companion tools bundles (all 4 platforms)
+          require_file "tools linux-x86_64"         "artifacts-raw/tools-linux-x86_64/metrodeck-tools-linux-x86_64.tar.gz"
+          require_file "tools linux-aarch64"        "artifacts-raw/tools-linux-aarch64/metrodeck-tools-linux-aarch64.tar.gz"
+          require_file "tools darwin-aarch64"       "artifacts-raw/tools-darwin-aarch64/metrodeck-tools-darwin-aarch64.tar.gz"
+          require_file "tools windows-x86_64"       "artifacts-raw/tools-windows-x86_64/metrodeck-tools-windows-x86_64.zip"
+
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Refusing to publish incomplete release ${TAG} — missing ${#missing[@]} required platform artifact(s):"
+            for item in "${missing[@]}"; do
+              echo "  - ${item}"
+            done
+            echo "Re-run the failed/cancelled platform build jobs (gh run rerun ${GITHUB_RUN_ID} --failed) so all platforms publish together."
+            exit 1
+          fi
+          echo "All required platform release artifacts verified for ${TAG} (Linux x86_64/arm64, macOS arm64, Windows x64, Android arm64, Web, Tools)."
 
       - name: Cut & push release tag (if releasing from main)
         if: "!startsWith(github.ref, 'refs/tags/v')"
@@ -1463,19 +1665,20 @@ jobs:
               else ""
           )
 
-          # 1. Core Server & CLI (vX.Y.Z)
+          # 1. Core Server, PTY Sidecar & CLI (vX.Y.Z)
           if "core" in built_groups:
               c_files = {p.name for p in built_groups["core"]}
               rows = []
-              for label, d_name, cli_name in [
-                  ("Linux (x86_64)", "metrodeck-daemon-linux-x86_64", "metrodeck-linux-x86_64"),
-                  ("Linux (ARM64)", "metrodeck-daemon-linux-aarch64", "metrodeck-linux-aarch64"),
-                  ("macOS (Apple Silicon)", "metrodeck-daemon-darwin-aarch64", "metrodeck-darwin-aarch64"),
-                  ("Windows (x64)", "metrodeck-daemon-windows-x86_64.exe", "metrodeck-windows-x86_64.exe"),
+              for label, d_name, pty_name, cli_name in [
+                  ("Linux (x86_64)", "metrodeck-daemon-linux-x86_64", "metrodeck-pty-linux-x86_64", "metrodeck-linux-x86_64"),
+                  ("Linux (ARM64)", "metrodeck-daemon-linux-aarch64", "metrodeck-pty-linux-aarch64", "metrodeck-linux-aarch64"),
+                  ("macOS (Apple Silicon)", "metrodeck-daemon-darwin-aarch64", "metrodeck-pty-darwin-aarch64", "metrodeck-darwin-aarch64"),
+                  ("Windows (x64)", "metrodeck-daemon-windows-x86_64.exe", "metrodeck-pty-windows-x86_64.exe", "metrodeck-windows-x86_64.exe"),
               ]:
                   d_cell = link(tag, d_name) if d_name in c_files else "—"
+                  pty_cell = link(tag, pty_name) if pty_name in c_files else "—"
                   cli_cell = link(tag, cli_name) if cli_name in c_files else "—"
-                  rows.append(f"| {label} | {d_cell} | {cli_cell} |")
+                  rows.append(f"| {label} | {d_cell} | {pty_cell} | {cli_cell} |")
               rows_md = "\n".join(rows)
               notes = whats_changed_block + textwrap.dedent(f"""\
                 ### Looking for another MetroDeck download?
@@ -1485,10 +1688,10 @@ jobs:
 
                 ---
 
-                ### Core Control Plane (`metrodeck-daemon`) & CLI (`metrodeck`)
+                ### Core Control Plane (`metrodeck-daemon`), PTY Sidecar (`metrodeck-pty`) & CLI (`metrodeck`)
 
-                | Platform | Daemon | CLI |
-                |---|---|---|
+                | Platform | Daemon | PTY Sidecar | CLI |
+                |---|---|---|---|
                 """).rstrip("\n") + "\n" + rows_md + "\n\n" + (
                   f"Checksums are in [`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt) "
                   f"and updater metadata in [`releases.json`](https://github.com/{repo}/releases/download/{tag}/releases.json).\n"

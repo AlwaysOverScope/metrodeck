@@ -79,6 +79,8 @@ export interface AutoCollabElectionResult {
   candidateId?: string;
   /** Which network the hub is reached over, from Core's route ranking (e.g. "Tailscale"). */
   routeLabel?: string;
+  /** Whether the elected route is safe for transmitting OIDC/pairing credentials (HTTPS, loopback, or WireGuard mesh). */
+  credentialSafe?: boolean;
 }
 
 /** Core's verdict on one route (`POST /api/v1/network/rank`). */
@@ -94,9 +96,59 @@ function normalizeRouteKey(url: string): string {
 }
 
 /**
- * Re-orders each candidate's URLs by Core's ranking (HTTPS, connected mesh VPN, ..., plaintext
- * LAN last), so the app never keeps its own copy of the networking rules. URLs Core didn't rank
- * keep their place after the ranked ones. Pure for testing.
+ * Returns `true` when `rawUrl` is safe for transmitting credentials without risking LAN sniffing:
+ * HTTPS (excluding cloud metadata), loopback HTTP, or WireGuard-encrypted mesh HTTP (Tailscale / NetBird).
+ * Plaintext RFC1918 LAN (`http://192.168.*`, `http://10.*`, `http://172.16-31.*`) returns `false`.
+ */
+export function isCredentialSafeCollabUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.username || u.password) return false;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (
+      !h ||
+      h === '169.254.169.254' ||
+      h === '100.100.100.200' ||
+      h === 'fd00:ec2::254' ||
+      h === 'metadata.google.internal' ||
+      h === 'metadata.goog'
+    ) {
+      return false;
+    }
+    if (u.protocol === 'https:') return true;
+    if (u.protocol !== 'http:') return false;
+    if (h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1') {
+      return true;
+    }
+    if (
+      h.endsWith('.ts.net') ||
+      h.endsWith('.netbird.cloud') ||
+      h.endsWith('.netbird.selfhosted') ||
+      h.startsWith('fd7a:115c:a1e0:')
+    ) {
+      return true;
+    }
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (v4) {
+      const a = Number(v4[1]);
+      const b = Number(v4[2]);
+      const c = Number(v4[3]);
+      const d = Number(v4[4]);
+      if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        if (a === 127) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Re-orders each candidate's URLs by Core's ranking (credential-safe routes strictly ahead of
+ * non-credential-safe plaintext LAN routes, then by Core rank), so the app never lets plaintext
+ * LAN outrank encrypted HTTPS or mesh VPN routes. Pure for testing.
  */
 export function applyCoreRouteRanking(
   candidates: AutoCollabCandidate[],
@@ -105,7 +157,12 @@ export function applyCoreRouteRanking(
   const byUrl = new Map(ranked.map((r) => [normalizeRouteKey(r.url), r]));
   return candidates.map((c) => {
     const order = c.urls.map((url, idx) => ({ url, idx, r: byUrl.get(normalizeRouteKey(url)) }));
-    order.sort((a, b) => (a.r?.rank ?? 99) - (b.r?.rank ?? 99) || a.idx - b.idx);
+    order.sort((a, b) => {
+      const aSafe = a.r ? (a.r.credential_safe ? 0 : 1) : isCredentialSafeCollabUrl(a.url) ? 0 : 1;
+      const bSafe = b.r ? (b.r.credential_safe ? 0 : 1) : isCredentialSafeCollabUrl(b.url) ? 0 : 1;
+      if (aSafe !== bSafe) return aSafe - bSafe;
+      return (a.r?.rank ?? 99) - (b.r?.rank ?? 99) || a.idx - b.idx;
+    });
     return { ...c, urls: order.map((o) => o.url) };
   });
 }
@@ -407,14 +464,19 @@ async function raceProbeDaemonUrls(
   });
 }
 
-function classifyCollabCandidateKind(url: string): 'tailscale' | 'netbird' | 'public' | 'lan' {
+export function classifyCollabCandidateKind(url: string): 'tailscale' | 'netbird' | 'public' | 'lan' {
   try {
     const u = new URL(url);
-    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (h.endsWith('.netbird.cloud') || h.endsWith('.netbird.selfhosted') || h.includes('.netbird.')) {
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (h.endsWith('.netbird.cloud') || h.endsWith('.netbird.selfhosted')) {
       return 'netbird';
     }
-    if (h.endsWith('.ts.net') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) {
+    if (
+      h.endsWith('.ts.net') ||
+      (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(h) &&
+        h !== '100.100.100.200') ||
+      h.startsWith('fd7a:115c:a1e0:')
+    ) {
       return 'tailscale';
     }
     if (u.protocol === 'https:') return 'public';
@@ -469,10 +531,16 @@ export async function electAutoCollabHub(opts: {
     ranked = (all.length ? await opts.rankRoutes(all).catch(() => null) : null) ?? [];
     if (ranked.length) candidates = applyCoreRouteRanking(candidates, ranked);
   }
-  const routeLabelFor = (url: string) =>
-    ranked.find((r) => normalizeRouteKey(r.url) === normalizeRouteKey(url))?.label;
+  const rankedByUrl = new Map(ranked.map((r) => [normalizeRouteKey(r.url), r]));
+  const routeLabelFor = (url: string) => rankedByUrl.get(normalizeRouteKey(url))?.label;
+  const isRouteCredentialSafe = (url: string): boolean => {
+    const r = rankedByUrl.get(normalizeRouteKey(url));
+    if (r) return Boolean(r.credential_safe);
+    return isCredentialSafeCollabUrl(url);
+  };
 
   const raceUrls = async (urls: string[]): Promise<string | null> => {
+    if (urls.length === 0) return null;
     if (opts.raceCandidateUrls) {
       return opts.raceCandidateUrls(urls).catch(() => null);
     }
@@ -484,7 +552,11 @@ export async function electAutoCollabHub(opts: {
       url,
       priority: idx + 1,
     }));
-    const race = await raceInfraEndpoints(epCands, undefined, 1500, { fastFailover: true });
+    const hasEncrypted = epCands.some((c) => c.kind !== 'lan');
+    const race = await raceInfraEndpoints(epCands, undefined, 1500, {
+      preferTailscale: hasEncrypted,
+      fastFailover: !hasEncrypted,
+    });
     return race.reachable && race.isDaemon ? race.url : null;
   };
 
@@ -497,12 +569,30 @@ export async function electAutoCollabHub(opts: {
         isRemotePeer: false,
         infraId: cand.infraId,
         candidateId: cand.id,
+        credentialSafe: true,
       };
     }
 
-    // Early-exit race across candidate URLs (1500ms cap via raceInfraEndpoints) instead of
-    // blocking on Promise.all waiting for dead bridge/offline URLs to time out.
-    const winnerUrl = await raceUrls(cand.urls);
+    // Never allow a plaintext LAN (`credential_safe === false`) route to abort or outrace an
+    // encrypted HTTPS/Tailscale/NetBird route: probe credential-safe routes in an isolated Phase 1
+    // before ever considering plaintext LAN fallback.
+    const shouldSplitBySafety =
+      ranked.length > 0 || (cand.urls.length > 1 && isCredentialSafeCollabUrl(cand.urls[0]));
+
+    let winnerUrl: string | null = null;
+    if (shouldSplitBySafety) {
+      const safeUrls = cand.urls.filter((u) => isRouteCredentialSafe(u));
+      const unsafeUrls = cand.urls.filter((u) => !isRouteCredentialSafe(u));
+      if (safeUrls.length > 0) {
+        winnerUrl = await raceUrls(safeUrls);
+      }
+      if (!winnerUrl && unsafeUrls.length > 0) {
+        winnerUrl = await raceUrls(unsafeUrls);
+      }
+    } else {
+      winnerUrl = await raceUrls(cand.urls);
+    }
+
     if (winnerUrl) {
       return {
         source: 'auto_peer',
@@ -513,6 +603,7 @@ export async function electAutoCollabHub(opts: {
         authMode: cand.authMode,
         candidateId: cand.id,
         routeLabel: routeLabelFor(winnerUrl),
+        credentialSafe: isRouteCredentialSafe(winnerUrl),
       };
     }
   }

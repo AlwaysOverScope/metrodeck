@@ -76,7 +76,11 @@ import {
   browserScrollWorkTiming,
   createScrollWorkScheduler,
 } from '@/utils/scrollWorkScheduler';
-import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
+import {
+  backgroundPillCompactLabel,
+  backgroundPillLabel,
+  splitBackgroundActivity,
+} from '@/utils/backgroundActivity';
 import { sendProgress } from '@/utils/sendProgress';
 import {
   computeProgressRingMetrics,
@@ -85,6 +89,13 @@ import {
   type AttachmentUploadResult,
   type AttachmentUploadStatus,
 } from '@/utils/attachmentUpload';
+import {
+  RESUME_IMPORTANT_AWAY_MS,
+  evaluateSessionSyncIndicator,
+  mergeSessionSyncReason,
+  shouldSkipRedundantTranscriptFetch,
+  type SessionSyncReason,
+} from '@/utils/sessionSyncIndicator';
 import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
@@ -167,6 +178,8 @@ import {
   shouldKeepPendingPrompt,
 } from '@/utils/pendingPromptLifecycle';
 import {
+  formatSubwaySyncError,
+  formatTranscriptFetchError,
   transcriptLoadLabel,
   transcriptLoadState,
   transcriptShowsSkeleton,
@@ -179,14 +192,8 @@ import {
   nextUnchangedStreak,
   shouldFetchBackgroundNow,
 } from '@/utils/backgroundPoll';
-import {
-  canStartRecall,
-  clampRecallCursor,
-  DRAFT_CURSOR,
-  moveRecallCursor,
-  queueIndexForCursor,
-  recallPositionLabel,
-} from '@/utils/queueRecall';
+import { canStartRecall } from '@/utils/queueRecall';
+import { useQueuedPromptEdit } from '@/composables/useQueuedPromptEdit';
 import { indexLatestAgentOutputs, latestOutputForSession } from '@/utils/agentOutputIndex';
 import {
   anchoredScrollTop,
@@ -470,23 +477,33 @@ function ctxSetAsDefaultSession() {
   );
 }
 
+const inFlightInterruptByAgent = new Map<string, Promise<void>>();
+
 async function interruptActiveSession(targetEntityId?: string) {
   const entityId = targetEntityId ?? activeSession.value?.entityId;
   if (!entityId || interrupting.value) return;
   interrupting.value = true;
-  try {
-    if (localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      if (localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      await app.interruptAgent(entityId);
+      if (activeSession.value?.entityId === entityId) {
+        void fetchLiveTranscript(entityId, false);
+      }
+    } catch (err) {
+      app.addToast('danger', 'Interrupt failed', String(err));
+    } finally {
+      interrupting.value = false;
+      if (inFlightInterruptByAgent.get(entityId) === run) {
+        inFlightInterruptByAgent.delete(entityId);
+      }
     }
-    await app.interruptAgent(entityId);
-    if (activeSession.value?.entityId === entityId) {
-      void fetchLiveTranscript(entityId, false);
-    }
-  } catch (err) {
-    app.addToast('danger', 'Interrupt failed', String(err));
-  } finally {
-    interrupting.value = false;
-  }
+  })();
+  inFlightInterruptByAgent.set(entityId, run);
+  await run;
 }
 
 async function ctxForkSession() {
@@ -501,6 +518,43 @@ async function ctxForkSession() {
     app.addToast('danger', 'Fork failed', String(err));
   } finally {
     ctxBusyFork.value = false;
+  }
+}
+
+const ctxBusyMcpReconnect = ref(false);
+
+async function ctxReconnectSessionMcp() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyMcpReconnect.value) return;
+  ctxBusyMcpReconnect.value = true;
+  try {
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(s.entityId)}/mcp/reconnect`,
+      { method: 'POST', body: '{}' },
+      true,
+      60_000
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `MCP reconnect failed (${resp.status})`);
+    }
+    closeSessionContextMenu();
+    app.addToast(
+      'success',
+      'MCP reconnected',
+      `${s.label} (${data?.transport || 'session'}) refreshed with latest MetroDeck tools`
+    );
+    if (activeSession.value?.entityId === s.entityId) {
+      void fetchLiveTranscript(s.entityId, false, false, 'reconnect');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'MCP reconnect failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    ctxBusyMcpReconnect.value = false;
   }
 }
 
@@ -880,7 +934,7 @@ const activeSecurityConversionNote = computed<string | null>(() => {
   if (spec?.transport === 'acp') {
     return 'Applies on this session’s next turn — the conversation is preserved.';
   }
-  return 'This tmux session keeps its launch-time permissions until it is restarted.';
+  return 'This terminal session keeps its launch-time permissions until it is restarted.';
 });
 
 async function submitSecurityChange() {
@@ -900,7 +954,7 @@ async function submitSecurityChange() {
       app.addToast(
         'warning',
         `${s.label} is now ${next.title}`,
-        'This tmux session keeps its current permissions until it is restarted.'
+        'This terminal session keeps its current permissions until it is restarted.'
       );
     }
   } catch (err) {
@@ -929,11 +983,28 @@ const activeSessionModelRuntime = computed<ModelRuntimeKey | null>(() => {
   return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
 });
 
+/** Model the active session's newest assistant reply reports (the version actually running). */
+const activeSessionReportedModel = computed<string | null>(() => {
+  const id = activeSession.value?.entityId;
+  const msgs = id ? transcriptCache[id]?.messages : undefined;
+  if (!msgs) return null;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === 'assistant' && m.model?.trim()) return m.model.trim();
+  }
+  return null;
+});
+
 const activeSessionModelBadge = computed<string>(() => {
   const s = activeSession.value;
   if (!s?.entityId) return 'Default';
   const spec = app.agents.find((a) => a.entity_id === s.entityId);
-  return formatSessionModelBadge(spec?.runtime ?? s.runtime, spec?.model, spec?.effort);
+  return formatSessionModelBadge(
+    spec?.runtime ?? s.runtime,
+    spec?.model,
+    spec?.effort,
+    activeSessionReportedModel.value
+  );
 });
 
 const modelModalRuntime = computed<ModelRuntimeKey | null>(() => {
@@ -1008,7 +1079,7 @@ async function submitModelChange(restartTmux = false) {
       app.addToast(
         'success',
         `${s.label} restarted with ${label}`,
-        'Tmux session relaunched with the updated model and resumed your conversation.'
+        'Terminal session relaunched with the updated model and resumed your conversation.'
       );
     } else if (res.appliedLive) {
       app.addToast('success', `${s.label} switched to ${label}`, 'Applied live on the running ACP session.');
@@ -1018,7 +1089,7 @@ async function submitModelChange(restartTmux = false) {
       app.addToast(
         'info',
         `${s.label} saved as ${label}`,
-        'This tmux session keeps its current model until restarted.'
+        'This terminal session keeps its current model until restarted.'
       );
     }
   } catch (err) {
@@ -1513,7 +1584,10 @@ function scheduleComposerResize() {
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  const changed = resizeTextareaToContent(
+    el,
+    isRecalling.value ? Math.round(window.innerHeight * 0.5) : COMPOSER_MAX_HEIGHT_PX
+  );
   if (settings.collabEnabled && collabComposerCursorPeers.value.length > 0) {
     composerCursorLayoutTick.value += 1;
   }
@@ -1597,6 +1671,11 @@ function focusComposerInput() {
     const len = el.value.length;
     el.setSelectionRange(len, len);
   });
+}
+
+/** Clicking a control that then disappears drops focus on the page, where typing hits hotkeys. */
+function returnFocusToComposer() {
+  if (document.activeElement !== composerEl.value) focusComposerInput();
 }
 
 function onComposerFocus() {
@@ -1902,37 +1981,40 @@ function onComposerKeydown(e: KeyboardEvent) {
   const el = composerEl.value;
   const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 
-  if (e.key === 'ArrowUp' && plainKey && el) {
-    const starting = !isRecalling.value;
-    if (
-      !starting ||
-      canStartRecall({
-        value: el.value,
-        selectionStart: el.selectionStart ?? 0,
-        selectionEnd: el.selectionEnd ?? 0,
-        queueLength: recallQueue.value.length,
-      })
-    ) {
-      e.preventDefault();
-      stepQueueRecall('older');
-      return;
-    }
+  // Only from the first line (Up) or last line (Down), so the arrows still move the caret inside a
+  // long message.
+  if (
+    e.key === 'ArrowUp' &&
+    plainKey &&
+    el &&
+    canStartRecall({
+      value: el.value,
+      selectionStart: el.selectionStart ?? 0,
+      selectionEnd: el.selectionEnd ?? 0,
+      queueLength: activeQueuedPrompts.value.length,
+    }) &&
+    queueEdit.step('older')
+  ) {
+    e.preventDefault();
+    return;
   }
 
-  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
-    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
-    const afterCaret = el.value.slice(el.selectionEnd ?? 0);
-    if (!afterCaret.includes('\n')) {
-      e.preventDefault();
-      stepQueueRecall('newer');
-      return;
-    }
+  if (
+    e.key === 'ArrowDown' &&
+    plainKey &&
+    el &&
+    isRecalling.value &&
+    !el.value.slice(el.selectionEnd ?? 0).includes('\n') &&
+    queueEdit.step('newer')
+  ) {
+    e.preventDefault();
+    return;
   }
 
   if (e.key === 'Escape' && isRecalling.value) {
     e.preventDefault();
     e.stopPropagation();
-    exitQueueRecall(true);
+    queueEdit.cancel();
     return;
   }
 
@@ -1940,13 +2022,12 @@ function onComposerKeydown(e: KeyboardEvent) {
     e.preventDefault();
     // Mid-recall there is no new message to jump the queue with; save the edit instead.
     if (isRecalling.value) {
-      void saveQueueRecallEdit();
+      void queueEdit.save();
       return;
     }
     // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
-    // empty composer that is the prompt just queued, which is otherwise only reachable by opening
-    // the tray and finding it: pressing Enter on a busy session empties the composer, and the
-    // "Send now" button beside it disappears along with the text that justified showing it.
+    // empty composer that is the first (FIFO head) queued prompt, so pressing Ctrl+Enter drains
+    // queued messages in order without opening the tray.
     const target = resolveSendNowTarget({
       composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
       isRecalling: isRecalling.value,
@@ -1969,7 +2050,7 @@ function onComposerKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     if (isRecalling.value) {
-      void saveQueueRecallEdit();
+      void queueEdit.save();
       return;
     }
     void sendPrompt(false);
@@ -2507,7 +2588,7 @@ async function toggleActiveSessionTransport() {
     if (next === 'acp') {
       workMode.value = 'chat';
     }
-    void fetchLiveTranscript(spec.entity_id, false);
+    void fetchLiveTranscript(spec.entity_id, false, false, 'reconnect');
   } catch (err) {
     app.addToast(
       'danger',
@@ -2559,7 +2640,7 @@ async function recoverDegradedSession() {
     const ag = app.agents.find((a) => a.entity_id === aid);
     if (ag) ag.status = 'idle';
     app.addToast('success', 'Session recovered', activeSession.value?.label || aid);
-    void fetchLiveTranscript(aid, false);
+    void fetchLiveTranscript(aid, false, false, 'reconnect');
   } catch (err) {
     app.addToast('danger', 'Recovery failed', err instanceof Error ? err.message : String(err));
   } finally {
@@ -3546,12 +3627,47 @@ watch(
 
 
 let activeTranscriptFetchAgentId: string | null = null;
-let pendingTranscriptRefresh: { agentId: string; forceScroll: boolean } | null = null;
+let pendingTranscriptRefresh: {
+  agentId: string;
+  forceScroll: boolean;
+  reason: SessionSyncReason;
+} | null = null;
+const activeTranscriptSyncByAgent = reactive<
+  Record<string, { startedAt: number; reason: SessionSyncReason }>
+>({});
+const lastFullTranscriptFetchedAtByAgent = new Map<string, number>();
+let lastWorkAwayAt = 0;
+
+function shouldSkipFreshTranscriptSync(
+  agentId: string,
+  reason: SessionSyncReason,
+  forceScroll = false,
+  awayMs = 0
+): boolean {
+  const cached = transcriptCache[agentId];
+  const ag =
+    app.agents.find((a) => a.entity_id === agentId) ??
+    app.clawtreeSessions.find((c) => c.entity_id === agentId);
+  return shouldSkipRedundantTranscriptFetch({
+    reason,
+    nowMs: Date.now(),
+    lastFullFetchedAtMs: lastFullTranscriptFetchedAtByAgent.get(agentId) ?? null,
+    hasFullCache: Boolean(cached && !cached.partial),
+    hasError: Boolean(transcriptErrorByAgent[agentId]),
+    forceScroll,
+    liveSseHealthy: app.syncState === 'live_sse' && app.syncTransportMode === 'sse',
+    sessionStatus: ag?.status,
+    hasActiveGoal: activeGoalByAgent[agentId]?.status === 'active',
+    isFinalizing: activeSession.value?.entityId === agentId && isFinalizingResponse.value,
+    awayMs,
+  });
+}
 
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
-  prefetchOnly = false
+  prefetchOnly = false,
+  reason: SessionSyncReason = 'background'
 ) {
   if (!agentId) return;
   const fetchStartedAt = Date.now();
@@ -3573,17 +3689,29 @@ async function fetchLiveTranscript(
     // aborting on every back-to-back SSE event (`agent.transcript_updated` + `agent.status_changed`)
     // starved Chat whenever a fetch took >50ms. Only abort when switching to a different session.
     if (activeTranscriptFetchAgentId === agentId) {
+      const currentSync = activeTranscriptSyncByAgent[agentId];
+      if (currentSync) {
+        currentSync.reason = mergeSessionSyncReason(currentSync.reason, reason);
+      }
       pendingTranscriptRefresh = {
         agentId,
         forceScroll:
           Boolean(
             pendingTranscriptRefresh?.agentId === agentId && pendingTranscriptRefresh.forceScroll
           ) || forceScroll,
+        reason: mergeSessionSyncReason(
+          pendingTranscriptRefresh?.agentId === agentId ? pendingTranscriptRefresh.reason : null,
+          reason
+        ),
       };
       return;
     }
+    if (activeTranscriptFetchAgentId && activeTranscriptFetchAgentId !== agentId) {
+      delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
+    }
     fetchToken = ++nextFetchToken;
     activeFetchTokenByAgent.set(agentId, fetchToken);
+    activeTranscriptSyncByAgent[agentId] = { startedAt: fetchStartedAt, reason };
     if (!transcriptCache[agentId]) {
       setTranscriptLoading(agentId, true);
     }
@@ -3612,8 +3740,8 @@ async function fetchLiveTranscript(
       app.setAgentActivity(agentId, null);
     }
     if (data.interactive_prompt !== undefined) {
-      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
       if (data.interactive_prompt) {
+        updateLiveInteractivePrompt(agentId, data.interactive_prompt);
         const liveAgPrompt = app.agents.find((a) => a.entity_id === agentId);
         if (liveAgPrompt && liveAgPrompt.status !== 'needs_input') {
           liveAgPrompt.status = 'needs_input';
@@ -3622,8 +3750,12 @@ async function fetchLiveTranscript(
         if (liveCtPrompt && liveCtPrompt.status !== 'needs_input') {
           liveCtPrompt.status = 'needs_input';
         }
+      } else if (!prefetchOnly) {
+        // Sidebar prefetches (`limit=10`) skip tmux pane capture and always return
+        // `interactive_prompt: null`; never let a prefetch clear an active live prompt.
+        updateLiveInteractivePrompt(agentId, null);
       }
-    } else if (data.status && data.status !== 'needs_input') {
+    } else if (!prefetchOnly && data.status && data.status !== 'needs_input') {
       updateLiveInteractivePrompt(agentId, null);
     }
     // Only apply `/transcript` queue snapshot if no newer SSE `agent.queue_updated`, ack, or
@@ -3781,6 +3913,9 @@ async function fetchLiveTranscript(
     }
     delete transcriptErrorByAgent[agentId];
     markTranscriptFetched(agentId);
+    if (!prefetchOnly) {
+      lastFullTranscriptFetchedAtByAgent.set(agentId, Date.now());
+    }
     pruneLocalPendingForAgent(agentId, nextMsgs);
 
     // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
@@ -3851,8 +3986,7 @@ async function fetchLiveTranscript(
     // NEVER call markTranscriptFetched(agentId) inside catch: an empty-cache failure must
     // surface an honest error + Retry button instead of a blank Welcome screen or stuck skeleton!
     if (!signal?.aborted && !prefetchOnly) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      transcriptErrorByAgent[agentId] = msg.trim() || 'Could not load session messages.';
+      transcriptErrorByAgent[agentId] = formatTranscriptFetchError(err);
     }
   } finally {
     if (prefetchOnly) {
@@ -3861,6 +3995,7 @@ async function fetchLiveTranscript(
       if (activeTranscriptFetchAgentId === agentId) {
         activeTranscriptFetchAgentId = null;
       }
+      delete activeTranscriptSyncByAgent[agentId];
       setTranscriptLoading(agentId, false);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
@@ -3878,7 +4013,7 @@ async function fetchLiveTranscript(
           activeSession.value?.entityId === agentId &&
           !isClientOffline()
         ) {
-          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false);
+          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false, queued.reason);
         }
       }
     }
@@ -4205,6 +4340,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           isSyncing: isSyncingForTray,
           nowMs: nowTrayMs,
           isStranded: stranded,
+          hasLocalPendingBubble: false,
         })
       ) {
         visibleTrayOfflinePrompts.push({ prompt: pText });
@@ -5087,7 +5223,9 @@ watch(
       // Fetch lightweight queue immediately in parallel (~15ms) so queued prompts appear
       // right away after reload/switch without waiting for full remote transcript parsing.
       void app.loadAgentQueue(entityId);
-      void fetchLiveTranscript(entityId, false);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'switch', false)) {
+        void fetchLiveTranscript(entityId, false, false, 'switch');
+      }
     }
   },
   { immediate: true }
@@ -5176,8 +5314,134 @@ function retryActiveTranscript() {
   const id = activeSession.value?.entityId;
   if (!id) return;
   delete transcriptErrorByAgent[id];
-  void fetchLiveTranscript(id, false);
+  void fetchLiveTranscript(id, false, false, 'manual');
 }
+
+const sessionSyncIndicator = ref<{
+  visible: boolean;
+  label: 'Syncing…' | 'Reconnecting…';
+  tone: 'syncing' | 'reconnecting';
+  tooltip: string;
+}>({
+  visible: false,
+  label: 'Syncing…',
+  tone: 'syncing',
+  tooltip: '',
+});
+let syncIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+let syncIndicatorVisibleSince: number | null = null;
+let syncIndicatorLastReason: SessionSyncReason | null = null;
+let syncIndicatorLastTone: 'syncing' | 'reconnecting' | null = null;
+let syncIndicatorAgentId: string | null = null;
+let reconnectingSinceMs: number | null = null;
+const lastBgSyncHiddenAtByAgent = new Map<string, number>();
+
+function clearSyncIndicatorTimer() {
+  if (syncIndicatorTimer) {
+    clearTimeout(syncIndicatorTimer);
+    syncIndicatorTimer = null;
+  }
+}
+
+function resetSyncIndicatorState() {
+  clearSyncIndicatorTimer();
+  syncIndicatorVisibleSince = null;
+  syncIndicatorLastReason = null;
+  syncIndicatorLastTone = null;
+  sessionSyncIndicator.value = {
+    visible: false,
+    label: 'Syncing…',
+    tone: 'syncing',
+    tooltip: '',
+  };
+}
+
+function recomputeSessionSyncIndicator() {
+  clearSyncIndicatorTimer();
+  const agentId = workMode.value === 'chat' ? activeSession.value?.entityId ?? null : null;
+  const nowMs = Date.now();
+
+  if (agentId !== syncIndicatorAgentId) {
+    syncIndicatorAgentId = agentId;
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  const isGlobalReconnecting =
+    app.syncState === 'reconnecting' || app.syncState === 'ambiguous_retry';
+  if (isGlobalReconnecting) {
+    if (reconnectingSinceMs === null) reconnectingSinceMs = nowMs;
+  } else {
+    reconnectingSinceMs = null;
+  }
+
+  const inFlight = agentId ? activeTranscriptSyncByAgent[agentId] ?? null : null;
+  const view = evaluateSessionSyncIndicator({
+    agentId,
+    showsSkeleton: isSessionTranscriptLoading.value,
+    clientOffline: isClientOffline(),
+    syncState: app.syncState,
+    hasContent: feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+    inFlightStartedAt: inFlight?.startedAt ?? null,
+    inFlightReason: inFlight?.reason ?? null,
+    reconnectingSince: reconnectingSinceMs,
+    visibleSince: syncIndicatorVisibleSince,
+    lastVisibleReason: syncIndicatorLastReason,
+    lastVisibleTone: syncIndicatorLastTone,
+    lastBackgroundHiddenAt: agentId ? lastBgSyncHiddenAtByAgent.get(agentId) ?? null : null,
+    nowMs,
+  });
+
+  if (view.visible) {
+    if (syncIndicatorVisibleSince === null) {
+      syncIndicatorVisibleSince = nowMs;
+    }
+    syncIndicatorLastReason = inFlight?.reason ?? (isGlobalReconnecting ? 'reconnect' : syncIndicatorLastReason);
+    syncIndicatorLastTone = view.tone;
+  } else if (syncIndicatorVisibleSince !== null) {
+    if (agentId && syncIndicatorLastReason === 'background') {
+      lastBgSyncHiddenAtByAgent.set(agentId, nowMs);
+    }
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  sessionSyncIndicator.value = {
+    visible: view.visible,
+    label: view.label,
+    tone: view.tone,
+    tooltip: view.tooltip,
+  };
+
+  if (view.nextCheckInMs !== null) {
+    syncIndicatorTimer = setTimeout(() => {
+      syncIndicatorTimer = null;
+      recomputeSessionSyncIndicator();
+    }, view.nextCheckInMs);
+  }
+}
+
+watch(
+  [
+    () => activeSession.value?.entityId,
+    workMode,
+    () => {
+      const id = activeSession.value?.entityId;
+      const entry = id ? activeTranscriptSyncByAgent[id] : undefined;
+      return entry ? `${entry.startedAt}:${entry.reason}` : '';
+    },
+    isSessionTranscriptLoading,
+    () => settings.simulatedOffline,
+    () => app.syncState,
+    () => feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+  ],
+  () => {
+    recomputeSessionSyncIndicator();
+  },
+  { immediate: true }
+);
 
 const isWorkspaceHydrating = computed(
   () =>
@@ -5198,7 +5462,7 @@ watch(
       (nextSync === 'live_sse' || nextSync === 'syncing') &&
       (prevSync === 'offline' || prevSync === 'reconnecting' || prevSync === 'ambiguous_retry')
     ) {
-      void fetchLiveTranscript(entityId, !transcriptCache[entityId]);
+      void fetchLiveTranscript(entityId, !transcriptCache[entityId], false, 'reconnect');
     }
   }
 );
@@ -5401,6 +5665,56 @@ watch(
 let lastProcessedEventSeq = 0;
 let lastWatchedActiveEntityId: string | undefined;
 let lastWatchedActiveStatus: string | undefined;
+const TRANSCRIPT_RELEVANT_EVENT_TYPES = new Set([
+  'agent.transcript_updated',
+  'agent.output',
+  'agent.prompted',
+  'agent.status_changed',
+  'agent.interactive_prompt',
+  'agent.approval_responded',
+  'agent.interactive_prompt_cleared',
+]);
+
+let lastStreamTranscriptFetchAt = 0;
+let streamTranscriptThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleThrottledTranscriptRefresh(entityId: string) {
+  if (!isWorkViewActive.value || workMode.value !== 'chat' || isClientOffline()) return;
+  const elapsed = Date.now() - lastStreamTranscriptFetchAt;
+  if (elapsed >= 350) {
+    lastStreamTranscriptFetchAt = Date.now();
+    void fetchLiveTranscript(entityId, false);
+    return;
+  }
+  if (streamTranscriptThrottleTimer !== null) return;
+  streamTranscriptThrottleTimer = setTimeout(() => {
+    streamTranscriptThrottleTimer = null;
+    if (
+      isWorkViewActive.value &&
+      workMode.value === 'chat' &&
+      activeSession.value?.entityId === entityId &&
+      !isClientOffline()
+    ) {
+      lastStreamTranscriptFetchAt = Date.now();
+      void fetchLiveTranscript(entityId, false);
+    }
+  }, Math.max(50, 350 - elapsed));
+}
+
+// Live ephemeral `agent.transcript_updated` pings bump `app.transcriptVersions[entityId]`
+// without writing to SQLite or mutating `app.eventLog`; watch only the active session's counter.
+watch(
+  () => {
+    const eid = activeSession.value?.entityId;
+    return eid ? (app.transcriptVersions[eid] ?? 0) : 0;
+  },
+  (ver, prev) => {
+    const entityId = activeSession.value?.entityId;
+    if (!entityId || !ver || ver === prev) return;
+    scheduleThrottledTranscriptRefresh(entityId);
+  }
+);
+
 watch(
   [
     () => app.eventLog.length,
@@ -5431,7 +5745,9 @@ watch(
         if (latest.entity_id !== entityId) {
           continue;
         }
-        hasRelevantEventForActive = true;
+        if (TRANSCRIPT_RELEVANT_EVENT_TYPES.has(latest.event_type)) {
+          hasRelevantEventForActive = true;
+        }
         if (!latest.payload || typeof latest.payload !== 'object') {
           continue;
         }
@@ -5451,17 +5767,11 @@ watch(
           const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
           if (liveCt && liveCt.status !== 'needs_input') liveCt.status = 'needs_input';
         } else if (
-          latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded'
+          (latest.event_type === 'agent.prompted' && p.queued !== true) ||
+          latest.event_type === 'agent.approval_responded' ||
+          latest.event_type === 'agent.interactive_prompt_cleared'
         ) {
           updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
-        } else if (
-          latest.event_type === 'agent.interactive_prompt_cleared' ||
-          (latest.event_type === 'agent.status_changed' &&
-            typeof p.status === 'string' &&
-            p.status !== 'needs_input')
-        ) {
-          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -5521,7 +5831,7 @@ async function commitVoiceTranscript(text: string) {
         true
       );
     } catch {
-      app.addToast('warning', 'Voice → Tmux', 'Could not deliver voice input to tmux.');
+      app.addToast('warning', 'Voice → Terminal', 'Could not deliver voice input to terminal.');
     }
     return;
   }
@@ -5899,8 +6209,9 @@ const composerCtrlCue = computed(() =>
 );
 
 function handleComposerSubmit() {
+  returnFocusToComposer();
   if (isRecalling.value) {
-    void saveQueueRecallEdit();
+    void queueEdit.save();
     return;
   }
   const cue = composerCtrlCue.value;
@@ -6354,8 +6665,8 @@ function desiredPollIntervalMs(): number {
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    if (liveSse) return mobile ? 2500 : 1500;
-    return 1500;
+    if (liveSse) return mobile ? 6000 : 5000;
+    return 2000;
   }
   if (st === 'needs_input') {
     return liveSse ? 6000 : 3500;
@@ -6383,13 +6694,22 @@ function scheduleTranscriptPoll() {
     if (!isWorkViewActive.value) return;
     if (isClientOffline()) return;
     const entityId = activeSession.value?.entityId;
-    if (workMode.value === 'chat' && entityId) {
-      await fetchLiveTranscript(entityId, false);
+    if (
+      workMode.value === 'chat' &&
+      entityId &&
+      !shouldSkipFreshTranscriptSync(entityId, 'background', false)
+    ) {
+      await fetchLiveTranscript(entityId, false, false, 'background');
     }
     const now = Date.now();
+    // During an active chat turn with the panel closed, `bgDuringTurnTimer` already polls with
+    // adaptive backoff & in-flight dedup — avoid firing a second parallel `/background` poll here.
+    const handledByTurnBgTimer =
+      workMode.value === 'chat' && isSessionActivelyWorking.value && !showBgPanel.value;
     const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
     if (
       entityId &&
+      !handledByTurnBgTimer &&
       bgDue &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
@@ -6419,43 +6739,22 @@ watch(
   }
 );
 
-// Switching to a session must not wait out the (up to 25s) idle poll interval before its full
-// window loads — the rail prefetch only keeps a 10-message tail warm. Fetch right away, debounced
-// so arrowing through the list doesn't fire a request per row.
-let switchFetchTimer: ReturnType<typeof setTimeout> | null = null;
-watch(
-  () => activeSession.value?.entityId,
-  (entityId) => {
-    if (switchFetchTimer) {
-      clearTimeout(switchFetchTimer);
-      switchFetchTimer = null;
-    }
-    if (!isWorkViewActive.value || !entityId || workMode.value !== 'chat' || isClientOffline()) return;
-    switchFetchTimer = setTimeout(() => {
-      switchFetchTimer = null;
-      if (!isWorkViewActive.value || activeSession.value?.entityId !== entityId) return;
-      void fetchLiveTranscript(entityId, false);
-    }, 90);
-  }
-);
-
-onUnmounted(() => {
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
-  }
-});
-
 function handleWorkResumeSync() {
   if (!isWorkViewActive.value) return;
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
   // App.vue & syncEngine already trigger the coalesced workspace refresh on resume;
   // only refresh the active session's live queue, transcript, and background activity here.
   const entityId = activeSession.value?.entityId;
   if (entityId) {
     void app.loadAgentQueue(entityId);
-    void fetchLiveTranscript(entityId, false);
+    if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+      const reason: SessionSyncReason =
+        awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+      void fetchLiveTranscript(entityId, false, false, reason);
+    }
     void fetchBackgroundActivity(entityId);
   }
   scheduleTranscriptPoll();
@@ -6464,6 +6763,7 @@ function handleWorkResumeSync() {
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
     snapshotComposerFocusIfActive();
+    lastWorkAwayAt = Date.now();
     flushCurrentDraft();
     clearTranscriptPoll();
     return;
@@ -6491,6 +6791,10 @@ function onSignOutClearCaches() {
   for (const k of Object.keys(transcriptErrorByAgent)) delete transcriptErrorByAgent[k];
   for (const k of Object.keys(locallySettledIdleFp)) delete locallySettledIdleFp[k];
   for (const k of Object.keys(draftCache)) delete draftCache[k];
+  for (const k of Object.keys(activeTranscriptSyncByAgent)) delete activeTranscriptSyncByAgent[k];
+  lastFullTranscriptFetchedAtByAgent.clear();
+  lastBgSyncHiddenAtByAgent.clear();
+  resetSyncIndicatorState();
   transcriptFetchedIds.value = new Set();
   transcriptLoadingIds.value = new Set();
   transcriptStablePolls.clear();
@@ -6552,12 +6856,18 @@ onActivated(() => {
     schedulePrefetchSessionPreviews(2000);
   }
   const entityId = activeSession.value?.entityId;
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
   if (entityId) {
     // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
     // without clearing the kept-alive transcript cache or flashing a loading state.
     void app.loadAgentQueue(entityId);
     if (workMode.value === 'chat') {
-      void fetchLiveTranscript(entityId, false);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+        const reason: SessionSyncReason =
+          awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+        void fetchLiveTranscript(entityId, false, false, reason);
+      }
     } else if (workMode.value === 'tmux') {
       void ensureSingleTmuxSession(entityId);
     }
@@ -6577,6 +6887,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   snapshotComposerFocusIfActive();
+  lastWorkAwayAt = Date.now();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   flushCurrentDraft();
@@ -6587,9 +6898,9 @@ onDeactivated(() => {
     cancelAnimationFrame(composerResizeRafId);
     composerResizeRafId = null;
   }
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
+  resetSyncIndicatorState();
+  if (activeTranscriptFetchAgentId) {
+    delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
   }
   isStreamTouching = false;
   isStreamPointerDown = false;
@@ -6633,6 +6944,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-sign-out-clear-caches', onSignOutClearCaches);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
+  resetSyncIndicatorState();
   clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
@@ -6850,8 +7162,8 @@ function flushDraftSync(
     clearRemoteDraftTyping(sessionKey);
     dirtyOfflineDraftKeys.delete(sessionKey);
     const ot = collabOtSessions.get(sessionKey);
-    const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
-    collabDraftVersions[sessionKey] = nextVer;
+    const nextVer = Math.max(collabDraftVersions.get(sessionKey) ?? 0, ot?.serverVersion ?? 0) + 1;
+    collabDraftVersions.set(sessionKey, nextVer);
     // Keep ot.serverVersion at the last server-confirmed version (never locally bump ahead of the
     // server, which would cause the next peer edit to be dropped as `version <= serverVersion`).
     ot?.handleClear(ot.serverVersion);
@@ -6940,7 +7252,6 @@ watch(selectedKey, async (nextKey, prevKey) => {
   }
   showDetails.value = false;
   pastedImages.value = [];
-  editingQueueId.value = null;
   editingPendingId.value = null;
 
   await loadDraftIntoComposer(nextKey);
@@ -6950,7 +7261,7 @@ watch(promptText, (val) => {
   void nextTick(() => autoResizeComposer());
   // Mid-recall the composer holds a QUEUED prompt, not your draft. Persisting it would
   // overwrite the draft you stashed and show the queued text as the rail's "typing" preview.
-  // `exitQueueRecall` clears the cursor before restoring the draft, so the restore still lands.
+  // Closing the editor clears `isRecalling` before restoring the draft, so the restore still lands.
   if (suppressDraftWatch || isRecalling.value || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
   hydratedDraftKey = sessionKey;
@@ -6983,7 +7294,7 @@ watch(promptText, (val) => {
 // --- Optional WebSocket Realtime Collaboration (Google-Docs OT Prompt Drafts & Live Multi-Cursors) ---
 const activeCollabDraftRoom = ref<string | null>(null);
 const activeCollabProjectRoom = ref<string | null>(null);
-const collabDraftVersions: Record<string, number> = {};
+const collabDraftVersions = new Map<string, number>();
 const collabOtSessions = new Map<string, CollabDraftOtSession>();
 /**
  * Tracks session keys that the user explicitly edited locally while collab was disconnected.
@@ -7099,9 +7410,7 @@ function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey
 function resetCollabDraftVersions() {
   clearCollabAckFallbackTimer();
   hubSupportsDraftAck = false;
-  for (const k of Object.keys(collabDraftVersions)) {
-    delete collabDraftVersions[k];
-  }
+  collabDraftVersions.clear();
   for (const [key, sess] of collabOtSessions.entries()) {
     const curText =
       selectedKey.value === key ? promptText.value : (draftCache[key] ?? '');
@@ -7141,8 +7450,8 @@ function sendCollabDraftOpNow(payload: {
   // which may already contain unsent `pendingOps` — otherwise a server diff fallback would bake
   // `pendingOps` into `ack.text`, and `handleAck` would re-apply `pendingOps` a second time (doubling!).
   const opConsistentText = ot ? applyTextOp(ot.syncedText, liveOp) : payload.text;
-  const nextVer = Math.max(collabDraftVersions[payload.sessionKey] ?? 0, liveOp.base_version) + 1;
-  collabDraftVersions[payload.sessionKey] = nextVer;
+  const nextVer = Math.max(collabDraftVersions.get(payload.sessionKey) ?? 0, liveOp.base_version) + 1;
+  collabDraftVersions.set(payload.sessionKey, nextVer);
   const el = selectedKey.value === payload.sessionKey ? composerEl.value : null;
   const rawCursorStart =
     typeof el?.selectionStart === 'number' ? el.selectionStart : opConsistentText.length;
@@ -7349,7 +7658,7 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   clearCollabAckFallbackTimer();
   const ot = collabOtSessions.get(sessionKey);
   if (!ot) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ack.version);
+    collabDraftVersions.set(sessionKey, Math.max(collabDraftVersions.get(sessionKey) ?? 0, ack.version));
     return;
   }
   const isSelected = selectedKey.value === sessionKey;
@@ -7358,7 +7667,7 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const { nextOpToSend, reconciledText, reconciledOps } = ot.handleAck(ack);
-  collabDraftVersions[sessionKey] = ot.serverVersion;
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
 
   if (reconciledText !== null) {
     persistMergedCollabDraft(sessionKey, reconciledText);
@@ -7397,7 +7706,10 @@ function applyIncomingCollabDraft(
   const sessionKey = incoming.session_key;
   if (!sessionKey) return;
   if (incoming.updated_by.client_id === collab.effectiveClientId) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
+    collabDraftVersions.set(
+      sessionKey,
+      Math.max(collabDraftVersions.get(sessionKey) ?? 0, incoming.version)
+    );
     const existingOt = collabOtSessions.get(sessionKey);
     if (existingOt && opts?.fromSnapshot) {
       existingOt.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
@@ -7424,7 +7736,7 @@ function applyIncomingCollabDraft(
       return;
     }
     const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
-    collabDraftVersions[sessionKey] = ot.serverVersion;
+    collabDraftVersions.set(sessionKey, ot.serverVersion);
     dirtyOfflineDraftKeys.delete(sessionKey);
     if (!hydrated.changed) return;
     persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
@@ -7450,7 +7762,7 @@ function applyIncomingCollabDraft(
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const merged = ot.handleRemoteBroadcast(incoming);
-  collabDraftVersions[sessionKey] = ot.serverVersion;
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
   dirtyOfflineDraftKeys.delete(sessionKey);
 
   // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
@@ -7504,7 +7816,7 @@ function applyIncomingCollabDraftClear(payload: {
   const sessionKey = payload.sessionKey;
   if (!sessionKey) return;
   const res = reconcileIncomingDraftClear({
-    localVersion: collabDraftVersions[sessionKey] ?? 0,
+    localVersion: collabDraftVersions.get(sessionKey) ?? 0,
     incomingVersion: payload.version,
     clearedByUserId: payload.clearedBy.user_id,
     clearedByClientId: payload.clearedBy.client_id,
@@ -7512,7 +7824,7 @@ function applyIncomingCollabDraftClear(payload: {
     selfClientId: collab.effectiveClientId,
   });
   if (res.action === 'clear_local') {
-    collabDraftVersions[sessionKey] = res.version;
+    collabDraftVersions.set(sessionKey, res.version);
     collabOtSessions.get(sessionKey)?.handleClear(res.version);
     dirtyOfflineDraftKeys.delete(sessionKey);
     draftCache[sessionKey] = '';
@@ -7572,7 +7884,7 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       // evicted, hub restarted, or another device cleared/sent it). Reset stale version tracking.
       // Only auto-publish local text if it was genuinely edited offline on this visible window —
       // never resurrect a stale pre-sleep draft from a sleeping/waking laptop!
-      collabDraftVersions[sessionKey] = 0;
+      collabDraftVersions.set(sessionKey, 0);
       const ot = getCollabOtSession(sessionKey, '');
       const shouldPublish = shouldAutoPublishLocalDraftOnSnapshot({
         localText: localVal,
@@ -7732,7 +8044,8 @@ const offlineBannerText = computed(() => {
     const sec = app.reconnectInSec;
     const base =
       sec && sec > 0 ? `Reconnecting to daemon in ${sec}s…` : 'Reconnecting to daemon…';
-    return app.syncError ? `${base} (${app.syncError})` : base;
+    const cleanErr = formatSubwaySyncError(app.syncError);
+    return cleanErr ? `${base} (${cleanErr})` : base;
   }
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
@@ -7861,11 +8174,17 @@ function approvalIsMultiSelect(item: { preview: unknown }): boolean {
   return isMultiSelectQuestion(approvalPreviewObj(item));
 }
 
+let lastRenderedQuestionApprovalId: string | null = null;
 watch(
   () => activeSessionInteractiveApproval.value?.id ?? null,
-  () => {
-    qaSelectedOptions.value = [];
-    qaFreeAnswer.value = '';
+  (nextId) => {
+    // Only reset draft selections/text when switching to a DIFFERENT question ID; never wipe
+    // in-progress answers if an identical question ever re-renders after a transient sync gap.
+    if (nextId && nextId !== lastRenderedQuestionApprovalId) {
+      qaSelectedOptions.value = [];
+      qaFreeAnswer.value = '';
+      lastRenderedQuestionApprovalId = nextId;
+    }
   }
 );
 
@@ -7877,11 +8196,10 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
   if (dismissedInteractivePromptKey.value === key) return null;
-  // Keep displaying a freshly-sighted live prompt even if a background `refreshAll` briefly
-  // flashes stale `working` status; `updateLiveInteractivePrompt` clears it immediately on
-  // `agent.approval_responded` / `agent.interactive_prompt_cleared` or after hysteresis.
-  const recentlySighted = Date.now() - (interactivePromptSeenAt.get(aid) ?? 0) < 6000;
-  if (s.status && s.status !== 'needs_input' && !recentlySighted) return null;
+  // Once sighted, keep the prompt docked steadily (like queued prompts) even while other
+  // actions/subagents emit `working`/`waiting_on_subagents` status updates; it clears cleanly
+  // on `agent.approval_responded`, `agent.interactive_prompt_cleared`, `agent.prompted`, or
+  // consecutive non-prefetch transcript confirmations.
   return p;
 });
 
@@ -8812,9 +9130,6 @@ interface UnifiedQueuedPrompt extends QueuedPromptItem {
 
 const sendingQueueIds = ref<Set<string>>(new Set());
 const queueSendChainByAgent = new Map<string, Promise<void>>();
-const editingQueueId = ref<string | null>(null);
-const editingQueueDraft = ref('');
-const savingQueueEdit = ref(false);
 
 const editingPendingId = ref<string | null>(null);
 const editingPendingDraft = ref('');
@@ -8888,6 +9203,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
         isSyncing,
         nowMs,
         isStranded: stranded,
+        hasLocalPendingBubble: false,
       })
     ) {
       continue;
@@ -8942,11 +9258,18 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   // Immediately mark this item as sending so spamming Send Now across multiple items reacts
   // visibly on EVERY clicked item while serializing delivery in click order per agent.
   setQueueItemSending(item.id, true);
+  returnFocusToComposer();
 
   const prevChain = queueSendChainByAgent.get(entityId) ?? Promise.resolve();
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      // If a Stop/Esc interrupt is still in flight for this session, wait for it before firing
+      // Send Now so the lagging POST /interrupt cannot overtake and cancel the newly sent item.
+      const pendingInterrupt = inFlightInterruptByAgent.get(entityId);
+      if (pendingInterrupt) {
+        await pendingInterrupt;
+      }
       const previousQueue = [...(app.agentQueues[entityId] ?? [])];
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
@@ -9063,20 +9386,15 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
 
 function startEditQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (sendingQueueIds.value.has(item.id)) return;
-  editingQueueId.value = item.id;
-  editingQueueDraft.value = item.prompt;
+  void queueEdit.begin(item);
 }
 
-function cancelEditQueuedPrompt() {
-  editingQueueId.value = null;
-  editingQueueDraft.value = '';
-}
-
-async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
+/** Resolves false when the edit did not reach the queue. */
+async function saveEditQueuedPrompt(
+  item: UnifiedQueuedPrompt,
+  nextPrompt: string
+): Promise<boolean> {
   const entityId = activeSession.value?.entityId;
-  const nextPrompt = editingQueueDraft.value.trim();
-  if (!nextPrompt || savingQueueEdit.value) return;
-  savingQueueEdit.value = true;
   try {
     if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
       const res = updatePendingSpawnPrompt(
@@ -9088,8 +9406,7 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
       if (res.updated) {
         pendingSpawns.value = res.list;
       }
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
     if (item.origin === 'offline_outbox' && item.outboxCommandId) {
       const entry = app.outbox.find((e) => e.command.command_id === item.outboxCommandId);
@@ -9101,10 +9418,9 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         }
         await durableStorage.upsertOutboxEntry(entry);
       }
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
-    if (!entityId) return;
+    if (!entityId) return false;
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
@@ -9113,8 +9429,7 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         ),
         { replaceOptimistic: true }
       );
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
     const resp = await workAuthorizedFetch(
       `/api/v1/agents/${encodeURIComponent(entityId)}/queue/${encodeURIComponent(item.id)}`,
@@ -9131,28 +9446,24 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditQueuedPrompt();
     } else if (resp.status === 404 || resp.status === 405) {
       // Fallback for daemons without PATCH: revoke + re-queue
       await app.deleteQueuedPrompt(entityId, item.id);
       await app.promptAgent(entityId, { prompt: nextPrompt, source: 'workspace' });
-      cancelEditQueuedPrompt();
       void fetchLiveTranscript(entityId, false);
     } else {
       throw new Error(`Update queued prompt failed (${resp.status})`);
     }
+    return true;
   } catch (err) {
     app.addToast('danger', 'Could not edit queued message', err instanceof Error ? err.message : String(err));
-  } finally {
-    savingQueueEdit.value = false;
+    return false;
   }
 }
 
 async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) {
-    cancelEditQueuedPrompt();
-  }
+  returnFocusToComposer();
   if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
     const res = removePendingSpawnPrompt(pendingSpawns.value, item.pendingSpawnKey, item.id);
     if (res.updated) {
@@ -9188,100 +9499,55 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
 }
 
 /**
- * Walking back through queued prompts from the composer, shell-history style.
- *
- * Up at the top of the composer pulls the most recently queued prompt in to be edited in place;
- * Up again reaches the one before it; Down walks back out to whatever you were typing. Enter
- * saves the edit to the queue rather than sending a new message, so the prompt keeps its place in
- * the running order — pulling it out and re-queueing it would send it to the back.
+ * Editing queued prompts in the composer, opened from the queue tray, a queued bubble, or by
+ * pressing Up at the top of the composer. Enter saves the edit to the queue rather than sending a
+ * new message, and the prompt keeps its place in the running order.
  */
-const recallCursor = ref(DRAFT_CURSOR);
+const recallItemId = ref<string | null>(null);
 const recallStashedDraft = ref('');
-
-const recallQueue = computed(() => activeQueuedPrompts.value);
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
-const recalledQueueItem = computed(() => {
-  const index = queueIndexForCursor(recallCursor.value, recallQueue.value.length);
-  return index === null ? null : (recallQueue.value[index] ?? null);
+const isRecalling = computed(() => recallItemId.value !== null);
+const queueEdit = useQueuedPromptEdit<UnifiedQueuedPrompt>({
+  editingId: recallItemId,
+  stashedDraft: recallStashedDraft,
+  text: promptText,
+  queue: () => activeQueuedPrompts.value,
+  scope: () => selectedKey.value,
+  canHold: (item) => item.origin === 'server' && !item.id.startsWith('opt-q-'),
+  setHold: (item, hold) => app.holdQueuedPrompt(item.agent_id, item.id, hold),
+  save: saveEditQueuedPrompt,
+  remove: removeQueuedPrompt,
+  focus: (where) => {
+    void nextTick(() => {
+      autoResizeComposer();
+      // Closing the editor on a phone should not pop the keyboard back up.
+      if (where === 'closed') return focusComposerInput();
+      const el = composerEl.value;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      const caret = where === 'start' ? 0 : el.value.length;
+      el.setSelectionRange(caret, caret);
+      el.scrollTop = where === 'start' ? 0 : el.scrollHeight;
+    });
+  },
+  onGone: (kept) => {
+    app.addToast(
+      'info',
+      'That queued message is gone',
+      kept
+        ? 'It was sent or removed before you saved. Your edit is still in the prompt box.'
+        : 'It was sent or removed while you had it open.'
+    );
+  },
 });
-const recallLabel = computed(() => recallPositionLabel(recallCursor.value, recallQueue.value.length));
+const { item: recalledQueueItem, label: recallLabel, holdState: queueHoldState } = queueEdit;
 
-function exitQueueRecall(restoreDraft: boolean) {
-  if (!isRecalling.value) return;
-  recallCursor.value = DRAFT_CURSOR;
-  if (restoreDraft) {
-    promptText.value = recallStashedDraft.value;
-  }
-  recallStashedDraft.value = '';
-  void nextTick(() => {
-    autoResizeComposer();
-    focusComposerInput();
-  });
+function isHeldElsewhere(item: UnifiedQueuedPrompt): boolean {
+  return (
+    recallItemId.value !== item.id &&
+    Boolean(item.held_until) &&
+    Date.parse(item.held_until ?? '') > Date.now()
+  );
 }
-
-function stepQueueRecall(direction: 'older' | 'newer') {
-  const queue = recallQueue.value;
-  if (!isRecalling.value) {
-    // Entering recall: keep the draft so Down can hand it back untouched.
-    recallStashedDraft.value = promptText.value;
-  }
-  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
-  if (next === recallCursor.value) return;
-  recallCursor.value = next;
-  if (next === DRAFT_CURSOR) {
-    exitQueueRecall(true);
-    return;
-  }
-  const index = queueIndexForCursor(next, queue.length);
-  promptText.value = index === null ? '' : (queue[index]?.prompt ?? '');
-  void nextTick(() => {
-    autoResizeComposer();
-    const el = composerEl.value;
-    if (!el) return;
-    // Caret at the top so another Up keeps walking back instead of moving within the text.
-    el.setSelectionRange(0, 0);
-  });
-}
-
-async function saveQueueRecallEdit() {
-  const item = recalledQueueItem.value;
-  const next = promptText.value.trim();
-  if (!item) {
-    exitQueueRecall(false);
-    return;
-  }
-  if (!next) {
-    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
-    await removeQueuedPrompt(item);
-    exitQueueRecall(true);
-    return;
-  }
-  if (next !== item.prompt) {
-    editingQueueDraft.value = next;
-    await saveEditQueuedPrompt(item);
-  }
-  exitQueueRecall(true);
-}
-
-// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
-watch(
-  () => recallQueue.value.length,
-  (length) => {
-    if (!isRecalling.value) return;
-    const clamped = clampRecallCursor(recallCursor.value, length);
-    if (clamped === recallCursor.value) return;
-    if (clamped === DRAFT_CURSOR) {
-      exitQueueRecall(true);
-      return;
-    }
-    recallCursor.value = clamped;
-  }
-);
-
-// Switching away abandons the recall rather than carrying it to the next session's queue.
-watch(selectedKey, () => {
-  if (isRecalling.value) exitQueueRecall(false);
-});
 
 function startEditPendingBubble(id: string, text: string) {
   editingPendingId.value = id;
@@ -9312,8 +9578,7 @@ async function saveEditPendingBubble(commandId: string) {
     (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(editingPendingDraft.value)
   );
   if (matchQ) {
-    editingQueueDraft.value = nextText;
-    await saveEditQueuedPrompt(matchQ);
+    await saveEditQueuedPrompt(matchQ, nextText);
   }
   cancelEditPendingBubble();
 }
@@ -9562,6 +9827,12 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    // If an interrupt for this session is still in flight, wait for it to finish before firing
+    // POST /prompt so the interrupt cannot overtake and cancel the brand-new message.
+    const pendingInterrupt = inFlightInterruptByAgent.get(targetId);
+    if (pendingInterrupt) {
+      await pendingInterrupt;
+    }
     delete locallySettledIdleFp[targetId];
     suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
@@ -9652,6 +9923,17 @@ async function sendPrompt(immediate = false) {
           } else if (outcome.queued) {
             if (outcome.items) {
               app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+            }
+          } else if (outcome.unknown) {
+            // The VM/daemon did not ack within the wait window (e.g. overloaded VM or subway drop).
+            // Hand off from the temporary `opt-q-*` placeholder to the durable outbox entry so the
+            // Queue Tray shows honest `verifying`/`offline` status with working Retry/Discard controls.
+            if (app.outbox.some((e) => e.command.command_id === cmdId)) {
+              app.setAgentQueue(
+                targetId,
+                (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+                { replaceOptimistic: true }
+              );
             }
           } else if (ack?.ok && !outcome.unknown) {
             // Race: agent went idle right before dispatch so server delivered immediately (`queued: false`).
@@ -10568,8 +10850,15 @@ async function refreshWorkspaceTerminals() {
   }
 }
 
+const healthyInfraSignature = computed(() =>
+  app.managedInfras
+    .map((m) => `${m.id}:${m.health}:${Boolean(app.updatingInfras[m.id]) ? 'u' : 'r'}`)
+    .sort()
+    .join('|')
+);
+
 watch(
-  [() => activeProject.value?.id, () => app.syncState],
+  [() => activeProject.value?.id, () => app.syncState, healthyInfraSignature],
   ([newPid], oldVal) => {
     const oldPid = oldVal?.[0];
     if (oldPid !== undefined && newPid !== oldPid) {
@@ -12567,7 +12856,6 @@ async function submitProject() {
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
     showProjectModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -12575,60 +12863,11 @@ async function submitProject() {
   }
 }
 
-// Active Project Git Status & Quick Actions (Fetch / Pull / Push / Hook up Git)
-const projectGitStatus = ref<GitStatusResponse | null>(null);
+// Active Project Git Quick Actions (Hook up Git modal)
 const gitBusyAction = ref<'status' | 'fetch' | 'pull' | 'push' | 'init' | null>(null);
 const showHookGitModal = ref(false);
 const hookGitForm = ref<ProjectGitFormState>(createDefaultGitFormState('clone'));
 const hookGitError = ref<string | null>(null);
-
-async function refreshProjectGitStatus() {
-  const pid = activeProject.value?.id;
-  if (!pid || pid.startsWith('offline_') || app.syncState === 'offline') {
-    projectGitStatus.value = null;
-    return;
-  }
-  try {
-    projectGitStatus.value = await app.projectGitStatus(pid);
-  } catch {
-    projectGitStatus.value = null;
-  }
-}
-
-watch(
-  [() => activeProject.value?.id, () => activeProject.value?.workspace_seed],
-  () => {
-    if (!isWorkViewActive.value) return;
-    void refreshProjectGitStatus();
-  },
-  { immediate: true }
-);
-
-async function runProjectGitAction(action: 'fetch' | 'pull' | 'push') {
-  const pid = activeProject.value?.id;
-  if (!pid || gitBusyAction.value) return;
-  gitBusyAction.value = action;
-  try {
-    if (action === 'fetch') await app.projectGitFetch(pid);
-    else if (action === 'pull') await app.projectGitPull(pid);
-    else await app.projectGitPush(pid);
-    await refreshProjectGitStatus();
-  } catch (err) {
-    app.addToast(
-      'danger',
-      `Git ${action} failed`,
-      err instanceof Error ? err.message : String(err)
-    );
-  } finally {
-    gitBusyAction.value = null;
-  }
-}
-
-function openHookGitModal() {
-  hookGitForm.value = createDefaultGitFormState('clone');
-  hookGitError.value = null;
-  showHookGitModal.value = true;
-}
 
 async function submitHookGit() {
   const pid = activeProject.value?.id;
@@ -12639,7 +12878,6 @@ async function submitHookGit() {
   try {
     await app.projectGitInit(pid, setup);
     showHookGitModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     hookGitError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -12975,9 +13213,21 @@ async function quickApproveSessionReview(approvalId: string) {
                 type="button"
                 class="rail-mini-btn"
                 title="New session in this project"
+                aria-label="New session in this project"
                 @click="openSpawnModal()"
               >
                 +
+              </button>
+              <button
+                type="button"
+                class="rail-mini-btn stage-mobile-only"
+                title="Close sessions drawer"
+                aria-label="Close sessions drawer"
+                @click="railOpen = false"
+              >
+                <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                  <path d="M3 3l6 6M9 3 3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
               </button>
             </div>
           </div>
@@ -13514,6 +13764,41 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               {{ statusLabel(activeSession.status, isCompleted(activeSession)) }}
             </span>
+            <Transition name="stage-sync-fade">
+              <span
+                v-if="sessionSyncIndicator.visible"
+                class="stage-sync-pill mono"
+                :class="`stage-sync-pill--${sessionSyncIndicator.tone}`"
+                role="status"
+                aria-live="polite"
+                :title="sessionSyncIndicator.tooltip"
+              >
+                <svg
+                  class="stage-sync-pill__spinner"
+                  viewBox="0 0 14 14"
+                  width="11"
+                  height="11"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="7"
+                    cy="7"
+                    r="5"
+                    stroke="currentColor"
+                    stroke-opacity="0.24"
+                    stroke-width="1.5"
+                  />
+                  <path
+                    d="M7 2a5 5 0 0 1 5 5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <span>{{ sessionSyncIndicator.label }}</span>
+              </span>
+            </Transition>
             <button
               v-if="activeSessionNotification"
               type="button"
@@ -13581,8 +13866,8 @@ async function quickApproveSessionReview(approvalId: string) {
               }"
               :title="
                 settings.voiceMode === 'hold'
-                  ? `Hold to speak into tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
-                  : `Toggle voice to tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  ? `Hold to speak into terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  : `Toggle voice to terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
               "
               @pointerdown="onMicPointerDown"
               @pointerup="onMicPointerUp"
@@ -13606,22 +13891,24 @@ async function quickApproveSessionReview(approvalId: string) {
 
           <!-- Live Background Shells & Subagents Pill (visible immediately when active) -->
           <button
-            v-if="activeSession?.entityId && activeBgActivity.active_count > 0"
+            v-if="activeSession?.entityId && activeBgSplit.activeCount > 0"
             type="button"
             class="stage-bg-pill"
             :class="{ 'stage-bg-pill--open': showBgPanel }"
-            title="Show active background shells, tasks & subagents"
+            :title="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks & subagents`"
+            :aria-label="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks and subagents`"
             @click="toggleBgPanel"
           >
             <span class="stage-bg-pill__dot" aria-hidden="true" />
-            <span class="mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__full mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__compact mono">{{ backgroundPillCompactLabel(activeBgSplit) }}</span>
           </button>
 
           <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
           <div
             v-if="activeSession?.entityId && activeSessionTransport === 'acp'"
             class="stage-acp-pill mono"
-            title="Running over native Agent Client Protocol (JSON-RPC streaming, no tmux)"
+            title="Running over native Agent Client Protocol (JSON-RPC streaming, no terminal wrapper)"
           >
             <span class="stage-acp-pill__dot" aria-hidden="true" />
             <span>ACP</span>
@@ -13636,7 +13923,7 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'chat' }"
-              title="Clean message view of this tmux session"
+              title="Clean message view of this terminal session"
               @click="workMode = 'chat'"
             >
               Chat
@@ -13645,25 +13932,25 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'tmux' }"
-              title="Live interactive tmux terminal (same session)"
+              title="Live interactive terminal (same session)"
               @click="workMode = 'tmux'"
             >
-              Tmux
+              Terminal
             </button>
           </div>
 
-          <!-- Mobile: compact single-word Chat / Tmux mode swap button (hidden for ACP sessions) -->
+          <!-- Mobile: compact single-word Chat / Terminal mode swap button (hidden for ACP sessions) -->
           <button
             v-if="activeSession?.entityId && activeSessionTransport !== 'acp'"
             type="button"
             class="stage-mode-swap-btn stage-mobile-only"
             :class="{ 'stage-mode-swap-btn--tmux': workMode === 'tmux' }"
-            :title="workMode === 'chat' ? 'Switch to Tmux terminal' : 'Switch to Chat view'"
-            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Tmux' : 'Tmux mode — tap to switch to Chat'"
+            :title="workMode === 'chat' ? 'Switch to Terminal view' : 'Switch to Chat view'"
+            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Terminal' : 'Terminal mode — tap to switch to Chat'"
             @click="workMode = workMode === 'chat' ? 'tmux' : 'chat'"
           >
             <span class="stage-mode-swap-dot" />
-            <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
+            <span>{{ workMode === 'chat' ? 'Chat' : 'Terminal' }}</span>
           </button>
 
           <!-- Active session worktree badge -->
@@ -13682,11 +13969,11 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-worktree-pill__branch">{{ activeSessionWorktreeInfo.branch }}</span>
           </span>
 
-          <!-- Compact MCPs quick-manage button for active session -->
+          <!-- Compact MCPs quick-manage button for active session (Desktop; Mobile accesses via overflow menu) -->
           <button
             v-if="activeSession?.entityId"
             type="button"
-            class="stage-mcp-btn"
+            class="stage-mcp-btn stage-desktop-only"
             :class="{ 'stage-mcp-btn--active': activeSessionMcpCount > 0 }"
             title="Manage external MCP servers for this session"
             @click="showSessionMcpsModal = true"
@@ -13798,8 +14085,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 :aria-checked="activeSessionTransport === 'acp'"
                 :title="
                   activeSessionTransport === 'acp'
-                    ? 'ACP Mode active: click to hand off this conversation to tmux'
-                    : 'Tmux Mode active: click to hand off this conversation to native ACP'
+                    ? 'ACP Mode active: click to hand off this conversation to Terminal mode'
+                    : 'Terminal Mode active: click to hand off this conversation to native ACP'
                 "
                 @click="toggleActiveSessionTransport"
               >
@@ -13969,9 +14256,14 @@ async function quickApproveSessionReview(approvalId: string) {
           <button
             type="button"
             class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn stage-mobile-only"
+            title="New session"
+            aria-label="New session"
             @click="openSpawnModal()"
           >
-            + Session
+            <svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span class="stage-session-btn__label">Session</span>
           </button>
         </div>
       </div>
@@ -14086,7 +14378,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-btn ae-btn--ghost ae-btn--sm"
               @click="workMode = 'tmux'"
             >
-              Open in Tmux
+              Open Terminal
             </button>
             <button
               type="button"
@@ -14128,7 +14420,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     class="ae-btn ae-btn--ghost ae-btn--xs"
                     @click="workMode = 'tmux'"
                   >
-                    Tmux
+                    Terminal
                   </button>
                 </div>
               </div>
@@ -14142,7 +14434,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   v-model="bgInputText"
                   type="text"
                   class="ae-input mono bg-input-field"
-                  placeholder="Send keys to tmux…"
+                  placeholder="Send keys to terminal…"
                 />
                 <button
                   type="submit"
@@ -14180,7 +14472,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="ae-btn ae-btn--ghost ae-btn--xs"
                   @click="workMode = 'tmux'"
                 >
-                  Tmux
+                  Terminal
                 </button>
               </div>
               <div v-if="sa.summary" class="bg-item__summary">{{ sa.summary }}</div>
@@ -14459,7 +14751,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 role="alert"
               >
                 <div class="welcome-error-note__text">
-                  Could not load session messages: {{ activeTranscriptError }}
+                  {{ activeTranscriptError }}
                 </div>
                 <button
                   type="button"
@@ -14574,7 +14866,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 title="Interrupt current turn (Esc)"
                 @click="interruptActiveSession()"
               >
-                {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+                <span class="t3-interrupt-link__full">{{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}</span>
+                <span class="t3-interrupt-link__short">{{ interrupting ? 'Stopping…' : 'Stop' }}</span>
               </button>
               <button
                 v-else-if="activeSession.entityId"
@@ -14934,7 +15227,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -14999,7 +15292,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -15016,7 +15309,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   queueTrayHint({
                     pending: activeSession.pending,
                     offline: showOfflineBanner,
-                    infraOffline: !!activeSessionOfflineInfra,
+                    infraOffline:
+                      !!activeSessionOfflineInfra ||
+                      activeQueuedPrompts.some((q) => Boolean(q.waiting_for_infra)),
                     status: activeSession.status,
                   })
                 }}
@@ -15029,169 +15324,149 @@ async function quickApproveSessionReview(approvalId: string) {
                 :key="qItem.id"
                 class="t3-queue-item"
                 :class="{
-                  't3-queue-item--editing':
-                    editingQueueId === qItem.id || recalledQueueItem?.id === qItem.id,
+                  't3-queue-item--editing': recalledQueueItem?.id === qItem.id,
                   't3-queue-item--sending': sendingQueueIds.has(qItem.id),
                 }"
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                <form
-                  v-if="editingQueueId === qItem.id"
-                  class="t3-queue-edit-form"
-                  @submit.prevent="saveEditQueuedPrompt(qItem)"
+                <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                <span v-if="recalledQueueItem?.id === qItem.id" class="ae-pill ae-pill--amber t3-queue-pill">
+                  editing
+                </span>
+                <span
+                  v-else-if="isHeldElsewhere(qItem)"
+                  class="ae-pill ae-pill--muted t3-queue-pill"
+                  title="Being edited on another screen. It will send once that edit is finished."
                 >
-                  <input
-                    v-model="editingQueueDraft"
-                    type="text"
-                    class="ae-input t3-queue-edit-input"
-                    @keydown.escape.prevent="cancelEditQueuedPrompt"
-                  />
+                  paused
+                </span>
+                <span
+                  v-else-if="qItem.origin === 'pending_spawn'"
+                  class="ae-pill ae-pill--amber"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  starting…
+                </span>
+                <span
+                  v-else-if="qItem.origin === 'offline_outbox'"
+                  class="ae-pill"
+                  :class="
+                    qItem.outboxStranded
+                      ? 'ae-pill--amber'
+                      : qItem.outboxStatus === 'failed'
+                        ? 'ae-pill--rose'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'ae-pill--violet'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'ae-pill--blue'
+                            : 'ae-pill--amber'
+                  "
+                  :title="
+                    qItem.outboxStranded
+                      ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
+                      : qItem.outboxStatus === 'ambiguous_retry'
+                        ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
+                        : undefined
+                  "
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  {{
+                    qItem.outboxStranded
+                      ? 'other server'
+                      : qItem.outboxStatus === 'failed'
+                        ? 'send failed'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'verifying'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'sending…'
+                            : 'offline'
+                  }}
+                </span>
+                <span
+                  v-else-if="qItem.waiting_for_infra"
+                  class="ae-pill ae-pill--amber"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  waiting for machine
+                </span>
+                <div v-if="recalledQueueItem?.id !== qItem.id" class="t3-queue-actions">
                   <button
-                    type="submit"
-                    class="ae-btn ae-btn--primary ae-btn--xs"
-                    :disabled="savingQueueEdit || !editingQueueDraft.trim()"
+                    v-if="
+                      qItem.origin !== 'pending_spawn' &&
+                      !qItem.outboxStranded &&
+                      (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
+                    "
+                    type="button"
+                    class="t3-queue-send-btn"
+                    :class="{
+                      't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id),
+                      't3-queue-send-btn--armed':
+                        composerCtrlCue.target.kind === 'queued' &&
+                        composerCtrlCue.target.id === qItem.id,
+                    }"
+                    :disabled="sendingQueueIds.has(qItem.id)"
+                    :title="
+                      qItem.outboxStatus === 'failed'
+                        ? 'Retry sending queued prompt'
+                        : activeSessionTransport === 'acp'
+                          ? 'Push into active turn without interrupting'
+                          : 'Interrupt current turn & send immediately'
+                    "
+                    @click="quickSendQueuedPrompt(qItem)"
                   >
-                    {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                    <span
+                      v-if="sendingQueueIds.has(qItem.id)"
+                      class="t3-inline-spinner"
+                      aria-hidden="true"
+                    />
+                    <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                      <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    </svg>
+                    <span>
+                      <template v-if="sendingQueueIds.has(qItem.id)">Sending…</template>
+                      <template v-else-if="qItem.outboxStatus === 'failed'">Retry</template>
+                      <template v-else>
+                        Send now<span class="t3-queue-send-hint"> (Ctrl+Enter sends the newest)</span>
+                      </template>
+                    </span>
+                  </button>
+                  <button
+                    v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
+                    type="button"
+                    class="t3-queue-icon-btn"
+                    :disabled="sendingQueueIds.has(qItem.id)"
+                    title="Edit in the prompt box"
+                    aria-label="Edit queued prompt"
+                    @click="startEditQueuedPrompt(qItem)"
+                  >
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                    </svg>
                   </button>
                   <button
                     type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--xs"
-                    @click="cancelEditQueuedPrompt"
-                  >
-                    Cancel
-                  </button>
-                </form>
-
-                <template v-else>
-                  <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                  <span
-                    v-if="qItem.origin === 'pending_spawn'"
-                    class="ae-pill ae-pill--amber"
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
-                  >
-                    starting…
-                  </span>
-                  <span
-                    v-else-if="qItem.origin === 'offline_outbox'"
-                    class="ae-pill"
-                    :class="
-                      qItem.outboxStranded
-                        ? 'ae-pill--amber'
-                        : qItem.outboxStatus === 'failed'
-                          ? 'ae-pill--rose'
-                          : qItem.outboxStatus === 'ambiguous_retry'
-                            ? 'ae-pill--violet'
-                            : qItem.outboxStatus === 'in_flight'
-                              ? 'ae-pill--blue'
-                              : 'ae-pill--amber'
-                    "
+                    class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                    :disabled="sendingQueueIds.has(qItem.id)"
                     :title="
                       qItem.outboxStranded
-                        ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
-                        : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
-                          : undefined
+                        ? 'Discard stranded outbox entry'
+                        : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                          ? 'Discard from outbox (may have already reached server)'
+                          : 'Revoke from queue'
                     "
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                    :aria-label="
+                      qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                        ? 'Discard outbox prompt'
+                        : 'Revoke queued prompt'
+                    "
+                    @click="removeQueuedPrompt(qItem)"
                   >
-                    {{
-                      qItem.outboxStranded
-                        ? 'other server'
-                        : qItem.outboxStatus === 'failed'
-                          ? 'send failed'
-                          : qItem.outboxStatus === 'ambiguous_retry'
-                            ? 'verifying'
-                            : qItem.outboxStatus === 'in_flight'
-                              ? 'sending…'
-                              : 'offline'
-                    }}
-                  </span>
-                  <span
-                    v-else-if="qItem.waiting_for_infra"
-                    class="ae-pill ae-pill--amber"
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
-                  >
-                    waiting for machine
-                  </span>
-                  <div class="t3-queue-actions">
-                    <button
-                      v-if="
-                        qItem.origin !== 'pending_spawn' &&
-                        !qItem.outboxStranded &&
-                        (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
-                      "
-                      type="button"
-                      class="t3-queue-send-btn"
-                      :class="{
-                        't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id),
-                        't3-queue-send-btn--armed':
-                          composerCtrlCue.target.kind === 'queued' &&
-                          composerCtrlCue.target.id === qItem.id,
-                      }"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      :title="
-                        qItem.outboxStatus === 'failed'
-                          ? 'Retry sending queued prompt'
-                          : 'Interrupt current turn & send immediately'
-                      "
-                      @click="quickSendQueuedPrompt(qItem)"
-                    >
-                      <span
-                        v-if="sendingQueueIds.has(qItem.id)"
-                        class="t3-inline-spinner"
-                        aria-hidden="true"
-                      />
-                      <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
-                        <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                      </svg>
-                      <span>
-                        {{
-                          sendingQueueIds.has(qItem.id)
-                            ? 'Sending…'
-                            : qItem.outboxStatus === 'failed'
-                              ? 'Retry'
-                              : 'Send now (Ctrl+Enter sends the newest)'
-                        }}
-                      </span>
-                    </button>
-                    <button
-                      v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
-                      type="button"
-                      class="t3-queue-icon-btn"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      title="Edit queued prompt inline"
-                      aria-label="Edit queued prompt"
-                      @click="startEditQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      class="t3-queue-icon-btn t3-queue-icon-btn--danger"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      :title="
-                        qItem.outboxStranded
-                          ? 'Discard stranded outbox entry'
-                          : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
-                            ? 'Discard from outbox (may have already reached server)'
-                            : 'Revoke from queue'
-                      "
-                      :aria-label="
-                        qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
-                          ? 'Discard outbox prompt'
-                          : 'Revoke queued prompt'
-                      "
-                      @click="removeQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                      </svg>
-                    </button>
-                  </div>
-                </template>
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -15204,13 +15479,31 @@ async function quickApproveSessionReview(approvalId: string) {
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
           >
-            <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+            <!-- Editing a queued prompt: Enter saves it, it does not send -->
             <div v-if="isRecalling" class="t3-recall-bar">
               <span class="t3-recall-bar__dot" aria-hidden="true" />
               <span class="t3-recall-bar__label">
                 Editing queued message <strong>{{ recallLabel }}</strong>
               </span>
-              <span class="t3-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+              <span v-if="queueHoldState === 'paused'" class="t3-recall-bar__state">
+                Paused until you save or cancel
+              </span>
+              <span v-else-if="queueHoldState === 'off'" class="t3-recall-bar__state">
+                Can't be paused, so it may send before you save
+              </span>
+              <span class="t3-recall-bar__actions">
+                <button type="button" class="ae-btn ae-btn--ghost ae-btn--xs" @click="queueEdit.cancel()">
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  :disabled="queueEdit.saving.value"
+                  @click="queueEdit.save()"
+                >
+                  {{ queueEdit.saving.value ? 'Saving…' : 'Save' }}
+                </button>
+              </span>
             </div>
 
             <!-- Subtle /goal Command Hint Pill -->
@@ -15340,6 +15633,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-model="promptText"
                 rows="1"
                 class="t3-composer-textarea"
+                :class="{ 't3-composer-textarea--editing': isRecalling }"
                 placeholder=""
                 aria-label="Message"
                 @focus="onComposerFocus"
@@ -15473,6 +15767,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
                 <button
                   v-if="
+                    !isRecalling &&
                     isSessionActivelyWorking &&
                     activeSession.entityId &&
                     (promptText.trim() || pastedImages.length > 0)
@@ -15482,7 +15777,11 @@ async function quickApproveSessionReview(approvalId: string) {
                   :class="{ 't3-quick-send-btn--armed': composerCtrlCue.highlightSendNow }"
                   :disabled="composerSendProgress.busy"
                   :aria-busy="composerSendProgress.busy"
-                  title="Interrupt current turn & send immediately (Ctrl+Enter)"
+                  :title="
+                    activeSessionTransport === 'acp'
+                      ? 'Push into active turn without interrupting (Ctrl+Enter)'
+                      : 'Interrupt current turn & send immediately (Ctrl+Enter)'
+                  "
                   @click="sendPrompt(true)"
                 >
                   <span
@@ -15858,7 +16157,7 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="ctxOpenMode('tmux')"
           >
-            <span>Open in Tmux</span>
+            <span>Open Terminal</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -15883,6 +16182,15 @@ async function quickApproveSessionReview(approvalId: string) {
             "
           >
             <span>Interrupt Turn</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            :disabled="ctxBusyMcpReconnect || sessionCtxMenu.session.status === 'working'"
+            @click="ctxReconnectSessionMcp"
+          >
+            <span>{{ ctxBusyMcpReconnect ? 'Reconnecting MCP…' : 'Reconnect MCP' }}</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -15958,12 +16266,12 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="
               ctxCopyText(
-                'tmux attach',
-                `tmux attach -t ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
+                'attach command',
+                `metrodeck attach ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
               )
             "
           >
-            <span>Copy tmux attach</span>
+            <span>Copy attach command</span>
           </button>
           <button type="button" class="ctx-item" @click="ctxOpenAgentsConfig">
             <span>Inspect in Agents</span>
@@ -16797,7 +17105,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-input mono spawn-model-custom-input"
               :placeholder="
                 spawnModelRuntimeKey === 'claude'
-                  ? 'e.g. claude-opus-4-6'
+                  ? 'e.g. claude-opus-5-6'
                   : spawnModelRuntimeKey === 'agy'
                     ? 'e.g. gemini-4-neon-xhigh'
                     : 'e.g. gpt-5.4'
@@ -17186,7 +17494,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-input mono"
                 :placeholder="
                   modelModalRuntime === 'claude'
-                    ? 'e.g. claude-opus-4-6'
+                    ? 'e.g. claude-opus-5-6'
                     : modelModalRuntime === 'agy'
                       ? 'e.g. gemini-4-neon-xhigh'
                       : 'e.g. gpt-5.4'
@@ -17218,7 +17526,7 @@ async function quickApproveSessionReview(approvalId: string) {
               }}
             </template>
             <template v-else>
-              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the tmux session immediately with the new model while resuming your conversation.
+              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the terminal session immediately with the new model while resuming your conversation.
             </template>
           </p>
 
@@ -18910,7 +19218,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row__name {
   flex: 1 1 auto;
-  min-width: 0;
+  min-width: 56px;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -19039,6 +19347,60 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-status {
   font-size: 11.5px;
   font-weight: 500;
+}
+
+.stage-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex-shrink: 0;
+  white-space: nowrap;
+  user-select: none;
+  border: 1px solid var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+}
+
+.stage-sync-pill--reconnecting {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.stage-sync-pill__spinner {
+  flex-shrink: 0;
+  animation: stageSyncSpin 0.85s linear infinite;
+}
+
+@keyframes stageSyncSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-sync-pill__spinner {
+    animation: none;
+  }
+}
+
+.stage-sync-fade-enter-active,
+.stage-sync-fade-leave-active {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.stage-sync-fade-enter-from,
+.stage-sync-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-1px);
 }
 
 /* `.sdot` and its variants are global — see styles/global.css. */
@@ -19337,6 +19699,10 @@ async function quickApproveSessionReview(approvalId: string) {
   border-color: var(--ae-accent-primary);
   background: var(--ae-accent-primary-soft);
   color: var(--ae-text-primary);
+}
+
+.stage-bg-pill__compact {
+  display: none;
 }
 
 .stage-bg-pill__dot {
@@ -19800,13 +20166,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .skel-bar {
   display: block;
   border-radius: 8px;
-  background: linear-gradient(
-    90deg,
-    var(--ae-bg-surface) 0%,
-    var(--ae-bg-hover) 50%,
-    var(--ae-bg-surface) 100%
-  );
-  background-size: 200% 100%;
+  background: var(--ae-bg-hover);
+  will-change: opacity;
   animation: ae-skel-shimmer 1.4s ease-in-out infinite;
 }
 
@@ -19852,12 +20213,13 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 }
 
+/* GPU-composited opacity pulse (avoids 60Hz main-thread RecalcStyle on mobile WebViews). */
 @keyframes ae-skel-shimmer {
-  0% {
-    background-position: 200% 0;
+  0%, 100% {
+    opacity: 0.4;
   }
-  100% {
-    background-position: -200% 0;
+  50% {
+    opacity: 0.92;
   }
 }
 
@@ -20070,6 +20432,10 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.t3-interrupt-link__short {
+  display: none;
 }
 
 .t3-interrupt-link:hover {
@@ -21755,21 +22121,7 @@ async function quickApproveSessionReview(approvalId: string) {
   gap: 6px;
 }
 
-.t3-queue-edit-form {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
 
-.t3-queue-edit-input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  font-size: 12px;
-}
 
 /* Subtle Assistant Skeleton while waiting on the final reply after working -> idle */
 .t3-finalizing-skeleton {
@@ -22182,10 +22534,25 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 600;
 }
 
-.t3-recall-bar__keys {
+.t3-recall-bar__state {
+  color: var(--ae-text-secondary);
+}
+
+.t3-recall-bar__actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
+}
+
+.t3-queue-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+/* A queued message is often long; give it room to be read, not a four-line slot. */
+.t3-composer-textarea--editing {
+  max-height: 50vh;
 }
 
 .t3-goal-hint-bar {
@@ -22433,6 +22800,21 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 12px;
 }
 
+@media (max-width: 820px), (hover: none), (pointer: coarse) {
+  .ws-vm-folder__actions {
+    display: inline-flex;
+  }
+
+  .ws-vm-folder__row:hover .ws-vm-folder__count {
+    display: inline;
+  }
+
+  .ws-vm-folder__act-btn {
+    width: 30px;
+    height: 30px;
+  }
+}
+
 @media (max-width: 820px) {
   .mobile-rail-scrim {
     display: block;
@@ -22455,8 +22837,33 @@ async function quickApproveSessionReview(approvalId: string) {
     box-shadow: var(--ae-shadow-popover);
   }
 
-  .session-rail__resizer {
+  .session-rail__resizer,
+  .stage-split-resizer {
     display: none;
+  }
+
+  .stage-side-dock {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    max-width: 100%;
+    min-width: 0;
+    z-index: 35;
+  }
+
+  .side-dock-icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .rail-mini-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .session-row {
+    padding: 9px 10px;
+    min-height: 48px;
   }
 
   .stage-mobile-only {
@@ -22465,10 +22872,12 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .stage-mode-swap-btn {
     display: inline-flex;
+    height: 32px;
+    padding: 0 8px;
   }
 
   .stage-bar {
-    height: 46px;
+    height: 48px;
     padding: 0 10px;
     gap: 6px;
     overflow: visible;
@@ -22515,34 +22924,76 @@ async function quickApproveSessionReview(approvalId: string) {
     justify-content: center;
   }
 
+  .t3-qa-opt-btn {
+    min-height: 38px;
+    padding: 7px 10px;
+  }
+
+  .t3-qa-input {
+    min-height: 38px;
+    font-size: 16px;
+  }
+
   .stage-bar__left {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 0;
+    min-width: 112px;
+    gap: 6px;
     overflow: hidden;
+  }
+
+  .stage-session-trigger {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 36px;
+    padding: 4px 8px 4px 6px;
   }
 
   .stage-bar__right {
     flex: 0 0 auto;
-    gap: 6px;
+    gap: 5px;
   }
 
-  .stage-desktop-only {
+  .stage-desktop-only,
+  .stage-rt,
+  .stage-status,
+  .stage-info-btn,
+  .ws-term-stage__hint {
     display: none !important;
   }
 
-  /* On narrow mobile bars, keep Background compact (icon + count only when active/open;
-     always reachable from the session long-press menu). */
-  .stage-bg-btn:not(.stage-bg-btn--active):not(.stage-bg-btn--open) {
+  /* Compact subagent/background pill on mobile so it never crowds out the session name */
+  .stage-bg-pill {
+    height: 32px;
+    min-width: 34px;
+    padding: 0 8px;
+    gap: 5px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-bg-pill__full {
     display: none;
   }
 
-  .stage-bg-btn {
-    padding: 0 7px;
-    gap: 4px;
+  .stage-bg-pill__compact {
+    display: inline;
   }
 
-  .stage-bg-label {
-    display: none;
+  .stage-acp-pill {
+    height: 32px;
+    padding: 0 8px;
+  }
+
+  .stage-sync-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
+
+  .stage-notified-pill {
+    max-width: 96px;
+    padding: 2px 6px;
+    flex-shrink: 1;
   }
 
   .stage-notes-btn {
@@ -22558,12 +23009,25 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .stage-compact-btn,
-  .stage-session-btn {
+  .stage-compact-btn {
     white-space: nowrap;
     flex-shrink: 0;
     padding-left: 10px;
     padding-right: 10px;
+  }
+
+  .stage-session-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px !important;
+    padding: 0 !important;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-session-btn__label {
+    display: none;
   }
 
   .stage-icon-btn {
@@ -22576,8 +23040,41 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .composer-input {
+  .composer-input,
+  .t3-composer-textarea {
     font-size: 16px;
+  }
+
+  .t3-working-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 2px 6px;
+  }
+
+  .t3-bg-badge {
+    max-width: 100%;
+  }
+
+  .t3-interrupt-link__full {
+    display: none;
+  }
+
+  .t3-interrupt-link__short {
+    display: inline;
+  }
+
+  .t3-queue-send-hint {
+    display: none;
+  }
+
+  .t3-queue-send-btn {
+    height: 30px;
+    padding: 0 10px;
+  }
+
+  .t3-queue-icon-btn {
+    width: 30px;
+    height: 30px;
   }
 
   .t3-composer-bar {
@@ -22593,11 +23090,22 @@ async function quickApproveSessionReview(approvalId: string) {
     gap: 5px;
   }
 
+  .t3-dock-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .t3-send-btn {
+    width: 34px;
+    height: 34px;
+  }
+
   .t3-hotkey-pill {
     display: none !important;
   }
 
   .t3-model-pill {
+    height: 30px;
     max-width: 148px;
   }
 
@@ -22611,14 +23119,16 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 
   .t3-stop-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
   .t3-quick-send-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
@@ -22643,10 +23153,30 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 @media (max-width: 560px) {
-  .stage-rt,
-  .stage-status,
-  .stage-info-btn {
+  .stage-sync-pill > span {
     display: none;
+  }
+
+  .stage-notified-pill {
+    padding: 3px 6px;
+  }
+
+  .stage-notified-pill__text,
+  .stage-notified-pill__close {
+    display: none;
+  }
+
+  .t3-queue-tray__hint {
+    display: none;
+  }
+
+  .t3-queue-item {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .t3-queue-actions {
+    margin-left: auto;
   }
 }
 </style>

@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -1255,7 +1255,14 @@ fn replace_executable(staged: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
-    let target = DAEMON_TARGET_TRIPLE.to_ascii_lowercase();
+    pick_github_asset_for_target(assets, DAEMON_TARGET_TRIPLE)
+}
+
+pub(crate) fn pick_github_asset_for_target(
+    assets: &[Value],
+    target_triple: &str,
+) -> (Option<String>, Option<String>) {
+    let target = target_triple.to_ascii_lowercase();
     let arch_hint = if target.contains("aarch64") || target.contains("arm64") {
         "aarch64"
     } else {
@@ -1470,11 +1477,12 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
 
     let cur = SemVer::parse(DAEMON_VERSION);
     let avail = SemVer::parse(&manifest.version);
-    let update_available = match (&cur, &avail) {
+    let version_is_newer = match (&cur, &avail) {
         (Some(c), Some(a)) => a > c,
         _ => manifest.version.trim_start_matches('v') != DAEMON_VERSION,
     };
     let asset = manifest.assets.get(DAEMON_TARGET_TRIPLE);
+    let update_available = version_is_newer && asset.is_some();
     if let Some(a) = asset {
         validate_custom_manifest_url(&a.url)
             .map_err(|e| format!("invalid release asset.url in custom manifest: {e}"))?;
@@ -1509,6 +1517,10 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("Update v{avail_str} available from custom manifest.")
+        } else if version_is_newer {
+            format!(
+                "Release v{avail_str} is still building for {DAEMON_TARGET_TRIPLE} — update will appear once its binary is published."
+            )
         } else if drift {
             "On-disk binary is newer than the running daemon — restart to activate.".into()
         } else {
@@ -1609,6 +1621,82 @@ pub(crate) fn select_best_github_release<'a>(
     best
 }
 
+/// Select the highest non-draft GitHub release matching `allow_prerelease`, capped at
+/// `<= target_cap`, AND containing a downloadable binary for `target_triple`.
+///
+/// Prevents advertising a partially-published release (e.g. while macOS arm64 is still building
+/// or queued) as "update ready" on a platform whose binary does not exist yet.
+pub(crate) fn select_best_github_release_for_target<'a>(
+    releases: &'a [Value],
+    allow_prerelease: bool,
+    target_cap: Option<&SemVer>,
+    target_triple: &str,
+) -> Option<(SemVer, &'a Value)> {
+    let mut best: Option<(SemVer, &'a Value)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_pre && !allow_prerelease {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        if ver.is_prerelease() && !allow_prerelease {
+            continue;
+        }
+        if let Some(cap) = target_cap {
+            if &ver > cap {
+                continue;
+            }
+        }
+        let assets = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        if pick_github_asset_for_target(assets, target_triple).0.is_none() {
+            continue;
+        }
+        if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
+            best = Some((ver, rel));
+        }
+    }
+    best
+}
+
+/// Resolve which release should be presented to this host given the newest release overall
+/// (`highest_any`) and the newest release that actually carries a binary for this host
+/// (`highest_for_target`).
+/// Returns `(selected_release, pending_newer_version_still_building)`.
+pub(crate) fn resolve_target_ready_release<'a>(
+    current: Option<&SemVer>,
+    highest_any: Option<(SemVer, &'a Value)>,
+    highest_for_target: Option<(SemVer, &'a Value)>,
+) -> (Option<(SemVer, &'a Value)>, Option<SemVer>) {
+    let pending_newer = match (&highest_any, &highest_for_target) {
+        (Some((any_ver, _)), Some((target_ver, _))) if any_ver > target_ver => {
+            Some(any_ver.clone())
+        }
+        (Some((any_ver, _)), None) if current.map(|c| any_ver > c).unwrap_or(true) => {
+            Some(any_ver.clone())
+        }
+        _ => None,
+    };
+
+    // Prefer the highest release that ACTUALLY has a downloadable binary for this target so
+    // an older client can still upgrade to the latest complete build; fall back to `highest_any`
+    // only for informational metadata when no target-ready release exists at all.
+    let selected = highest_for_target.or(highest_any);
+    (selected, pending_newer)
+}
+
 async fn check_github_releases(
     state: &AppState,
     repo: &str,
@@ -1653,7 +1741,16 @@ async fn check_github_releases(
         .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
 
     let allow_prerelease = matches!(channel, "alpha" | "beta" | "nightly");
-    let best = select_best_github_release(&releases, allow_prerelease, target_cap);
+    let cur_ver = SemVer::parse(DAEMON_VERSION);
+    let highest_any = select_best_github_release(&releases, allow_prerelease, target_cap);
+    let highest_for_target = select_best_github_release_for_target(
+        &releases,
+        allow_prerelease,
+        target_cap,
+        DAEMON_TARGET_TRIPLE,
+    );
+    let (best, pending_newer_ver) =
+        resolve_target_ready_release(cur_ver.as_ref(), highest_any, highest_for_target);
 
     let drift = detect_binary_drift();
     let bin_dir = daemon_bin_dir();
@@ -1687,8 +1784,6 @@ async fn check_github_releases(
         });
     };
 
-    let cur_ver = SemVer::parse(DAEMON_VERSION);
-    let update_available = cur_ver.map(|c| best_ver > c).unwrap_or(false);
     let avail_str = rel
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -1701,6 +1796,10 @@ async fn check_github_releases(
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
     let (asset_url, asset_name) = pick_github_asset(assets);
+    let version_is_newer = cur_ver.map(|c| best_ver > c).unwrap_or(false);
+    // Never advertise an update as ready unless this release actually provides a downloadable
+    // binary for THIS host's architecture/OS.
+    let update_available = version_is_newer && asset_url.is_some();
     // GitHub `browser_download_url` assets (`SHA256SUMS.txt`, `releases.json`) always respond
     // with HTTP 302 to `release-assets.githubusercontent.com`. Use a separate unauthenticated
     // redirect-following HTTPS client so the API Bearer token is never leaked on redirects and
@@ -1784,6 +1883,10 @@ async fn check_github_releases(
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("New {channel} release v{avail_str} is available.")
+        } else if let Some(ref pending_ver) = pending_newer_ver {
+            format!(
+                "Release v{pending_ver} is still building for {DAEMON_TARGET_TRIPLE} — update will appear automatically once all platform binaries finish publishing."
+            )
         } else if drift {
             "On-disk binary is newer than the running daemon — restart to activate.".into()
         } else {
@@ -2048,7 +2151,13 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
         _ => {
             if check.asset_url.is_some() && cfg.channel != "git" {
                 "release"
-            } else if cfg.source_repo_dir.is_some() {
+            } else if cfg.source_repo_dir.is_some()
+                && (cfg.channel == "git" || detect_source_repo_dir().is_some())
+            {
+                // Only fall back to rebuilding from source when this daemon actually runs from
+                // (or was pointed at) a source checkout. A release build that merely finds a
+                // MetroDeck project workspace must not try to compile it: that can't update the
+                // desktop app, and a release with no asset for this platform should say so.
                 "git"
             } else {
                 "release"
@@ -2169,7 +2278,7 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
             );
             emit_update_state_changed(&state);
             if req.auto_restart {
-                let _ = schedule_self_restart();
+                tokio::spawn(restart_when_compute_jobs_finish(state.clone()));
             }
         }
         Err(err) => {
@@ -2182,6 +2291,79 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
             emit_update_state_changed(&state);
         }
     }
+}
+
+/// `cargo` / `npm` as commands that still work when the daemon was started without the login
+/// shell's PATH (macOS app launched from Finder, launchd, systemd, Windows services): rustup and
+/// Homebrew install into folders that are only on PATH through shell profiles.
+fn build_tool_command(name: &str) -> Command {
+    let Some(path) = locate_build_tool(name) else {
+        return Command::new(name);
+    };
+    let mut cmd = Command::new(&path);
+    // npm's launcher runs `env node`, and cargo calls rustc/rustup proxies by name, so the tool's
+    // own folder has to be on the child's PATH too.
+    if let Some(dir) = path.parent() {
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Some(cur) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&cur));
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+    cmd
+}
+
+fn locate_build_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    dirs.extend(build_tool_fallback_dirs(home.map(PathBuf::from)));
+    locate_build_tool_in(name, dirs)
+}
+
+fn locate_build_tool_in(name: &str, dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    let file_names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
+    } else {
+        vec![name.to_string()]
+    };
+    dirs.into_iter()
+        .flat_map(|d| file_names.iter().map(move |f| d.join(f)))
+        .find(|p| p.is_file())
+}
+
+fn build_tool_fallback_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    if let Some(home) = home {
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+    }
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        dirs.push(PathBuf::from(prefix).join("bin"));
+        // Versioned Homebrew Node formulae (node@24, …) are keg-only: not linked into bin/.
+        if let Ok(entries) = std::fs::read_dir(PathBuf::from(prefix).join("opt")) {
+            let mut kegs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("node"))
+                .map(|e| e.path().join("bin"))
+                .collect();
+            kegs.sort();
+            kegs.reverse();
+            dirs.extend(kegs);
+        }
+    }
+    if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("nodejs"));
+        }
+    }
+    dirs
 }
 
 async fn apply_git_source_update(
@@ -2231,7 +2413,7 @@ async fn apply_git_source_update(
             "Building metrodeck-daemon (debug profile)…"
         },
     );
-    let mut build_cmd = Command::new("cargo");
+    let mut build_cmd = build_tool_command("cargo");
     build_cmd
         .current_dir(repo)
         .args(["build", "--bin", "metrodeck-daemon"]);
@@ -2272,7 +2454,7 @@ async fn apply_git_source_update(
             "building",
             format!("Rebuilding installed companion tools ({})…", names.join(", ")),
         );
-        let mut tcmd = Command::new("cargo");
+        let mut tcmd = build_tool_command("cargo");
         tcmd.current_dir(repo).arg("build");
         if is_release {
             tcmd.arg("--release");
@@ -2326,7 +2508,7 @@ async fn apply_git_source_update(
             let dash = Path::new(dash_str);
             if dash.join("package.json").is_file() {
                 set_job_phase("building", "Building MetroDeck UI (npm run build)…");
-                let npm_out = Command::new("npm")
+                let npm_out = build_tool_command("npm")
                     .current_dir(dash)
                     .args(["run", "build"])
                     .output()
@@ -2965,6 +3147,51 @@ fn strip_sensitive_restart_args(args: &[String]) -> (Vec<String>, Vec<(&'static 
     (clean, envs)
 }
 
+/// Longest a restart waits for running compute jobs: a job can run for an hour at most.
+const COMPUTE_DRAIN_MAX_WAIT: Duration = Duration::from_secs(3_660);
+
+/// Restart to activate an update, but only once the compute jobs this daemon is running are done:
+/// a restart in the middle of one ends it. New jobs are refused meanwhile, so the wait has an end.
+pub(crate) async fn restart_when_compute_jobs_finish(state: AppState) {
+    state.compute.begin_drain();
+    let started = Instant::now();
+    let mut last_reported = usize::MAX;
+    loop {
+        let running = state.compute.active_total();
+        if running == 0 {
+            break;
+        }
+        if started.elapsed() >= COMPUTE_DRAIN_MAX_WAIT {
+            push_job_log(format!(
+                "[restarting] {running} compute job(s) still running after an hour; restarting anyway"
+            ));
+            break;
+        }
+        if running != last_reported {
+            last_reported = running;
+            let msg = format!(
+                "Update installed. Restarting once {running} running compute job(s) finish."
+            );
+            push_job_log(format!("[waiting] {msg}"));
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.message = Some(msg);
+            }
+            emit_update_state_changed(&state);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    if let Err(e) = schedule_self_restart() {
+        state.compute.end_drain();
+        if let Ok(mut guard) = runtime_state().lock() {
+            guard.job.state = "failed".into();
+            guard.job.finished_at = Some(Utc::now());
+            guard.job.error = Some(e.clone());
+            guard.job.logs.push(format!("[failed] {e}"));
+        }
+        emit_update_state_changed(&state);
+    }
+}
+
 /// Spawn a detached replacement `metrodeck-daemon` with the same CLI args and exit cleanly so the new
 /// binary binds the same port immediately.
 pub fn schedule_self_restart() -> Result<(), String> {
@@ -3369,9 +3596,12 @@ pub async fn api_update_apply(
 pub const CLIENT_VERSION_HEADER: &str = "x-metrodeck-client-version";
 
 const CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS: u64 = 15 * 60;
+const CLIENT_VERSION_GLOBAL_COOLDOWN_SECS: u64 = 10 * 60;
 
 static HIGHEST_OBSERVED_CLIENT_VERSION: OnceLock<Mutex<Option<SemVer>>> = OnceLock::new();
 static SELF_AUTO_SYNC_LAST_ATTEMPT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+static SELF_AUTO_SYNC_GLOBAL_LAST_ATTEMPT: OnceLock<Mutex<Option<std::time::Instant>>> =
     OnceLock::new();
 
 fn highest_client_version_lock() -> &'static Mutex<Option<SemVer>> {
@@ -3380,6 +3610,41 @@ fn highest_client_version_lock() -> &'static Mutex<Option<SemVer>> {
 
 fn self_auto_sync_cooldown_lock() -> &'static Mutex<HashMap<String, std::time::Instant>> {
     SELF_AUTO_SYNC_LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn self_auto_sync_global_cooldown_lock() -> &'static Mutex<Option<std::time::Instant>> {
+    SELF_AUTO_SYNC_GLOBAL_LAST_ATTEMPT.get_or_init(|| Mutex::new(None))
+}
+
+/// Latch `HIGHEST_OBSERVED_CLIENT_VERSION` monotonically without ever exceeding a verified
+/// release ceiling (preventing permanent fleet target poisoning via spoofed version headers).
+fn latch_verified_client_version(observed: &SemVer, verified_ceiling: &SemVer) {
+    let capped = if observed > verified_ceiling {
+        verified_ceiling
+    } else {
+        observed
+    };
+    if let Ok(mut guard) = highest_client_version_lock().lock() {
+        let should_update = guard.as_ref().map_or(true, |prev| capped > prev);
+        if should_update {
+            *guard = Some(capped.clone());
+        }
+    }
+}
+
+/// Return the highest release version verified from GitHub Releases or custom manifest checks
+/// (never an unverified client header).
+fn last_verified_release_semver() -> Option<SemVer> {
+    runtime_state().lock().ok().and_then(|g| {
+        let check = g.last_check.as_ref()?;
+        if !matches!(check.source.as_str(), "github_releases" | "custom_manifest") {
+            return None;
+        }
+        check
+            .available_version
+            .as_deref()
+            .and_then(SemVer::parse)
+    })
 }
 
 pub fn highest_observed_client_version() -> Option<String> {
@@ -3467,7 +3732,7 @@ async fn has_active_acp_turn(state: &AppState) -> bool {
     };
     for spec in sessions {
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-            if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+            if let Some(snap) = state.acp.live_meta(&spec.entity_id).await {
                 if matches!(snap.status, Some(metrodeck_protocol::EntityStatus::Working)) {
                     return true;
                 }
@@ -3477,30 +3742,50 @@ async fn has_active_acp_turn(state: &AppState) -> bool {
     false
 }
 
-/// Record an authenticated client's version (from `X-MetroDeck-Client-Version`) monotonically and,
-/// if this daemon is an older standalone server with `auto_sync_to_client_version` enabled,
-/// schedule a cooldown-guarded background self-update up to that client version.
-pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str) {
+/// Record an authenticated Owner/Admin client's version (from `X-MetroDeck-Client-Version`)
+/// and, if this daemon is an older standalone server with `auto_sync_to_client_version` enabled,
+/// schedule a globally cooldown-guarded background self-update up to that client version.
+///
+/// Security (FED-R8-M2):
+/// - Restricted strictly to Owner/Admin identities (Viewer and unauthenticated callers ignored).
+/// - Enforces a daemon-wide 10-minute global cooldown regardless of distinct version strings.
+/// - Never latches `HIGHEST_OBSERVED_CLIENT_VERSION` above a verified GitHub release version.
+pub fn observe_authenticated_client_version(
+    state: &AppState,
+    raw_version: &str,
+    oidc: Option<&crate::auth::VerifiedOidcIdentity>,
+    verified_op: Option<&crate::auth::VerifiedOperatorAuth>,
+) {
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return;
+    }
+    let collab_cfg = crate::collab::get_collab_config(state);
+    let scope = crate::collab::resolve_daemon_collab_scope(state, &collab_cfg);
+    let role = crate::collab::resolve_actor_role(state, &scope, oidc, verified_op);
+    if !matches!(
+        role,
+        metrodeck_protocol::CollabRole::Owner | metrodeck_protocol::CollabRole::Admin
+    ) {
+        return;
+    }
+
     let Some(parsed) = SemVer::parse(raw_version) else {
         return;
     };
-    let highest = {
-        let Ok(mut guard) = highest_client_version_lock().lock() else {
-            return;
-        };
-        let updated = match guard.as_ref() {
-            Some(prev) if &parsed > prev => {
-                *guard = Some(parsed.clone());
-                parsed
-            }
-            Some(prev) => prev.clone(),
-            None => {
-                *guard = Some(parsed.clone());
-                parsed
-            }
-        };
-        updated
+
+    // Only latch immediately up to an already-verified release ceiling (or local DAEMON_VERSION).
+    // Never latch an arbitrary unverified client header (e.g. `999.0.0`) before GitHub confirms it.
+    let known_ceiling = match (SemVer::parse(DAEMON_VERSION), last_verified_release_semver()) {
+        (Some(cur), Some(rel)) => Some(if rel > cur { rel } else { cur }),
+        (Some(cur), None) => Some(cur),
+        (None, Some(rel)) => Some(rel),
+        (None, None) => None,
     };
+    if let Some(ref ceiling) = known_ceiling {
+        latch_verified_client_version(&parsed, ceiling);
+    }
 
     let env_disabled = std::env::var("MDT_DISABLE_CLIENT_VERSION_AUTO_SYNC")
         .ok()
@@ -3508,7 +3793,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
     let cfg = load_update_config(state);
     let check = SelfAutoSyncCheck {
         current_version: DAEMON_VERSION.to_string(),
-        observed_client_version: highest.to_string(),
+        observed_client_version: parsed.to_string(),
         client_only: state.config.client_only,
         is_local_dev_binary: is_local_dev_binary(),
         auto_sync_enabled: cfg.auto_sync_to_client_version,
@@ -3519,27 +3804,38 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         return;
     }
 
-    let target_str = highest.to_string();
+    let target_str = parsed.to_string();
     let should_trigger = {
-        let Ok(mut cooldowns) = self_auto_sync_cooldown_lock().lock() else {
+        let Ok(mut global_last) = self_auto_sync_global_cooldown_lock().lock() else {
             return;
         };
         let now = std::time::Instant::now();
-        let in_cooldown = cooldowns.get(&target_str).is_some_and(|last| {
-            now.duration_since(*last)
-                < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
-        });
-        if in_cooldown {
+        if global_last.is_some_and(|last| {
+            now.duration_since(last)
+                < std::time::Duration::from_secs(CLIENT_VERSION_GLOBAL_COOLDOWN_SECS)
+        }) {
             false
         } else {
-            if cooldowns.len() > 32 {
-                cooldowns.retain(|_, last| {
-                    now.duration_since(*last)
-                        < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
-                });
+            let Ok(mut cooldowns) = self_auto_sync_cooldown_lock().lock() else {
+                return;
+            };
+            let in_target_cooldown = cooldowns.get(&target_str).is_some_and(|last| {
+                now.duration_since(*last)
+                    < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+            });
+            if in_target_cooldown {
+                false
+            } else {
+                if cooldowns.len() > 32 {
+                    cooldowns.retain(|_, last| {
+                        now.duration_since(*last)
+                            < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+                    });
+                }
+                cooldowns.insert(target_str.clone(), now);
+                *global_last = Some(now);
+                true
             }
-            cooldowns.insert(target_str.clone(), now);
-            true
         }
     };
     if !should_trigger {
@@ -3547,6 +3843,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
     }
 
     let bg_state = state.clone();
+    let parsed_target = parsed.clone();
     tokio::spawn(async move {
         // Wait briefly for any live streaming ACP turns to settle before swapping/restarting
         // (detached tmux sessions survive daemon restarts with zero interruption).
@@ -3559,7 +3856,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         tracing::info!(
             current_version = %DAEMON_VERSION,
             target_version = %target_str,
-            "Authenticated client reported newer MetroDeck version; auto-syncing daemon to match"
+            "Authenticated Owner/Admin client reported newer MetroDeck version; auto-syncing daemon to match"
         );
         match trigger_self_update_for_infra_target(
             &bg_state,
@@ -3571,6 +3868,16 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         .await
         {
             Ok(val) => {
+                // Only latch HIGHEST_OBSERVED_CLIENT_VERSION up to the verified release returned
+                // by the update check (never the unverified header value if higher than published).
+                if let Some(verified_avail) = val
+                    .get("available_version")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(SemVer::parse)
+                    .or_else(last_verified_release_semver)
+                {
+                    latch_verified_client_version(&parsed_target, &verified_avail);
+                }
                 let status = val
                     .get("status")
                     .and_then(serde_json::Value::as_str)
@@ -3719,12 +4026,7 @@ pub async fn trigger_self_update_for_infra_target(
                 guard.job.restart_required = true;
             }
             emit_update_state_changed(state);
-            schedule_self_restart().map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": e })),
-                )
-            })?;
+            tokio::spawn(restart_when_compute_jobs_finish(state.clone()));
             return Ok(json!({
                 "ok": true,
                 "status": "restarting",
@@ -4295,6 +4597,73 @@ mod tests {
     }
 
     #[test]
+    fn select_best_github_release_for_target_skips_partial_releases_missing_host_binary() {
+        let releases = vec![
+            // v0.3.24 published Linux/Windows only while macOS arm64 is still building
+            json!({
+                "tag_name": "v0.3.24",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "metrodeck-daemon-linux-x86_64", "browser_download_url": "https://example.invalid/linux" },
+                    { "name": "metrodeck-daemon-windows-x86_64.exe", "browser_download_url": "https://example.invalid/win.exe" }
+                ]
+            }),
+            // v0.3.23 has all platforms including macOS arm64
+            json!({
+                "tag_name": "v0.3.23",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "metrodeck-daemon-linux-x86_64", "browser_download_url": "https://example.invalid/linux-23" },
+                    { "name": "metrodeck-daemon-darwin-aarch64", "browser_download_url": "https://example.invalid/mac-23" }
+                ]
+            }),
+        ];
+
+        // Linux sees v0.3.24 ready immediately
+        let linux_any = select_best_github_release(&releases, true, None);
+        let linux_target = select_best_github_release_for_target(
+            &releases,
+            true,
+            None,
+            "x86_64-unknown-linux-gnu",
+        );
+        let (linux_sel, linux_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.23").as_ref(),
+            linux_any,
+            linux_target,
+        );
+        assert_eq!(linux_sel.unwrap().0.to_string(), "0.3.24");
+        assert!(linux_pending.is_none());
+
+        // macOS arm64 on v0.3.23 does NOT see v0.3.24 as ready yet, and knows v0.3.24 is still building
+        let mac_any = select_best_github_release(&releases, true, None);
+        let mac_target = select_best_github_release_for_target(
+            &releases,
+            true,
+            None,
+            "aarch64-apple-darwin",
+        );
+        let (mac_sel, mac_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.23").as_ref(),
+            mac_any,
+            mac_target,
+        );
+        assert_eq!(mac_sel.unwrap().0.to_string(), "0.3.23");
+        assert_eq!(mac_pending.unwrap().to_string(), "0.3.24");
+
+        // macOS arm64 on v0.3.22 gets offered v0.3.23 (the newest complete build for macOS)
+        let (mac_old_sel, mac_old_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.22").as_ref(),
+            select_best_github_release(&releases, true, None),
+            select_best_github_release_for_target(&releases, true, None, "aarch64-apple-darwin"),
+        );
+        assert_eq!(mac_old_sel.unwrap().0.to_string(), "0.3.23");
+        assert_eq!(mac_old_pending.unwrap().to_string(), "0.3.24");
+    }
+
+    #[test]
     fn should_auto_sync_self_to_client_version_enforces_upward_only_and_safety_guards() {
         let base = SelfAutoSyncCheck {
             current_version: "0.3.10".into(),
@@ -4388,6 +4757,98 @@ mod tests {
             Some("policy_disabled")
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_tool_lookup_finds_tools_outside_path() {
+        let dir = std::env::temp_dir().join(format!("md-build-tool-{}", std::process::id()));
+        let bin = dir.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let name = "md-fake-build-tool";
+        let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+        std::fs::write(bin.join(&file), b"").unwrap();
+        // Not on PATH: only reachable through the per-user rustup fallback folder.
+        let dirs = super::build_tool_fallback_dirs(Some(dir.clone()));
+        let found = super::locate_build_tool_in(name, dirs);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(bin.join(file)));
+    }
+
+    #[test]
+    fn fed_r8_m2_client_version_observer_blocks_viewer_unauth_and_unverified_version_poisoning() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-fed-r8-m2-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.primary_email = Some("owner@example.com".into());
+        crate::account_sync::save_profile(&state, &mut profile).unwrap();
+
+        // Reset global state for test isolation
+        *highest_client_version_lock().lock().unwrap() = None;
+        *self_auto_sync_global_cooldown_lock().lock().unwrap() = None;
+
+        // 1. Unauthenticated caller must NEVER latch HIGHEST_OBSERVED_CLIENT_VERSION
+        observe_authenticated_client_version(&state, "999.0.0", None, None);
+        assert!(highest_observed_client_version().is_none());
+
+        // 2. Viewer OIDC identity must NEVER latch HIGHEST_OBSERVED_CLIENT_VERSION
+        let viewer = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let op = crate::auth::VerifiedOperatorAuth { method: "oidc_jwt" };
+        observe_authenticated_client_version(&state, "999.0.0", Some(&viewer), Some(&op));
+        assert!(highest_observed_client_version().is_none());
+
+        // 3. Even Owner sending spoofed `999.0.0` must NOT poison HIGHEST_OBSERVED_CLIENT_VERSION
+        // above DAEMON_VERSION / verified GitHub release version!
+        let owner = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-owner".into(),
+            email: Some("owner@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        observe_authenticated_client_version(&state, "999.0.0", Some(&owner), Some(&op));
+        assert_ne!(
+            highest_observed_client_version().as_deref(),
+            Some("999.0.0"),
+            "unverified header value 999.0.0 must NEVER poison HIGHEST_OBSERVED_CLIENT_VERSION"
+        );
+
+        // 4. latch_verified_client_version strictly caps at the verified release version.
+        //    Reset the global latch first so any background GitHub release check spawned by
+        //    step 3 (e.g., when a newer release tag exists on GitHub than local `DAEMON_VERSION`)
+        //    cannot race with this pure unit assertion.
+        *highest_client_version_lock().lock().unwrap() = None;
+        let spoofed = SemVer::parse("999.0.0").unwrap();
+        let verified_release = SemVer::parse("0.3.25").unwrap();
+        latch_verified_client_version(&spoofed, &verified_release);
+        let latched = highest_observed_client_version().unwrap();
+        let latched_sv = SemVer::parse(&latched).unwrap();
+        let max_allowed = std::cmp::max(
+            SemVer::parse(DAEMON_VERSION).unwrap(),
+            verified_release,
+        );
+        assert!(
+            latched_sv <= max_allowed,
+            "latched version {latched_sv} exceeded verified ceiling {max_allowed}"
+        );
+
+        *highest_client_version_lock().lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

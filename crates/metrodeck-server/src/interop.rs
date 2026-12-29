@@ -65,6 +65,10 @@ const VALUE_ENV_KEYS: &[&str] = &[
     "AE_PROJECT_ID",
     "AE_CONVERSATION_ID",
     "AE_GIT_PIPELINE_MODE",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_BUG_COMMAND",
     "TERM",
     "COLORTERM",
 ];
@@ -288,6 +292,15 @@ pub fn build_windows_interop_env(
     out
 }
 
+fn build_windows_git_credential_helper_value(
+    distro: &str,
+    helper_str: &str,
+) -> Option<String> {
+    let quoted_distro = crate::infra_registry::shell_single_quote(distro).ok()?;
+    let quoted_helper = crate::infra_registry::shell_single_quote(helper_str).ok()?;
+    Some(format!("!wsl.exe -d {quoted_distro} --exec {quoted_helper}"))
+}
+
 /// Wire Windows `git.exe` inside a WSL → Windows session to delegate HTTPS credentials back into
 /// WSL's isolated `git-credential-ae` helper (which queries MetroDeck's JIT broker / Bitwarden
 /// with zero plaintext on disk!) via `GIT_CONFIG_COUNT` forwarded through `WSLENV`.
@@ -299,15 +312,15 @@ pub fn attach_windows_git_credential_bridge(
         return;
     };
     let helper_str = helper_posix_path.to_string_lossy();
+    let Some(helper_value) = build_windows_git_credential_helper_value(&distro, &helper_str) else {
+        return;
+    };
     let pairs: [(&str, String); 7] = [
         ("GIT_CONFIG_COUNT", "3".into()),
         ("GIT_CONFIG_KEY_0", "credential.helper".into()),
         ("GIT_CONFIG_VALUE_0", String::new()),
         ("GIT_CONFIG_KEY_1", "credential.helper".into()),
-        (
-            "GIT_CONFIG_VALUE_1",
-            format!("!wsl.exe -d {distro} --exec {helper_str}"),
-        ),
+        ("GIT_CONFIG_VALUE_1", helper_value),
         ("GIT_CONFIG_KEY_2", "safe.directory".into()),
         ("GIT_CONFIG_VALUE_2", "*".into()),
     ];
@@ -1176,5 +1189,36 @@ mod tests {
             parse_wsl_list_output(&utf16),
             vec!["Ubuntu-22.04".to_string(), "Debian".to_string()]
         );
+    }
+
+    #[test]
+    fn net_r7_m5_value_env_keys_forward_claude_telemetry_opt_out_flags() {
+        for key in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_BUG_COMMAND",
+        ] {
+            assert!(
+                VALUE_ENV_KEYS.contains(&key),
+                "VALUE_ENV_KEYS must include {key} so WSL/Windows interop preserves telemetry opt-outs"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_git_credential_bridge_shell_quotes_distro_and_helper_path() {
+        let val = build_windows_git_credential_helper_value(
+            "Ubuntu;id",
+            "/tmp/my dir/it's-helper",
+        )
+        .expect("valid single-quoted command");
+        assert_eq!(
+            val,
+            "!wsl.exe -d 'Ubuntu;id' --exec '/tmp/my dir/it'\\''s-helper'"
+        );
+        // Rejects newlines/NUL
+        assert!(build_windows_git_credential_helper_value("Ubuntu\nid", "/bin/h").is_none());
+        assert!(build_windows_git_credential_helper_value("Ubuntu", "/bin/h\0x").is_none());
     }
 }

@@ -10,8 +10,8 @@ use metrodeck_protocol::{
     ToolDefinition, ToolInvokeRequest, UpdateProjectInfrasRequest, UpdateTaskRequest,
     UpdateUsageConfigRequest, UpsertEntityRequest, UpsertProviderIntegrationRequest,
 };
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -26,10 +26,57 @@ fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (code, Json(json!({ "ok": false, "error": msg.into() })))
 }
 
-pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
+pub(crate) fn resolve_health_auth_summary(
+    state: &AppState,
+    is_non_loopback_peer: bool,
+) -> (
+    metrodeck_protocol::InfraAuthMode,
+    Option<metrodeck_protocol::InfraAuthMode>,
+    bool,
+) {
+    let local_cfg = crate::infra_registry::get_local_infra_config(state);
+    let peer_listener_active = state.peer_listener.is_active();
+    let peer_auth_mode = if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+        Some(state.config.auth_mode)
+    } else if local_cfg.enabled
+        && local_cfg.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+    {
+        Some(local_cfg.auth_mode)
+    } else {
+        None
+    };
+    let effective_auth_mode =
+        if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+            state.config.auth_mode
+        } else if is_non_loopback_peer {
+            peer_auth_mode.unwrap_or(metrodeck_protocol::InfraAuthMode::Disabled)
+        } else {
+            metrodeck_protocol::InfraAuthMode::Disabled
+        };
+    (effective_auth_mode, peer_auth_mode, peer_listener_active)
+}
+
+pub async fn health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<axum::extract::Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult<Value> {
     let latest_seq = state.store.latest_seq().unwrap_or(0);
-    let auth_mode = state.config.auth_mode;
-    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc {
+    let has_forwarded = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-connecting-ip");
+    let is_non_loopback_peer = connect_info
+        .as_ref()
+        .is_some_and(|axum::extract::Extension(ConnectInfo(addr))| !addr.ip().is_loopback())
+        || has_forwarded;
+
+    let (auth_mode, peer_auth_mode, peer_listener_active) =
+        resolve_health_auth_summary(&state, is_non_loopback_peer);
+    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc
+        || peer_auth_mode == Some(metrodeck_protocol::InfraAuthMode::Oidc)
+    {
         Some(crate::auth::daemon_oidc_audience_configured(&state))
     } else {
         None
@@ -40,6 +87,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "instance_id": state.instance_id,
         "auth_mode": auth_mode,
         "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
+        "peer_listener_active": peer_listener_active,
         "client_only": state.config.client_only,
         "headless": state.config.headless,
         "can_host_local_sessions": state.config.can_host_local_sessions(),
@@ -52,6 +100,9 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "latest_seq": latest_seq,
         "time": Utc::now(),
     });
+    if let Some(pm) = peer_auth_mode {
+        payload["peer_auth_mode"] = json!(pm);
+    }
     if let Some(configured) = oidc_audience_configured {
         payload["oidc_audience_configured"] = json!(configured);
     }
@@ -63,36 +114,18 @@ pub async fn dashboard_overview(State(state): State<AppState>) -> ApiResult<Dash
         .store
         .latest_seq()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let infra_nodes = state
-        .store
-        .list_infra_snapshots()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let pending_approvals = state
-        .store
-        .list_approvals(true)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
-    let active_agents = state
-        .store
-        .list_agent_sessions()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .filter(|a| !matches!(a.status, EntityStatus::Stopped | EntityStatus::Error))
-        .count();
-    let active_projects = state
-        .store
-        .list_projects()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
-    let open_tasks = state
-        .store
-        .count_open_tasks()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let registered_tools = state
-        .store
-        .list_tools()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
+    let store_bg = state.store.clone();
+    let (
+        infra_nodes,
+        (pending_approvals, active_agents, active_projects, open_tasks, registered_tools),
+    ) = tokio::task::spawn_blocking(move || {
+        let infra_nodes = store_bg.list_infra_snapshots()?;
+        let counts = store_bg.dashboard_overview_counts()?;
+        Ok::<_, metrodeck_store::StoreError>((infra_nodes, counts))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("overview join error: {e}")))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(DashboardOverview {
         server_time: Utc::now(),
@@ -341,14 +374,14 @@ async fn teardown_project_resources(
             }
         }
         for sess_name in tmux_targets {
-            if let Ok(out) = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &format!("={sess_name}")])
-                .output()
-                .await
+            if crate::tmux::kill_session_for(
+                &sess_name,
+                agent.execution_target,
+                agent.execution_distro.as_deref(),
+            )
+            .await
             {
-                if out.status.success() {
-                    summary.tmux_sessions_killed += 1;
-                }
+                summary.tmux_sessions_killed += 1;
             }
         }
 
@@ -367,7 +400,9 @@ async fn teardown_project_resources(
     }
 
     // 2. Kill and remove every live VM/SSH terminal session for this project
-    let closed_terms = state.vm_terminals.close_for_project(project_id);
+    let closed_terms = state
+        .vm_terminals
+        .close_for_project_with_store(state, project_id);
     summary.vm_terminals_closed = closed_terms.len();
     for term_id in closed_terms {
         let _ = state.store.append_event(
@@ -517,8 +552,34 @@ pub async fn delete_project(
 pub async fn update_project_infras(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdateProjectInfrasRequest>,
+    Json(mut body): Json<UpdateProjectInfrasRequest>,
 ) -> ApiResult<Value> {
+    // Security (APP-R7-H3): validate every per-infra binding `workspace_path` against sensitive
+    // system/home/daemon directories and reject remote URLs.
+    for binding in &mut body.infra_bindings {
+        if let Some(raw_ws) = binding.workspace_path.as_deref() {
+            let trimmed = raw_ws.trim();
+            if trimmed.is_empty() {
+                binding.workspace_path = None;
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("ssh://")
+                    || lower.starts_with("git@")
+                    || lower.starts_with("git://")
+                {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "infra binding workspace_path must be a local filesystem path, not a remote URL",
+                    ));
+                }
+                let validated = validate_workspace_seed(&state, trimmed)
+                    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+                binding.workspace_path = Some(validated);
+            }
+        }
+    }
     let (saved, seq) = state
         .store
         .set_project_infras(&id, body.default_infra_id, body.infra_bindings)
@@ -1524,8 +1585,11 @@ pub async fn shutdown_agent(
     }
     let existing_spec = state.store.get_agent_session(&id).ok();
 
-    // Immediately stop active watchers/queues and delete the session record so the UI sees
-    // instant deletion, then finish heavy runtime/remote/worktree teardown in the background.
+    // Immediately revoke MCP session tokens, delete per-session MCP config files, stop active
+    // watchers/queues, and delete the session record so the UI sees instant deletion, then finish
+    // heavy runtime/remote/worktree teardown in the background.
+    let _ = crate::mcp::revoke_mcp_agent_tokens(&state, &id);
+    crate::tmux::cleanup_session_mcp_config(&state, &id, existing_spec.as_ref());
     engine::clear_acp_inflight_checkpoint(&state, &id);
     crate::recovery::forget_session(&state, &id);
     engine::cancel_watcher(&id);
@@ -1542,10 +1606,11 @@ pub async fn shutdown_agent(
     let bg_sess_name = sess_name.clone();
     tokio::spawn(async move {
         bg_state.acp.close_session(&bg_id).await;
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &format!("={bg_sess_name}")])
-            .output()
-            .await;
+        let (target, distro) = existing_spec
+            .as_ref()
+            .map(|s| (s.execution_target, s.execution_distro.as_deref()))
+            .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
+        let _ = crate::tmux::kill_session_for(&bg_sess_name, target, distro).await;
         if let Some(ref existing) = existing_spec {
             if let (Some(infra_id), Some(env_id)) = (&existing.infra_id, &existing.environment_id) {
                 crate::infra_registry::remote_infra_destroy_environment(
@@ -1959,14 +2024,9 @@ pub(crate) fn repair_agy_conversation_db_if_mismatched(
 /// Best-effort pre-launch check that repairs `<home>/.gemini/antigravity-cli/conversations/<cid>.db`
 /// if its internal `trajectory_meta.cascade_id` disagrees with `expected_cid`.
 pub(crate) fn maybe_repair_agy_conversation_db(home: Option<&str>, expected_cid: &str) {
-    let cid = expected_cid.trim();
-    if cid.is_empty()
-        || cid.contains('/')
-        || cid.contains('\\')
-        || cid.contains("..")
-    {
+    let Ok(cid) = crate::net_security::validate_conversation_id(expected_cid.trim()) else {
         return;
-    }
+    };
     let home_dir = home
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2037,7 +2097,11 @@ pub async fn fork_agent(
         match &source.runtime {
             metrodeck_protocol::AgentRuntime::Claude => {
                 if let (Some(src_cid), Some(claude_dir)) = (
-                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    source
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(|s| crate::net_security::validate_conversation_id(s).ok()),
                     env_map.get("CLAUDE_CONFIG_DIR"),
                 ) {
                     let new_uuid = uuid::Uuid::new_v4().to_string();
@@ -2065,7 +2129,11 @@ pub async fn fork_agent(
             }
             metrodeck_protocol::AgentRuntime::Agy => {
                 if let (Some(src_cid), Some(home)) = (
-                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    source
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(|s| crate::net_security::validate_conversation_id(s).ok()),
                     env_map.get("HOME"),
                 ) {
                     let new_uuid = uuid::Uuid::new_v4().to_string();
@@ -2183,9 +2251,15 @@ pub async fn fork_agent(
             (metrodeck_protocol::WorktreeMode::Isolated, None, None, None)
         }
     } else {
+        let safe_wt = source
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && validate_workspace_seed(&state, p).is_ok())
+            .map(String::from);
         (
             metrodeck_protocol::WorktreeMode::Shared,
-            source.worktree_path.clone(),
+            safe_wt,
             source.worktree_branch.clone(),
             source.shared_worktree_agent_id.clone(),
         )
@@ -2373,6 +2447,50 @@ pub async fn update_queued_prompt(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HoldQueuedPromptBody {
+    pub hold: bool,
+}
+
+/// `POST /api/v1/agents/{id}/queue/{queue_id}/hold` — Pause a queued prompt while it is edited
+/// (renewing an existing hold), or release it.
+pub async fn hold_queued_prompt(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+    Json(req): Json<HoldQueuedPromptBody>,
+) -> ApiResult<Value> {
+    crate::net_security::validate_url_path_segment("agent_id", &id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::net_security::validate_url_path_segment("queue_id", &queue_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let exists_locally = engine::list_queued_prompts(&id)
+        .iter()
+        .any(|q| q.id == queue_id);
+    if !exists_locally {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let res = crate::peer_federation::proxy_peer_post(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/queue/{queue_id}/hold"),
+                Some(&json!({ "hold": req.hold })),
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            return Ok(Json(res));
+        }
+    }
+    let (item, items, seq) = engine::hold_queued_prompt(&state, &id, &queue_id, req.hold)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "item": item,
+        "items": items,
+        "count": items.len(),
+        "seq": seq,
+    })))
+}
+
 /// `POST /api/v1/agents/{id}/queue/{queue_id}/send_now` — Quick-send a queued prompt immediately
 /// (interrupts the active turn if working, pops the item from the queue, and sends it now).
 pub async fn send_queued_prompt_now(
@@ -2390,11 +2508,15 @@ pub async fn send_queued_prompt_now(
         .any(|q| q.id == queue_id);
     if !exists_locally {
         if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
-            let res = crate::peer_federation::proxy_peer_post(
+            // Sending now interrupts the agent's running turn first, which on a busy host can
+            // take well past the usual 15 s; giving up early reported a failure for a message
+            // the peer went on to deliver.
+            let res = crate::peer_federation::proxy_peer_post_with_timeout(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/queue/{queue_id}/send_now"),
                 None,
+                std::time::Duration::from_secs(90),
             )
             .await
             .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
@@ -2759,7 +2881,7 @@ pub async fn send_agent_approval_response(
                 r.scope == scope && r.runtime == runtime && r.tool_pattern == pattern
             }) {
                 let rule = ToolAllowRule {
-                    id: format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                    id: format!("tar_{}", &crate::short_id::random_hex(12)),
                     scope,
                     runtime,
                     tool_pattern: pattern.to_string(),
@@ -2845,41 +2967,6 @@ pub(crate) fn sanitize_path_segment(raw: &str) -> String {
         .to_string()
 }
 
-fn ext_for_mime(mime: &str, filename: Option<&str>) -> &'static str {
-    let lower = mime.to_lowercase();
-    if lower.contains("jpeg") || lower.contains("jpg") {
-        return "jpg";
-    }
-    if lower.contains("webp") {
-        return "webp";
-    }
-    if lower.contains("gif") {
-        return "gif";
-    }
-    if lower.contains("bmp") {
-        return "bmp";
-    }
-    if lower.contains("svg") {
-        return "svg";
-    }
-    if let Some(name) = filename {
-        let lower_name = name.to_lowercase();
-        if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
-            return "jpg";
-        }
-        if lower_name.ends_with(".webp") {
-            return "webp";
-        }
-        if lower_name.ends_with(".gif") {
-            return "gif";
-        }
-        if lower_name.ends_with(".bmp") {
-            return "bmp";
-        }
-    }
-    "png"
-}
-
 fn mime_for_ext(filename: &str) -> &'static str {
     let lower = filename.to_lowercase();
     if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -2914,6 +3001,64 @@ pub fn uploads_root_dir(state: &AppState) -> std::path::PathBuf {
     }
 }
 
+/// Inspect image magic bytes for raster attachment uploads (TRM-R8-L1).
+/// Rejects SVG, HTML, scripts, and mismatched/untrusted bytes before writing to disk.
+fn detect_raster_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn validate_raster_attachment(
+    bytes: &[u8],
+    mime_type: &str,
+    filename: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    let lower_mime = mime_type.trim().to_ascii_lowercase();
+    if lower_mime.contains("svg") || lower_mime.contains("html") || lower_mime.contains("javascript") {
+        return Err("unsupported attachment MIME type; only raster PNG/JPEG/GIF/WebP/BMP images are permitted");
+    }
+    let detected = detect_raster_image_ext(bytes)
+        .ok_or("attachment bytes do not match a valid PNG, JPEG, GIF, WebP, or BMP image header")?;
+
+    // If the caller declared a specific raster MIME or filename extension, reject mismatched bytes.
+    let declared_mime_ext = if lower_mime.contains("png") {
+        Some("png")
+    } else if lower_mime.contains("jpeg") || lower_mime.contains("jpg") {
+        Some("jpg")
+    } else if lower_mime.contains("gif") {
+        Some("gif")
+    } else if lower_mime.contains("webp") {
+        Some("webp")
+    } else if lower_mime.contains("bmp") {
+        Some("bmp")
+    } else {
+        None
+    };
+    if let Some(expected) = declared_mime_ext {
+        if expected != detected {
+            return Err("attachment image bytes do not match declared MIME type");
+        }
+    }
+    if let Some(name) = filename {
+        let lower_name = name.trim().to_ascii_lowercase();
+        if lower_name.ends_with(".svg") || lower_name.ends_with(".html") || lower_name.ends_with(".htm") {
+            return Err("unsupported attachment filename extension; only raster images are permitted");
+        }
+    }
+    Ok(detected)
+}
+
 /// `POST /api/v1/agents/{id}/attachments` — Save a pasted/dropped image to disk so both
 /// Chat previews and live AGY/Claude/Codex CLI agents can inspect it directly.
 /// When `{id}` lives on a federated peer machine (e.g. Homelab), forwards the upload directly
@@ -2925,7 +3070,7 @@ pub async fn upload_agent_attachment(
     Json(body): Json<UploadAttachmentBody>,
 ) -> ApiResult<Value> {
     let safe_agent = sanitize_path_segment(&id);
-    if safe_agent.is_empty() {
+    if safe_agent.is_empty() || safe_agent != id {
         return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
     }
 
@@ -2958,17 +3103,56 @@ pub async fn upload_agent_attachment(
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "image exceeds 20 MB limit"));
     }
 
-    let ext = ext_for_mime(&body.mime_type, body.filename.as_deref());
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..12];
+    // Security (TRM-R8-L1): Validate raster image magic bytes & reject untrusted/mismatched payloads.
+    let ext = validate_raster_attachment(&bytes, &body.mime_type, body.filename.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let short_id = &crate::short_id::random_hex(12);
     let ts = chrono::Utc::now().timestamp();
     let filename = format!("img-{ts}-{short_id}.{ext}");
 
-    let agent_dir = uploads_root_dir(&state).join(&safe_agent);
+    let uploads_root = uploads_root_dir(&state);
+    let agent_dir = uploads_root.join(&safe_agent);
+
+    // Security (TRM-R8-L1): Reject symlinks on `uploads_root` / `agent_dir` before creating or writing.
+    for check_path in [&uploads_root, &agent_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "symlinks are not permitted in attachments directory",
+                ));
+            }
+        }
+    }
+
     tokio::fs::create_dir_all(&agent_dir)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}")))?;
 
-    let file_path = agent_dir.join(&filename);
+    for check_path in [&uploads_root, &agent_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "symlinks are not permitted in attachments directory",
+                ));
+            }
+        }
+    }
+    let canon_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("canonicalize uploads root: {e}")))?;
+    let canon_agent_dir = std::fs::canonicalize(&agent_dir)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("canonicalize agent uploads dir: {e}")))?;
+    if !canon_agent_dir.starts_with(&canon_root) {
+        return Err(err(StatusCode::FORBIDDEN, "attachment directory escaped uploads root"));
+    }
+
+    let file_path = canon_agent_dir.join(&filename);
+    if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_symlink() {
+            return Err(err(StatusCode::FORBIDDEN, "symlinks are not permitted in attachments"));
+        }
+    }
     tokio::fs::write(&file_path, &bytes)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("write image: {e}")))?;
@@ -3255,7 +3439,7 @@ fn build_attachment_response(
             ),
             (
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
+                HeaderValue::from_static("private, max-age=86400"),
             ),
         ],
         bytes,
@@ -3518,6 +3702,9 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return Ok(Json(res));
     }
+    let dispatch_lock = engine::agent_prompt_dispatch_lock(&id);
+    let _dispatch_guard = dispatch_lock.lock().await;
+
     let mut spec = state
         .store
         .get_agent_session(&id)
@@ -3626,10 +3813,12 @@ pub async fn set_agent_transport(
                 }
                 let sess_name =
                     crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
-                let _ = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &format!("={sess_name}")])
-                    .output()
-                    .await;
+                let _ = crate::tmux::kill_session_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await;
             }
             metrodeck_protocol::AgentTransport::Tmux => {
                 engine::clear_acp_inflight_checkpoint(&state, &id);
@@ -3857,14 +4046,74 @@ pub async fn delete_tool(
     Ok(Json(json!({ "ok": true, "deleted": name, "seq": seq })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ExtendPermissionBody {
+    /// Additional seconds to extend the rule's expiration by (clamped 300..=86400, default 7200).
+    #[serde(default = "default_extend_permission_secs")]
+    pub extend_secs: u64,
+}
+
+fn default_extend_permission_secs() -> u64 {
+    7200
+}
+
+/// `POST /api/v1/permissions/{id}/extend` — 1-tap extension of an active time-bounded permission rule
+/// (e.g. Operator Fleet `isolated_build` grant) without recreating the rule.
+pub async fn extend_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ExtendPermissionBody>,
+) -> ApiResult<Value> {
+    let rules = state
+        .store
+        .list_permission_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut rule = rules
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("permission rule '{id}' not found")))?;
+
+    let extend_secs = body.extend_secs.clamp(300, 86_400);
+    let now = chrono::Utc::now();
+    let base = rule.expires_at.filter(|exp| *exp > now).unwrap_or(now);
+    let max_horizon = now + chrono::Duration::days(7);
+    let new_expiry = (base + chrono::Duration::seconds(extend_secs as i64)).min(max_horizon);
+    rule.expires_at = Some(new_expiry);
+
+    let saved = state
+        .store
+        .upsert_permission_rule(rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.store.append_event(
+        "permission.extended",
+        None,
+        None,
+        json!({
+            "rule_id": saved.id,
+            "capability": saved.capability,
+            "extend_secs": extend_secs,
+            "expires_at": saved.expires_at,
+        }),
+    );
+    Ok(Json(json!({ "ok": true, "rule": saved })))
+}
+
 pub async fn delete_permission(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
+    let existing_rule = state
+        .store
+        .list_permission_rules()
+        .ok()
+        .and_then(|rules| rules.into_iter().find(|r| r.id == id));
     let seq = state
         .store
         .delete_permission_rule(&id)
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    if let Some(rule) = existing_rule {
+        crate::compute::notify_remote_delegated_grant_revoked(&state, &rule).await;
+    }
     Ok(Json(json!({ "ok": true, "deleted": id, "seq": seq })))
 }
 
@@ -3931,7 +4180,7 @@ pub async fn create_tool_permission(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| {
-                    format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12])
+                    format!("tar_{}", &crate::short_id::random_hex(12))
                 }),
             scope,
             runtime,
@@ -4266,13 +4515,67 @@ pub async fn logout_integration(
     Ok(Json(json!({ "integration": item, "seq": seq })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ApplySessionsQuery {
+    /// Machine whose sessions and account this applies to. Absent, empty, or this machine's own
+    /// id means the local daemon; any other id is forwarded to that peer.
+    #[serde(default)]
+    pub infra_id: Option<String>,
+}
+
+/// True when `infra_id` names this daemon (or names nothing), so the request runs here.
+fn apply_sessions_target_is_local(state: &AppState, infra_id: Option<&str>) -> bool {
+    match infra_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(id) => {
+            id == crate::self_host::EMBEDDED_LOCAL_INFRA_ID
+                || crate::self_host::self_infra_id(state).as_deref() == Some(id)
+        }
+    }
+}
+
+/// `POST /api/v1/integrations/{id}/apply-sessions[?infra_id=]` — switch every session of the
+/// account's provider onto that account and make it the default.
+///
+/// Sessions and signed-in accounts belong to the daemon that runs them, and integration ids are
+/// only unique per daemon (every daemon seeds `int_anthropic`). So a peer's account is applied by
+/// forwarding to that peer, never by running locally: a local fallback would switch this
+/// machine's sessions to whatever local account happens to share the id.
 pub async fn apply_integration_to_sessions(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<ApplySessionsQuery>,
     body: Option<Json<SyncIntegrationSessionsRequest>>,
 ) -> ApiResult<Value> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (integration, updated_agent_ids, seq) = engine::sync_integration_sessions(&state, &id, req)
+    if !apply_sessions_target_is_local(&state, q.infra_id.as_deref()) {
+        let infra_id = q.infra_id.as_deref().map(str::trim).unwrap_or_default();
+        if id.is_empty()
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(err(StatusCode::BAD_REQUEST, format!("invalid integration id '{id}'")));
+        }
+        let peer = crate::peer_federation::find_peer_for_target_infra(&state, infra_id)
+            .await
+            .ok_or_else(|| {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("machine '{infra_id}' is not reachable right now"),
+                )
+            })?;
+        let payload = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/integrations/{id}/apply-sessions"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let (integration, updated_agent_ids, already_on_count, seq) =
+        engine::sync_integration_sessions(&state, &id, req)
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
@@ -4280,6 +4583,7 @@ pub async fn apply_integration_to_sessions(
         "integration": integration,
         "updated_count": updated_agent_ids.len(),
         "updated_agent_ids": updated_agent_ids,
+        "already_on_count": already_on_count,
         "seq": seq,
     })))
 }
@@ -5095,7 +5399,7 @@ mod security_tests {
             metrodeck_store::Store::open_in_memory().unwrap(),
         );
 
-        let remote_agent_id = format!("agt-peer-shot-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]);
+        let remote_agent_id = format!("agt-peer-shot-{}", &crate::short_id::random_hex(8));
         let peer_daemon = crate::peer_federation::PeerDaemon {
             infra_id: "homelab-peer-test".into(),
             infra_name: "homelab".into(),
@@ -5103,6 +5407,7 @@ mod security_tests {
             hosts: vec![],
             auth_mode: metrodeck_protocol::InfraAuthMode::default(),
             configured_auth_mode: metrodeck_protocol::InfraAuthMode::default(),
+            oidc_issuer: None,
         };
         crate::peer_federation::record_remote_session_route(&remote_agent_id, &peer_daemon);
 
@@ -5257,5 +5562,255 @@ mod security_tests {
         .expect("clear should succeed");
         assert!(cleared["agent"]["model"].is_null());
         assert!(cleared["agent"]["effort"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod apply_sessions_target_tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[test]
+    fn only_this_machine_runs_apply_sessions_locally() {
+        let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
+        assert!(apply_sessions_target_is_local(&state, None));
+        assert!(apply_sessions_target_is_local(&state, Some("  ")));
+        assert!(apply_sessions_target_is_local(&state, Some("local-pc")));
+        // A peer's id must be forwarded: running it here would switch this machine's sessions
+        // to a local account that merely shares the id (every daemon seeds `int_anthropic`).
+        assert!(!apply_sessions_target_is_local(&state, Some("labhost-daemon")));
+    }
+
+    #[tokio::test]
+    async fn health_reports_effective_peer_oidc_auth_on_non_loopback_and_peer_auth_mode_on_loopback() {
+        let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
+        // Simulate Desktop Local Hosting enabled with OIDC while primary loopback config is Disabled
+        let mut local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = metrodeck_protocol::InfraAuthMode::Oidc;
+        let _ = state.store.set_system_setting(
+            crate::infra_registry::LOCAL_INFRA_SETTING_KEY,
+            &local_cfg,
+        );
+
+        // 1. Loopback request (`127.0.0.1`) keeps `auth_required: false` for local Desktop UI
+        //    while explicitly advertising `peer_auth_mode: "oidc"`.
+        let loopback_resp = health(
+            State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(ConnectInfo(
+                "127.0.0.1:50000".parse().unwrap(),
+            ))),
+        )
+        .await
+        .expect("loopback health")
+        .0;
+        assert_eq!(loopback_resp["auth_mode"], "disabled");
+        assert_eq!(loopback_resp["auth_required"], false);
+        assert_eq!(loopback_resp["peer_auth_mode"], "oidc");
+
+        // 2. Non-loopback peer request (`192.168.77.10`) reports the true peer OIDC enforcement!
+        let peer_resp = health(
+            State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(ConnectInfo(
+                "192.168.77.10:50000".parse().unwrap(),
+            ))),
+        )
+        .await
+        .expect("peer health")
+        .0;
+        assert_eq!(peer_resp["auth_mode"], "oidc");
+        assert_eq!(peer_resp["auth_required"], true);
+        assert_eq!(peer_resp["peer_auth_mode"], "oidc");
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_and_response_enforce_private_cache_raster_magic_and_symlink_guard() {
+        use base64::Engine;
+
+        // 1. Response uses `private, max-age=86400` (TRM-R8-L1)
+        let resp = build_attachment_response("image/png", "shot.png", b"\x89PNG\r\n\x1a\n1234".to_vec());
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=86400")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-attach-sec-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: tmp.join("creds"),
+                workspaces_dir: ws,
+                db_path: tmp.join("test.db"),
+                ..Default::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+
+        // 2. Reject HTML/SVG/non-raster bytes disguised as image/png
+        let html_b64 = base64::engine::general_purpose::STANDARD.encode(b"<script>alert(1)</script>");
+        let bad_bytes_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("evil.png".into()),
+                mime_type: "image/png".into(),
+                data_base64: html_b64,
+            }),
+        )
+        .await;
+        assert!(bad_bytes_res.is_err(), "non-raster HTML bytes must be rejected");
+
+        // 3. Reject MIME mismatch (JPEG bytes claiming image/png)
+        let jpg_b64 = base64::engine::general_purpose::STANDARD.encode(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]);
+        let mismatch_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("fake.png".into()),
+                mime_type: "image/png".into(),
+                data_base64: jpg_b64.clone(),
+            }),
+        )
+        .await;
+        assert!(mismatch_res.is_err(), "mismatched MIME vs magic bytes must be rejected");
+
+        // 4. Valid JPEG with matching MIME succeeds
+        let ok_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("ok.jpg".into()),
+                mime_type: "image/jpeg".into(),
+                data_base64: jpg_b64.clone(),
+            }),
+        )
+        .await;
+        assert!(ok_res.is_ok(), "valid JPEG upload should succeed");
+
+        // 5. Reject symlinked agent_dir inside uploads root
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let uploads = uploads_root_dir(&state);
+            std::fs::create_dir_all(&uploads).unwrap();
+            let link_dir = uploads.join("agt-symlink");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            let sym_res = upload_agent_attachment(
+                State(state.clone()),
+                Path("agt-symlink".into()),
+                Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+                Json(UploadAttachmentBody {
+                    filename: Some("ok.jpg".into()),
+                    mime_type: "image/jpeg".into(),
+                    data_base64: jpg_b64,
+                }),
+            )
+            .await;
+            assert!(sym_res.is_err(), "symlinked agent_dir must be rejected");
+            assert_eq!(sym_res.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h3_update_project_infras_rejects_sensitive_workspace_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-api-h3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let creds = tmp.join("credentials");
+        let valid_ws = tmp.join("workspaces/my-app");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::create_dir_all(&valid_ws).unwrap();
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: creds.clone(),
+                workspaces_dir: tmp.join("workspaces"),
+                db_path: tmp.join("test.db"),
+                ..AppConfig::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+        let now = chrono::Utc::now();
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-api-h3".into(),
+                name: "API H3".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        for bad_path in [
+            "/etc".to_string(),
+            "~/.ssh".to_string(),
+            creds.to_string_lossy().into_owned(),
+            "https://github.com/org/repo.git".to_string(),
+        ] {
+            let res = update_project_infras(
+                State(state.clone()),
+                Path("proj-api-h3".into()),
+                Json(UpdateProjectInfrasRequest {
+                    default_infra_id: Some("infra-1".into()),
+                    infra_bindings: vec![metrodeck_protocol::ProjectInfraBinding {
+                        infra_id: "infra-1".into(),
+                        label: None,
+                        workspace_path: Some(bad_path.clone()),
+                        allocation_mode: None,
+                        tags: Vec::new(),
+                    }],
+                }),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "update_project_infras must reject bad workspace_path '{bad_path}'"
+            );
+        }
+
+        // Valid local workspace path succeeds
+        let ok_res = update_project_infras(
+            State(state.clone()),
+            Path("proj-api-h3".into()),
+            Json(UpdateProjectInfrasRequest {
+                default_infra_id: Some("infra-1".into()),
+                infra_bindings: vec![metrodeck_protocol::ProjectInfraBinding {
+                    infra_id: "infra-1".into(),
+                    label: None,
+                    workspace_path: Some(valid_ws.to_string_lossy().into_owned()),
+                    allocation_mode: None,
+                    tags: Vec::new(),
+                }],
+            }),
+        )
+        .await;
+        assert!(ok_res.is_ok(), "valid workspace_path should succeed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

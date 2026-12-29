@@ -80,9 +80,12 @@ fn live_quota_cache() -> &'static Mutex<HashMap<String, CachedLiveProbe>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn live_quota_in_flight() -> &'static Mutex<HashSet<String>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+const MAX_CONCURRENT_LIVE_QUOTA_PROBES: usize = 4;
+
+fn live_quota_in_flight() -> &'static Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn disk_cache_path(profile_root: &Path) -> PathBuf {
@@ -258,31 +261,56 @@ async fn run_live_quota_probe_and_store(
     }
 }
 
-struct LiveQuotaInFlightGuard(String);
+struct LiveQuotaInFlightGuard {
+    key: String,
+    tx: tokio::sync::watch::Sender<bool>,
+}
 
 impl Drop for LiveQuotaInFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = live_quota_in_flight().lock() {
-            set.remove(&self.0);
+        if let Ok(mut map) = live_quota_in_flight().lock() {
+            map.remove(&self.key);
         }
+        let _ = self.tx.send(true);
     }
+}
+
+/// Acquire single-flight ownership for probing `integration_id`, or return a watch receiver
+/// that resolves as soon as the already-running probe completes (PR242-R7-L2 coalescing).
+fn acquire_live_quota_flight(
+    integration_id: &str,
+) -> Result<LiveQuotaInFlightGuard, tokio::sync::watch::Receiver<bool>> {
+    let mut map = live_quota_in_flight()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(integration_id) {
+        return Err(existing.clone());
+    }
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    map.insert(integration_id.to_string(), rx);
+    Ok(LiveQuotaInFlightGuard {
+        key: integration_id.to_string(),
+        tx,
+    })
 }
 
 /// Async entry point used by HTTP handlers: refreshes live provider quota APIs
 /// (Gemini Antigravity Cloud Code Assist & Claude OAuth usage) with a 3-minute TTL,
-/// 429 backoff, disk-backed fallback cache, and non-blocking background refresh
-/// (so both cold and stale `GET /api/v1/usage/summary` requests return in <50ms without
-/// blocking on slow `agy` / Anthropic / Google probes; only explicit `force_refresh` awaits inline).
+/// 429 backoff, disk-backed fallback cache, single-flight coalescing across both cold
+/// and `force_refresh` callers, and bounded concurrent probe fan-out.
 pub async fn build_usage_summary_live(
     state: &AppState,
     force_refresh: bool,
 ) -> Result<UsageSummaryResponse, String> {
+    use futures_util::StreamExt;
+
     let integrations = state.integrations.list()?;
     let client =
         crate::net_security::build_remote_http_client(StdDuration::from_secs(5)).ok();
 
     if let Some(http) = client {
-        let mut futs = Vec::new();
+        let mut owned_jobs = Vec::new();
+        let mut wait_rxs = Vec::new();
         for intg in integrations {
             if intg.status != IntegrationStatus::Connected
                 || billing_mode_for(&intg) != BillingMode::Subscription
@@ -304,33 +332,52 @@ pub async fn build_usage_summary_live(
             let http_clone = http.clone();
             let intg_id = intg.id.clone();
             let provider = intg.provider.clone();
-            // Non-blocking background refresh on normal `GET /api/v1/usage/summary` (both cold and
-            // stale): kick off the probe deduplicated via `live_quota_in_flight()` and immediately
-            // return the local/cached/DB summary so HTTP callers never stall 6-14s on cold probes.
-            // Only explicit `force_refresh == true` (`POST /api/v1/usage/refresh`) awaits inline.
-            if !force_refresh {
-                let should_spawn = live_quota_in_flight()
-                    .lock()
-                    .map(|mut set| set.insert(intg_id.clone()))
-                    .unwrap_or(false);
-                if should_spawn {
-                    tokio::spawn(async move {
-                        let _guard = LiveQuotaInFlightGuard(intg_id.clone());
-                        run_live_quota_probe_and_store(http_clone, intg_id, provider, profile_root)
+            match acquire_live_quota_flight(&intg_id) {
+                Ok(guard) => {
+                    if !force_refresh {
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            run_live_quota_probe_and_store(
+                                http_clone,
+                                intg_id,
+                                provider,
+                                profile_root,
+                            )
                             .await;
-                    });
+                        });
+                    } else {
+                        owned_jobs.push((guard, http_clone, intg_id, provider, profile_root));
+                    }
                 }
-                continue;
+                Err(rx) => {
+                    // Another request is already probing this integration.
+                    // Normal GET returns immediately; `force_refresh` awaits the in-flight probe
+                    // instead of stampeding duplicate `agy` / OAuth requests.
+                    if force_refresh {
+                        wait_rxs.push(rx);
+                    }
+                }
             }
-            futs.push(run_live_quota_probe_and_store(
-                http_clone,
-                intg_id,
-                provider,
-                profile_root,
-            ));
         }
-        if !futs.is_empty() {
-            futures_util::future::join_all(futs).await;
+        if !owned_jobs.is_empty() {
+            futures_util::stream::iter(owned_jobs)
+                .map(|(guard, http_clone, intg_id, provider, profile_root)| async move {
+                    let _guard = guard;
+                    run_live_quota_probe_and_store(http_clone, intg_id, provider, profile_root).await;
+                })
+                .buffer_unordered(MAX_CONCURRENT_LIVE_QUOTA_PROBES)
+                .collect::<Vec<_>>()
+                .await;
+        }
+        if !wait_rxs.is_empty() {
+            let waiters = wait_rxs.into_iter().map(|mut rx| async move {
+                let _ = tokio::time::timeout(
+                    StdDuration::from_secs(10),
+                    rx.wait_for(|done| *done),
+                )
+                .await;
+            });
+            futures_util::future::join_all(waiters).await;
         }
     }
 
@@ -1987,8 +2034,9 @@ pub fn usage_log_disk_read_count() -> u64 {
     USAGE_LOG_FILE_DISK_READS.load(Ordering::Relaxed)
 }
 
-fn usage_log_file_cache() -> &'static Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>>> = OnceLock::new();
+fn usage_log_file_cache() -> &'static Mutex<HashMap<(PathBuf, u8), std::sync::Arc<CachedUsageLogFile>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), std::sync::Arc<CachedUsageLogFile>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1997,7 +2045,7 @@ fn cached_or_scan_usage_file<F>(
     provider_tag: u8,
     since: DateTime<Utc>,
     parse_fn: F,
-) -> Option<CachedUsageLogFile>
+) -> Option<std::sync::Arc<CachedUsageLogFile>>
 where
     F: FnOnce(&mut BufReader<std::fs::File>) -> (Vec<(Option<String>, ScannedTurn)>, Option<ProbedRateLimit>, Option<ProbedRateLimit>),
 {
@@ -2013,7 +2061,7 @@ where
     if let Ok(guard) = usage_log_file_cache().lock() {
         if let Some(hit) = guard.get(&key) {
             if hit.len == len && hit.mtime == mtime {
-                return Some(hit.clone());
+                return Some(std::sync::Arc::clone(hit));
             }
         }
     }
@@ -2022,18 +2070,25 @@ where
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let (turns, primary_rate_limit, secondary_rate_limit) = parse_fn(&mut reader);
-    let entry = CachedUsageLogFile {
+    let entry = std::sync::Arc::new(CachedUsageLogFile {
         len,
         mtime,
         turns,
         primary_rate_limit,
         secondary_rate_limit,
-    };
+    });
     if let Ok(mut guard) = usage_log_file_cache().lock() {
         if guard.len() >= 1024 && !guard.contains_key(&key) {
-            guard.clear();
+            // Evict oldest 25% of entries by mtime instead of wiping the entire cache at once.
+            let mut by_age: Vec<((PathBuf, u8), SystemTime)> =
+                guard.iter().map(|(k, v)| (k.clone(), v.mtime)).collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let evict_count = (by_age.len() / 4).max(1);
+            for (old_key, _) in by_age.into_iter().take(evict_count) {
+                guard.remove(&old_key);
+            }
         }
-        guard.insert(key, entry.clone());
+        guard.insert(key, std::sync::Arc::clone(&entry));
     }
     Some(entry)
 }
@@ -2140,16 +2195,16 @@ fn scan_claude_profile_logs(claude_dir: &Path, since: DateTime<Utc>) -> ScannedP
             continue;
         };
 
-        for (req_id, turn) in cached.turns {
+        for (req_id, turn) in &cached.turns {
             if turn.timestamp < since {
                 continue;
             }
             if let Some(rid) = req_id {
-                if !seen_ids.insert(rid) {
+                if !seen_ids.insert(rid.clone()) {
                     continue;
                 }
             }
-            out.turns.push(turn);
+            out.turns.push(turn.clone());
         }
     }
 
@@ -2258,7 +2313,7 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
             continue;
         };
 
-        if let Some(p) = cached.primary_rate_limit {
+        if let Some(p) = &cached.primary_rate_limit {
             if p.observed_at >= since
                 && out
                     .primary_rate_limit
@@ -2266,10 +2321,10 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
                     .map(|cur| p.observed_at >= cur.observed_at)
                     .unwrap_or(true)
             {
-                out.primary_rate_limit = Some(p);
+                out.primary_rate_limit = Some(p.clone());
             }
         }
-        if let Some(s) = cached.secondary_rate_limit {
+        if let Some(s) = &cached.secondary_rate_limit {
             if s.observed_at >= since
                 && out
                     .secondary_rate_limit
@@ -2277,12 +2332,12 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
                     .map(|cur| s.observed_at >= cur.observed_at)
                     .unwrap_or(true)
             {
-                out.secondary_rate_limit = Some(s);
+                out.secondary_rate_limit = Some(s.clone());
             }
         }
-        for (_, turn) in cached.turns {
+        for (_, turn) in &cached.turns {
             if turn.timestamp >= since {
-                out.turns.push(turn);
+                out.turns.push(turn.clone());
             }
         }
     }
@@ -2383,9 +2438,9 @@ fn scan_gemini_logs(dir: &Path, since: DateTime<Utc>, out: &mut ScannedProfileUs
         }) else {
             continue;
         };
-        for (_, turn) in cached.turns {
+        for (_, turn) in &cached.turns {
             if turn.timestamp >= since {
-                out.turns.push(turn);
+                out.turns.push(turn.clone());
             }
         }
     }
@@ -2778,5 +2833,27 @@ mod tests {
         let mut m = live_quota_cache().lock().unwrap();
         m.remove(&expired_id);
         m.remove(&active_id);
+    }
+
+    #[tokio::test]
+    async fn live_quota_in_flight_coalesces_concurrent_force_refresh_probes() {
+        let key = format!("test-coalesce-{}", Uuid::now_v7().simple());
+        let guard = acquire_live_quota_flight(&key).expect("first caller acquires flight");
+        // Second concurrent caller must NOT start a duplicate probe; it gets a waiter rx
+        let mut waiter = acquire_live_quota_flight(&key)
+            .err()
+            .expect("second caller must coalesce onto in-flight probe");
+        assert!(!*waiter.borrow());
+
+        // Dropping the guard wakes the waiter immediately and releases the slot
+        drop(guard);
+        tokio::time::timeout(StdDuration::from_secs(1), waiter.wait_for(|done| *done))
+            .await
+            .expect("waiter must wake when flight finishes")
+            .expect("watch channel should report done");
+
+        // Slot is now free for a subsequent refresh
+        let guard2 = acquire_live_quota_flight(&key).expect("slot must be released after drop");
+        drop(guard2);
     }
 }

@@ -46,6 +46,89 @@ export function isPasteShortcut(ev: PasteShortcutEvent, isMac: boolean): boolean
   return isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
 }
 
+/**
+ * Whether this key event should copy the terminal selection instead of being sent to the PTY.
+ *
+ * - `Ctrl+Shift+C` (off macOS) and `Cmd+Shift+C` / `Cmd+C` (on macOS): always copy (never SIGINT).
+ * - Plain `Ctrl+C` (off macOS): copies ONLY when `hasSelection` is true; otherwise passes through
+ *   so `Ctrl+C` continues to send `SIGINT` (`0x03`) to the running process.
+ * - On macOS, `Ctrl+C` is always `SIGINT` regardless of selection.
+ */
+export function isCopyShortcut(
+  ev: PasteShortcutEvent,
+  isMac: boolean,
+  hasSelection: boolean
+): boolean {
+  if (ev.type !== 'keydown') return false;
+  if (ev.code !== 'KeyC') return false;
+  if (ev.altKey) return false;
+  if (isMac) {
+    return ev.metaKey && !ev.ctrlKey;
+  }
+  if (!ev.ctrlKey || ev.metaKey) return false;
+  return ev.shiftKey || hasSelection;
+}
+
+/**
+ * Synchronous `document.execCommand('copy')` fallback for non-HTTPS origins (e.g. Tailscale/LAN
+ * HTTP), Tauri WKWebView/WebView2 focus quirks, or clipboard permission denials.
+ */
+export function execCommandCopySync(text: string): boolean {
+  if (!text || typeof document === 'undefined' || !document.body) return false;
+  const prevActive = document.activeElement as HTMLElement | null;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  ta.style.pointerEvents = 'none';
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(ta);
+    if (prevActive && typeof prevActive.focus === 'function') {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch {
+        // ignore focus restore failure
+      }
+    }
+  }
+  return ok;
+}
+
+/**
+ * Copy text to the system clipboard reliably across HTTPS browsers, plain-HTTP LAN/Tailscale
+ * sessions, and Tauri WebView2 / WKWebView desktop apps.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  const canUseAsyncClipboard =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.clipboard) &&
+    typeof navigator.clipboard.writeText === 'function' &&
+    (typeof window === 'undefined' || window.isSecureContext !== false);
+
+  if (canUseAsyncClipboard) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. WKWebView gesture / focus restriction).
+    }
+  }
+  return execCommandCopySync(text);
+}
+
 /** macOS needs the opposite modifier, and this is the only thing the decision needs about it. */
 export function detectIsMac(nav: { platform?: string; userAgent?: string } | undefined): boolean {
   const platform = nav?.platform ?? '';

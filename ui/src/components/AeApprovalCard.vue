@@ -343,6 +343,7 @@ const computeTtlOptions = computed<Array<{ label: string; sec: number }>>(() =>
         { label: '15m', sec: 900 },
         { label: '1h', sec: 3600 },
         { label: '4h', sec: 14400 },
+        { label: '8h', sec: 28800 },
         { label: '24h', sec: 86400 },
       ]
 );

@@ -10,6 +10,7 @@ import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
 import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AePresentationDeck from '@/components/AePresentationDeck.vue';
 import {
   exportBoardJsonToPdf,
   exportBoardJsonToPng,
@@ -18,6 +19,16 @@ import {
 } from '@/utils/canvasPdfExport';
 import { buildCanvasViewportKey } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
+import {
+  parsePresentationDeck,
+  type PresentationMode,
+} from '@/utils/presentationDeck';
+import {
+  exportPresentationToHtml,
+  exportPresentationToPdf,
+  exportPresentationToPptx,
+  type DeckExportResult,
+} from '@/utils/presentationExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
@@ -44,14 +55,8 @@ import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { queueTrayHint } from '@/utils/queueHint';
 import { sendProgress } from '@/utils/sendProgress';
 import { resizeTextareaToContent } from '@/utils/composerResize';
-import {
-  canStartRecall,
-  clampRecallCursor,
-  DRAFT_CURSOR,
-  moveRecallCursor,
-  queueIndexForCursor,
-  recallPositionLabel,
-} from '@/utils/queueRecall';
+import { canStartRecall } from '@/utils/queueRecall';
+import { useQueuedPromptEdit } from '@/composables/useQueuedPromptEdit';
 import { resolveComposerCtrlCue, resolveSendNowTarget } from '@/utils/sendNowTarget';
 import type { QueuedPromptItem } from '@/stores/app';
 import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
@@ -103,9 +108,9 @@ const attachmentBaseUrl = computed(() =>
 
 // Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
 // there when you come back, and still there after a reload.
-const recallCursor = ref(DRAFT_CURSOR);
+const recallItemId = ref<string | null>(null);
 const recallStashedDraft = ref('');
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+const isRecalling = computed(() => recallItemId.value !== null);
 
 const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
@@ -142,7 +147,10 @@ const AGENT_COMPOSER_MAX_HEIGHT_PX = 160;
 function autoResizeAgentComposer() {
   const el = agentComposerEl.value;
   if (!el) return;
-  resizeTextareaToContent(el, AGENT_COMPOSER_MAX_HEIGHT_PX);
+  resizeTextareaToContent(
+    el,
+    isRecalling.value ? Math.round(window.innerHeight * 0.5) : AGENT_COMPOSER_MAX_HEIGHT_PX
+  );
 }
 
 watch(agentComposer, () => {
@@ -155,42 +163,46 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
 
   // Up at the top of the composer walks back through the queued prompts to edit one in place,
   // the same as Work. Enter then saves that edit instead of sending a new message.
-  if (e.key === 'ArrowUp' && plainKey && el) {
-    if (
-      isRecalling.value ||
-      canStartRecall({
-        value: el.value,
-        selectionStart: el.selectionStart ?? 0,
-        selectionEnd: el.selectionEnd ?? 0,
-        queueLength: selectedAgentQueue.value.length,
-      })
-    ) {
-      e.preventDefault();
-      stepQueueRecall('older');
-      return;
-    }
+  if (
+    e.key === 'ArrowUp' &&
+    plainKey &&
+    el &&
+    canStartRecall({
+      value: el.value,
+      selectionStart: el.selectionStart ?? 0,
+      selectionEnd: el.selectionEnd ?? 0,
+      queueLength: selectedAgentQueue.value.length,
+    }) &&
+    queueEdit.step('older')
+  ) {
+    e.preventDefault();
+    return;
   }
 
-  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
-    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
-    if (!el.value.slice(el.selectionEnd ?? 0).includes('\n')) {
-      e.preventDefault();
-      stepQueueRecall('newer');
-      return;
-    }
+  if (
+    e.key === 'ArrowDown' &&
+    plainKey &&
+    el &&
+    isRecalling.value &&
+    // Only from the last line, so Down still moves the caret through a multi-line prompt.
+    !el.value.slice(el.selectionEnd ?? 0).includes('\n') &&
+    queueEdit.step('newer')
+  ) {
+    e.preventDefault();
+    return;
   }
 
   if (e.key === 'Escape' && isRecalling.value) {
     e.preventDefault();
     e.stopPropagation();
-    exitQueueRecall(true);
+    queueEdit.cancel();
     return;
   }
 
-  // Ctrl/Cmd+Enter sends past a running turn (composer text or newest queued prompt); plain Enter sends; Shift+Enter is a newline.
+  // Ctrl/Cmd+Enter sends past a running turn (composer text or first queued prompt); plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    if (isRecalling.value) return void saveQueueRecallEdit();
+    if (isRecalling.value) return void queueEdit.save();
     const target = resolveSendNowTarget({
       composerHasContent: Boolean(agentComposer.value.trim()),
       isRecalling: isRecalling.value,
@@ -211,7 +223,7 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    if (isRecalling.value) return void saveQueueRecallEdit();
+    if (isRecalling.value) return void queueEdit.save();
     void sendDirectAgentMessage(false);
   }
 }
@@ -258,10 +270,14 @@ async function handleExportActiveMarkdownPdf() {
 }
 
 const canvasSelectionCount = ref(0);
+const presentationDeckRef = ref<InstanceType<typeof AePresentationDeck> | null>(null);
 const activeBoardViewportKey = computed(() =>
   buildCanvasViewportKey(sf.projectId, sf.activeSpecPath)
 );
 const activeBoardModelValue = computed(() =>
+  sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
+);
+const activeDeckModelValue = computed(() =>
   sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
 );
 
@@ -322,6 +338,20 @@ async function handleExportActiveBoardPdf() {
 
 async function handleExportEntryPdf(entry: NoteTreeEntry) {
   try {
+    if (sf.isDeckPath(entry.rel_path)) {
+      if (sf.activeSpecPath === entry.rel_path && presentationDeckRef.value) {
+        await presentationDeckRef.value.exportToPdf();
+        return;
+      }
+      const raw =
+        sf.activeSpecPath === entry.rel_path
+          ? sf.activeContent
+          : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+      const deck = parsePresentationDeck(raw, sf.displayNameForPath(entry.rel_path));
+      const res = await exportPresentationToPdf(deck);
+      app.notifyExportLanded('PDF', res, 'Presentation');
+      return;
+    }
     if (sf.isBoardPath(entry.rel_path)) {
       if (sf.activeSpecPath === entry.rel_path && canvasBoardRef.value) {
         await canvasBoardRef.value.exportToPdf();
@@ -424,6 +454,68 @@ function handleBoardExportedPng(payload: BoardPngExportResult) {
   app.notifyExportLanded('PNG', payload);
 }
 
+function handleDeckExported(payload: {
+  format: 'PPTX' | 'PDF' | 'HTML';
+  result: DeckExportResult;
+}) {
+  app.notifyExportLanded(payload.format, payload.result, 'Presentation');
+}
+
+async function handleExportActiveDeck(format: 'pptx' | 'pdf' | 'html') {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsDeck.value) return;
+  try {
+    if (presentationDeckRef.value) {
+      if (format === 'pptx') await presentationDeckRef.value.exportToPptx();
+      else if (format === 'pdf') await presentationDeckRef.value.exportToPdf();
+      else await presentationDeckRef.value.exportToHtml();
+      return;
+    }
+    const deck = parsePresentationDeck(sf.activeContent, activeBreadcrumb.value.title);
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else if (format === 'pdf') {
+      app.notifyExportLanded('PDF', await exportPresentationToPdf(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportDeckEntry(entry: NoteTreeEntry, format: 'pptx' | 'html') {
+  if (!sf.isDeckPath(entry.rel_path)) return;
+  try {
+    if (sf.activeSpecPath === entry.rel_path && presentationDeckRef.value) {
+      if (format === 'pptx') await presentationDeckRef.value.exportToPptx();
+      else await presentationDeckRef.value.exportToHtml();
+      return;
+    }
+    const raw =
+      sf.activeSpecPath === entry.rel_path
+        ? sf.activeContent
+        : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+    const deck = parsePresentationDeck(raw, sf.displayNameForPath(entry.rel_path));
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 function handleInsertInlineCanvas() {
   overflowOpen.value = false;
   if (activeSubView.value === 'context') {
@@ -463,9 +555,10 @@ const quickAskOpen = ref(false);
 const quickAskQuery = ref('');
 
 const createModal = ref<{
-  kind: 'note' | 'board' | 'folder' | 'comment';
+  kind: 'note' | 'board' | 'deck' | 'folder' | 'comment';
   folder: string | null;
   value: string;
+  deckMode?: PresentationMode;
 } | null>(null);
 
 const moveModalOpen = ref(false);
@@ -490,6 +583,7 @@ const activeSpecPath = computed(() => sf.activeSpecPath);
 const activeContextPath = computed(() => sf.activeContextPath);
 const activeHasContext = computed(() => sf.hasContextForSpec(activeSpecPath.value));
 const activeIsBoard = computed(() => sf.isBoardPath(activeSpecPath.value));
+const activeIsDeck = computed(() => sf.isDeckPath(activeSpecPath.value));
 const historyTarget = computed<'doc' | 'context'>(() =>
   activeSubView.value === 'context' ? 'context' : 'doc'
 );
@@ -617,8 +711,6 @@ watch(agentStreamEl, (el) => {
 // A new agent starts at its newest message rather than inheriting the last one's offset.
 watch(selectedAgentKey, () => {
   agentStreamPinned.value = true;
-  // An in-progress queue edit belongs to the agent it was opened on, not to whoever is next.
-  cancelEditQueued();
   void nextTick(pinAgentStream);
 });
 
@@ -631,9 +723,6 @@ onUnmounted(() => {
   agentStreamObserver = null;
 });
 
-const editingQueueId = ref<string | null>(null);
-const editingQueueText = ref('');
-const savingQueueEdit = ref(false);
 const sendingQueueIds = ref<Set<string>>(new Set());
 
 function findQueuedItemByText(text: string): QueuedPromptItem | null {
@@ -642,44 +731,28 @@ function findQueuedItemByText(text: string): QueuedPromptItem | null {
 
 function startEditQueued(item: QueuedPromptItem) {
   if (sendingQueueIds.value.has(item.id)) return;
-  editingQueueId.value = item.id;
-  editingQueueText.value = item.prompt;
+  void queueEdit.begin(item);
 }
 
-function cancelEditQueued() {
-  editingQueueId.value = null;
-  editingQueueText.value = '';
-}
-
-async function saveEditQueued(item: QueuedPromptItem) {
-  const id = selectedAgent.value?.entity_id;
-  const next = editingQueueText.value.trim();
-  if (!next || savingQueueEdit.value) return;
-  if (!id || next === item.prompt) {
-    cancelEditQueued();
-    return;
-  }
-  savingQueueEdit.value = true;
+/** Resolves false on failure, which leaves the editor open with the text intact. */
+async function saveEditQueued(item: QueuedPromptItem, next: string): Promise<boolean> {
   try {
-    await app.updateAgentQueuedPrompt(id, item.id, next);
-    cancelEditQueued();
+    await app.updateAgentQueuedPrompt(item.agent_id, item.id, next);
+    return true;
   } catch (err) {
-    // Leave the editor open with the text intact — retyping a long follow-up because a request
-    // blipped is exactly the kind of loss this pane used to cause.
     app.addToast(
       'danger',
       'Could not edit queued message',
       err instanceof Error ? err.message : String(err)
     );
-  } finally {
-    savingQueueEdit.value = false;
+    return false;
   }
 }
 
 async function revokeQueued(item: QueuedPromptItem) {
   const id = selectedAgent.value?.entity_id;
   if (!id || sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) cancelEditQueued();
+  if (document.activeElement !== agentComposerEl.value) agentComposerEl.value?.focus();
   try {
     await app.deleteQueuedPrompt(id, item.id);
   } catch (err) {
@@ -695,7 +768,7 @@ async function revokeQueued(item: QueuedPromptItem) {
 async function sendQueuedNow(item: QueuedPromptItem) {
   const id = selectedAgent.value?.entity_id;
   if (!id || sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) cancelEditQueued();
+  if (document.activeElement !== agentComposerEl.value) agentComposerEl.value?.focus();
   sendingQueueIds.value = new Set(sendingQueueIds.value).add(item.id);
   try {
     await app.sendQueuedPromptNow(id, item.id);
@@ -712,81 +785,38 @@ async function sendQueuedNow(item: QueuedPromptItem) {
   }
 }
 
-/**
- * Walking back through queued prompts from the composer with Up, as in Work.
- *
- * Saving keeps the prompt's place in the running order: pulling it out and re-queueing it would
- * send it to the back of the queue.
- */
-const recalledQueueItem = computed(() => {
-  const index = queueIndexForCursor(recallCursor.value, selectedAgentQueue.value.length);
-  return index === null ? null : (selectedAgentQueue.value[index] ?? null);
+/** Editing queued prompts in the composer, as in Work. */
+const queueEdit = useQueuedPromptEdit<QueuedPromptItem>({
+  editingId: recallItemId,
+  stashedDraft: recallStashedDraft,
+  text: agentComposer,
+  queue: () => selectedAgentQueue.value,
+  scope: () => selectedAgentKey.value,
+  canHold: (item) => !item.id.startsWith('opt-q-'),
+  setHold: (item, hold) => app.holdQueuedPrompt(item.agent_id, item.id, hold),
+  save: saveEditQueued,
+  remove: revokeQueued,
+  focus: (where) => {
+    void nextTick(() => {
+      autoResizeAgentComposer();
+      const el = agentComposerEl.value;
+      if (!el) return;
+      el.focus();
+      const caret = where === 'start' ? 0 : el.value.length;
+      el.setSelectionRange(caret, caret);
+    });
+  },
+  onGone: (kept) => {
+    app.addToast(
+      'info',
+      'That queued message is gone',
+      kept
+        ? 'It was sent or removed before you saved. Your edit is still in the prompt box.'
+        : 'It was sent or removed while you had it open.'
+    );
+  },
 });
-const recallLabel = computed(() =>
-  recallPositionLabel(recallCursor.value, selectedAgentQueue.value.length)
-);
-
-function exitQueueRecall(restoreDraft: boolean) {
-  if (!isRecalling.value) return;
-  recallCursor.value = DRAFT_CURSOR;
-  if (restoreDraft) agentComposer.value = recallStashedDraft.value;
-  recallStashedDraft.value = '';
-  void nextTick(() => {
-    autoResizeAgentComposer();
-    agentComposerEl.value?.focus();
-  });
-}
-
-function stepQueueRecall(direction: 'older' | 'newer') {
-  const queue = selectedAgentQueue.value;
-  if (!isRecalling.value) recallStashedDraft.value = agentComposer.value;
-  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
-  if (next === recallCursor.value) return;
-  recallCursor.value = next;
-  if (next === DRAFT_CURSOR) {
-    exitQueueRecall(true);
-    return;
-  }
-  const index = queueIndexForCursor(next, queue.length);
-  agentComposer.value = index === null ? '' : (queue[index]?.prompt ?? '');
-  void nextTick(() => {
-    autoResizeAgentComposer();
-    // Caret at the top so another Up keeps walking back rather than moving within the text.
-    agentComposerEl.value?.setSelectionRange(0, 0);
-  });
-}
-
-async function saveQueueRecallEdit() {
-  const item = recalledQueueItem.value;
-  const next = agentComposer.value.trim();
-  if (!item) {
-    exitQueueRecall(false);
-    return;
-  }
-  if (!next) {
-    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
-    await revokeQueued(item);
-    exitQueueRecall(true);
-    return;
-  }
-  if (next !== item.prompt) {
-    editingQueueText.value = next;
-    await saveEditQueued(item);
-  }
-  exitQueueRecall(true);
-}
-
-// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
-watch(
-  () => selectedAgentQueue.value.length,
-  (length) => {
-    if (!isRecalling.value) return;
-    const clamped = clampRecallCursor(recallCursor.value, length);
-    if (clamped === recallCursor.value) return;
-    if (clamped === DRAFT_CURSOR) exitQueueRecall(true);
-    else recallCursor.value = clamped;
-  }
-);
+const { item: recalledQueueItem, label: recallLabel, holdState: queueHoldState } = queueEdit;
 
 /** Right-click a turn: copy it, quote it into the composer, or jump to the session in Work. */
 function openAgentTurnContextMenu(
@@ -933,7 +963,7 @@ const sfComposerCtrlCue = computed(() =>
 
 function handleAgentComposerSubmit() {
   if (isRecalling.value) {
-    void saveQueueRecallEdit();
+    void queueEdit.save();
     return;
   }
   const cue = sfComposerCtrlCue.value;
@@ -1169,6 +1199,14 @@ async function handleCreateSubmit() {
     activeSubView.value = 'doc';
   } else if (m.kind === 'board') {
     await sf.createSpecFile(val, { folder: m.folder, isBoard: true });
+    sidebarMode.value = 'specs';
+    activeSubView.value = 'doc';
+  } else if (m.kind === 'deck') {
+    await sf.createSpecFile(val, {
+      folder: m.folder,
+      isDeck: true,
+      deckMode: m.deckMode ?? 'slides',
+    });
     sidebarMode.value = 'specs';
     activeSubView.value = 'doc';
   } else if (m.kind === 'folder') {
@@ -1476,6 +1514,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
   }
   const path = activeSpecPath.value;
   const isBoard = activeIsBoard.value;
+  const isDeck = activeIsDeck.value;
   const items: ContextMenuItem[] = [
     {
       id: 'sf-hdr-explore',
@@ -1493,7 +1532,14 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-context',
-      label: activeSubView.value === 'context' ? (isBoard ? 'Back to Canvas' : 'Back to Note') : 'Open Twin .context',
+      label:
+        activeSubView.value === 'context'
+          ? isBoard
+            ? 'Back to Canvas'
+            : isDeck
+              ? 'Back to Presentation'
+              : 'Back to Note'
+          : 'Open Twin .context',
       icon: 'split',
       action: () => {
         activeSubView.value = activeSubView.value === 'context' ? 'doc' : 'context';
@@ -1501,7 +1547,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-duplicate',
-      label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+      label: isBoard ? 'Duplicate Board' : isDeck ? 'Duplicate Presentation' : 'Duplicate Spec',
       icon: 'copy',
       separatorBefore: true,
       action: async () => {
@@ -1525,7 +1571,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
       action: () => copyTextWithToast(path, 'path', app.addToast),
     },
   ];
-  if (!isBoard || activeSubView.value === 'context') {
+  if ((!isBoard && !isDeck) || activeSubView.value === 'context') {
     items.push({
       id: 'sf-hdr-raw',
       label: rawSourceMode.value ? 'Switch to Live Editor' : 'View Raw Markdown',
@@ -1545,7 +1591,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-delete',
-      label: isBoard ? 'Delete Board' : 'Delete Spec',
+      label: isBoard ? 'Delete Board' : isDeck ? 'Delete Presentation' : 'Delete Spec',
       icon: 'trash',
       danger: true,
       separatorBefore: true,
@@ -1577,6 +1623,14 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         icon: 'plus',
         action: () => {
           createModal.value = { kind: 'board', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-deck',
+        label: 'New Presentation',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'deck', folder: '', value: '', deckMode: 'slides' };
         },
       },
       {
@@ -1614,6 +1668,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @open-quick-ask="quickAskOpen = true"
         @open-new-note="(folder) => (createModal = { kind: 'note', folder: folder ?? '', value: '' })"
         @open-new-board="(folder) => (createModal = { kind: 'board', folder: folder ?? '', value: '' })"
+        @open-new-deck="(folder) => (createModal = { kind: 'deck', folder: folder ?? '', value: '', deckMode: 'slides' })"
         @open-new-folder="(folder) => (createModal = { kind: 'folder', folder: folder ?? '', value: '' })"
         @move-entry="openMoveEntryModal"
         @delete-entry="handleRequestDeleteEntry"
@@ -1622,6 +1677,8 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @history-entry="handleHistoryEntry"
         @export-pdf-entry="handleExportEntryPdf"
         @export-png-entry="handleExportBoardEntryPng"
+        @export-pptx-entry="(entry) => void handleExportDeckEntry(entry, 'pptx')"
+        @export-html-entry="(entry) => void handleExportDeckEntry(entry, 'html')"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -2067,7 +2124,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   +{{ activeSpecTask.unclaimed_user_delta.unclaimed_changes_count }}
                 </span>
                 <span
-                  v-else-if="!activeIsBoard && !activeSpecTask && sf.activeDiffEntries.length > 0"
+                  v-else-if="!activeIsBoard && !activeIsDeck && !activeSpecTask && sf.activeDiffEntries.length > 0"
                   class="sf-diff-pill"
                 >
                   {{ sf.activeDiffEntries.length }}
@@ -2197,6 +2254,74 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 </div>
               </div>
 
+              <div
+                v-else-if="activeIsDeck && activeSubView !== 'context'"
+                ref="exportMenuWrapEl"
+                class="sf-menu-wrap"
+              >
+                <button
+                  type="button"
+                  class="sf-icon-square sf-export-pdf-btn"
+                  data-testid="sf-export-deck-btn"
+                  title="Export presentation (.pptx / PDF / HTML)"
+                  aria-label="Export presentation"
+                  aria-haspopup="menu"
+                  :aria-expanded="exportMenuOpen"
+                  @click.stop="
+                    exportMenuOpen = !exportMenuOpen;
+                    if (exportMenuOpen) {
+                      overflowOpen = false;
+                      ownerMenuOpen = false;
+                    }
+                  "
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                    <path
+                      d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-pptx-btn"
+                    @click="void handleExportActiveDeck('pptx')"
+                  >
+                    <span>Export PowerPoint (.pptx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-pdf-btn"
+                    @click="void handleExportActiveDeck('pdf')"
+                  >
+                    <span>Export as PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-html-btn"
+                    @click="void handleExportActiveDeck('html')"
+                  >
+                    <span>Export Standalone HTML</span>
+                  </button>
+                </div>
+              </div>
+
               <button
                 v-else
                 type="button"
@@ -2241,7 +2366,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 </button>
                 <div v-if="overflowOpen" class="sf-pop-menu">
                   <button
-                    v-if="!activeIsBoard"
+                    v-if="!activeIsBoard && !activeIsDeck"
                     type="button"
                     class="sf-pop-item"
                     @click="
@@ -2294,7 +2419,34 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     Export Diagram as PNG
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-pptx"
+                    @click="void handleExportActiveDeck('pptx')"
+                  >
+                    Export Presentation as PowerPoint (.pptx)
+                  </button>
+                  <button
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-deck-pdf"
+                    @click="void handleExportActiveDeck('pdf')"
+                  >
+                    Export Presentation as PDF
+                  </button>
+                  <button
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-deck-html"
+                    @click="void handleExportActiveDeck('html')"
+                  >
+                    Export Presentation as HTML
+                  </button>
+                  <button
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     data-testid="sf-overflow-export-md-pdf"
@@ -2304,7 +2456,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     Export as PDF
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="handleInsertInlineCanvas"
@@ -2312,7 +2464,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     + Insert Inline Canvas
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="handleInsertMermaidDiagram"
@@ -2320,7 +2472,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     + Insert Mermaid Diagram
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="
@@ -2500,7 +2652,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     class="sf-strip-btn"
                     @click="activeSubView = 'doc'"
                   >
-                    Back to {{ activeIsBoard ? 'Canvas' : 'Spec' }}
+                    Back to {{ activeIsBoard ? 'Canvas' : activeIsDeck ? 'Presentation' : 'Spec' }}
                   </button>
                   <button
                     v-if="sf.activeContextContent.trim().length > 0"
@@ -2552,6 +2704,23 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 @dispatch-selection="handleCanvasDispatch"
                 @exported-pdf="handleBoardExportedPdf"
                 @exported-png="handleBoardExportedPng"
+              />
+            </div>
+
+            <div v-else-if="activeIsDeck" class="sf-canvas-wrap">
+              <AePresentationDeck
+                ref="presentationDeckRef"
+                :key="sf.activeSpecPath || 'empty-deck'"
+                :model-value="activeDeckModelValue"
+                :deck-title="activeBreadcrumb.title"
+                :controlled-history="true"
+                :can-undo="sf.canUndoPath(activeSpecPath)"
+                :can-redo="sf.canRedoPath(activeSpecPath)"
+                @update:model-value="sf.updateActiveContent"
+                @undo="handleUndoActive"
+                @redo="handleRedoActive"
+                @exported="handleDeckExported"
+                @dispatch-selection="handleCanvasDispatch"
               />
             </div>
 
@@ -2766,7 +2935,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
               </div>
             </div>
 
-            <!-- Docked queue tray: the same Send now / inline Edit / Revoke controls as Work -->
+            <!-- Docked queue tray: the same Send now / Edit / Revoke controls as Work -->
             <div v-if="selectedAgentQueue.length > 0" class="sf-queue-tray">
               <div class="sf-queue-tray__head">
                 <div class="sf-queue-tray__title">
@@ -2790,85 +2959,73 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 >
                   <span class="sf-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                  <form
-                    v-if="editingQueueId === qItem.id"
-                    class="sf-queue-edit"
-                    @submit.prevent="saveEditQueued(qItem)"
+                  <span class="sf-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                  <span v-if="recalledQueueItem?.id === qItem.id" class="sf-queue-pill">editing</span>
+                  <span
+                    v-else-if="qItem.waiting_for_infra"
+                    class="sf-queue-pill"
                   >
-                    <input
-                      v-model="editingQueueText"
-                      type="text"
-                      class="sf-input sf-queue-edit__input"
-                      @keydown.escape.prevent="cancelEditQueued"
-                    />
+                    waiting for machine
+                  </span>
+                  <div v-if="recalledQueueItem?.id !== qItem.id" class="sf-queue-actions">
                     <button
-                      type="submit"
-                      class="sf-btn-primary sf-btn-xs"
-                      :disabled="savingQueueEdit || !editingQueueText.trim()"
+                      type="button"
+                      class="sf-queue-send"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Interrupt the current turn and send immediately"
+                      @click="sendQueuedNow(qItem)"
                     >
-                      {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                      {{ sendingQueueIds.has(qItem.id) ? 'Sending…' : 'Send now' }}
                     </button>
-                    <button type="button" class="sf-btn-ghost sf-btn-xs" @click="cancelEditQueued">
-                      Cancel
-                    </button>
-                  </form>
-
-                  <template v-else>
-                    <span class="sf-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                    <span
-                      v-if="qItem.waiting_for_infra"
-                      class="sf-queue-pill"
+                    <button
+                      type="button"
+                      class="sf-queue-icon"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Edit in the prompt box"
+                      aria-label="Edit queued prompt"
+                      @click="startEditQueued(qItem)"
                     >
-                      waiting for machine
-                    </span>
-                    <div class="sf-queue-actions">
-                      <button
-                        type="button"
-                        class="sf-queue-send"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Interrupt the current turn and send immediately"
-                        @click="sendQueuedNow(qItem)"
-                      >
-                        {{ sendingQueueIds.has(qItem.id) ? 'Sending…' : 'Send now' }}
-                      </button>
-                      <button
-                        type="button"
-                        class="sf-queue-icon"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Edit queued prompt inline"
-                        aria-label="Edit queued prompt"
-                        @click="startEditQueued(qItem)"
-                      >
-                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                          <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        class="sf-queue-icon sf-queue-icon--danger"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Revoke from queue"
-                        aria-label="Revoke queued prompt"
-                        @click="revokeQueued(qItem)"
-                      >
-                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                          <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                        </svg>
-                      </button>
-                    </div>
-                  </template>
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="sf-queue-icon sf-queue-icon--danger"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Revoke from queue"
+                      aria-label="Revoke queued prompt"
+                      @click="revokeQueued(qItem)"
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
 
             <form class="sf-fs-composer" @submit.prevent="handleAgentComposerSubmit">
-              <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+              <!-- Editing a queued prompt: Enter saves it, it does not send -->
               <div v-if="isRecalling" class="sf-recall-bar">
                 <span class="sf-queue-dot" aria-hidden="true" />
                 <span class="sf-recall-bar__label">
                   Editing queued message <strong>{{ recallLabel }}</strong>
                 </span>
-                <span class="sf-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+                <span v-if="queueHoldState === 'paused'">Paused until you save or cancel</span>
+                <span v-else-if="queueHoldState === 'off'">Can't be paused, so it may send before you save</span>
+                <span class="sf-recall-bar__actions">
+                  <button type="button" class="sf-btn-ghost sf-btn-xs" @click="queueEdit.cancel()">Cancel</button>
+                  <button
+                    type="button"
+                    class="sf-btn-primary sf-btn-xs"
+                    :disabled="queueEdit.saving.value"
+                    @click="queueEdit.save()"
+                  >
+                    {{ queueEdit.saving.value ? 'Saving…' : 'Save' }}
+                  </button>
+                </span>
               </div>
               <div class="sf-fs-composer__inner">
                 <textarea
@@ -2876,6 +3033,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   v-model="agentComposer"
                   rows="1"
                   class="sf-input sf-composer-area"
+                  :class="{ 'sf-composer-area--editing': isRecalling }"
                   :placeholder="
                     selectedAgentBusy
                       ? `Queue a follow-up for ${sf.agentDisplayName(selectedAgent)}…`
@@ -2886,7 +3044,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   @input="autoResizeAgentComposer"
                 />
                 <button
-                  v-if="selectedAgentBusy && agentComposer.trim()"
+                  v-if="!isRecalling && selectedAgentBusy && agentComposer.trim()"
                   type="button"
                   class="sf-btn-ghost sf-composer-now"
                   :class="{ 'sf-composer-now--armed': sfComposerCtrlCue.highlightSendNow }"
@@ -3262,12 +3420,39 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 ? 'New Spec Note'
                 : createModal.kind === 'board'
                   ? 'New Spatial Canvas Board'
-                  : createModal.kind === 'folder'
-                    ? 'New Folder'
-                    : 'New General Comment'
+                  : createModal.kind === 'deck'
+                    ? 'New Presentation'
+                    : createModal.kind === 'folder'
+                      ? 'New Folder'
+                      : 'New General Comment'
             }}
           </strong>
           <button type="button" class="sf-icon-square" @click="createModal = null">×</button>
+        </div>
+        <div v-if="createModal.kind === 'deck'" class="sf-field">
+          <span>Presentation Mode</span>
+          <div class="sf-deck-mode-picker">
+            <button
+              type="button"
+              class="sf-deck-mode-opt"
+              :class="{ 'is-active': (createModal.deckMode ?? 'slides') === 'slides' }"
+              data-testid="sf-deck-mode-slides"
+              @click="createModal.deckMode = 'slides'"
+            >
+              <strong>Slide Builder</strong>
+              <span>PowerPoint-style structured slides &amp; layouts</span>
+            </button>
+            <button
+              type="button"
+              class="sf-deck-mode-opt"
+              :class="{ 'is-active': createModal.deckMode === 'html' }"
+              data-testid="sf-deck-mode-html"
+              @click="createModal.deckMode = 'html'"
+            >
+              <strong>HTML-Driven</strong>
+              <span>Custom HTML / CSS / JS slides for rich agent visuals</span>
+            </button>
+          </div>
         </div>
         <label v-if="createModal.kind !== 'comment'" class="sf-field">
           <span>Parent Folder</span>
@@ -3291,7 +3476,9 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
               ? 'Ask the team a question about this spec…'
               : createModal.kind === 'folder'
                 ? 'Folder name or nested path (e.g. Mobile/Auth)'
-                : 'Title (e.g. Auth-Session-Refresh)'
+                : createModal.kind === 'deck'
+                  ? 'Deck title (e.g. Q3-Architecture-Review)'
+                  : 'Title (e.g. Auth-Session-Refresh)'
           "
         />
         <div class="sf-modal__foot">
@@ -3386,7 +3573,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <span>Transport</span>
             <select v-model="newAgentModal.transport" class="sf-select">
               <option value="acp">ACP</option>
-              <option value="tmux">Tmux</option>
+              <option value="tmux">Terminal (PTY)</option>
             </select>
           </label>
         </div>
@@ -4097,10 +4284,14 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   font-weight: 600;
 }
 
-.sf-recall-bar__keys {
+.sf-recall-bar__actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ae-text-muted, #8b93a7);
+}
+
+.sf-composer-area--editing {
+  max-height: 50vh;
 }
 
 .sf-queue-item--recalled {
@@ -4220,19 +4411,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   font-size: 10px;
 }
 
-.sf-queue-edit {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 
-.sf-queue-edit__input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-}
 
 .sf-btn-xs {
   height: 26px;
@@ -4617,6 +4796,43 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+
+.sf-deck-mode-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.sf-deck-mode-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  background: var(--ae-bg-base, #0b0d12);
+  color: var(--ae-text-secondary, #c7cee0);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.sf-deck-mode-opt strong {
+  font-size: 12.5px;
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-deck-mode-opt span {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ae-text-muted, #8e96aa);
+}
+
+.sf-deck-mode-opt.is-active {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, var(--ae-bg-base, #0b0d12));
 }
 
 .sf-input,

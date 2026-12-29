@@ -45,6 +45,7 @@ const emit = defineEmits<{
   (e: 'open-quick-ask'): void;
   (e: 'open-new-note', folder: string | null): void;
   (e: 'open-new-board', folder: string | null): void;
+  (e: 'open-new-deck', folder: string | null): void;
   (e: 'open-new-folder', parentFolder: string | null): void;
   (e: 'move-entry', entry: NoteTreeEntry): void;
   (e: 'delete-entry', entry: NoteTreeEntry): void;
@@ -53,6 +54,8 @@ const emit = defineEmits<{
   (e: 'history-entry', relPath: string): void;
   (e: 'export-pdf-entry', entry: NoteTreeEntry): void;
   (e: 'export-png-entry', entry: NoteTreeEntry): void;
+  (e: 'export-pptx-entry', entry: NoteTreeEntry): void;
+  (e: 'export-html-entry', entry: NoteTreeEntry): void;
   (e: 'open-new-agent'): void;
   (e: 'toggle-drawer', drawer: 'inbox' | 'contracts' | 'memory' | 'routing'): void;
 }>();
@@ -364,6 +367,7 @@ function onDragStartEntry(entry: NoteTreeEntry, ev: DragEvent) {
         name: entry.name,
         kind: entry.kind,
         isBoard: sf.isBoardPath(entry.rel_path),
+        isDeck: sf.isDeckPath(entry.rel_path),
       })
     );
   }
@@ -561,6 +565,15 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         },
       },
       {
+        id: 'sf-new-deck-here',
+        label: 'New Presentation Here',
+        icon: 'plus',
+        action: () => {
+          sf.collapsedFolders[entry.rel_path] = false;
+          emit('open-new-deck', entry.rel_path);
+        },
+      },
+      {
         id: 'sf-new-subfolder-here',
         label: 'New Subfolder Here',
         icon: 'folder',
@@ -593,6 +606,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
     );
   } else {
     const isBoard = sf.isBoardPath(entry.rel_path);
+    const isDeck = sf.isDeckPath(entry.rel_path);
     const currentStatus = sf.getSpecStatus(entry.rel_path);
     const statusChoices: Array<{ id: SpecFlowStatus; label: string }> = [
       { id: 'draft', label: 'Draft' },
@@ -624,7 +638,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
     items.push(
       {
         id: 'sf-open-entry',
-        label: isBoard ? 'Open Canvas Board' : 'Open Spec',
+        label: isBoard ? 'Open Canvas Board' : isDeck ? 'Open Presentation' : 'Open Spec',
         icon: 'open',
         action: () => emit('select-spec', entry.rel_path),
       },
@@ -646,12 +660,32 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         icon: 'info',
         action: () => emit('history-entry', entry.rel_path),
       },
+      ...(isDeck
+        ? [
+            {
+              id: 'sf-export-pptx',
+              label: 'Export as PowerPoint (.pptx)',
+              icon: 'external' as const,
+              action: () => emit('export-pptx-entry', entry),
+            },
+          ]
+        : []),
       {
         id: 'sf-export-pdf',
         label: 'Export as PDF',
         icon: 'external' as const,
         action: () => emit('export-pdf-entry', entry),
       },
+      ...(isDeck
+        ? [
+            {
+              id: 'sf-export-html',
+              label: 'Export Standalone HTML',
+              icon: 'external' as const,
+              action: () => emit('export-html-entry', entry),
+            },
+          ]
+        : []),
       ...(isBoard
         ? [
             {
@@ -665,7 +699,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       ...ownerItems,
       {
         id: 'sf-duplicate-entry',
-        label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+        label: isBoard ? 'Duplicate Board' : isDeck ? 'Duplicate Presentation' : 'Duplicate Spec',
         icon: 'copy',
         separatorBefore: true,
         action: () => emit('duplicate-entry', entry),
@@ -692,7 +726,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       })),
       {
         id: 'sf-delete-entry',
-        label: isBoard ? 'Delete Board' : 'Delete Spec',
+        label: isBoard ? 'Delete Board' : isDeck ? 'Delete Presentation' : 'Delete Spec',
         icon: 'trash',
         danger: true,
         separatorBefore: true,
@@ -722,6 +756,12 @@ function openTreeBackgroundMenu(ev: MouseEvent) {
       label: 'New Spatial Canvas Board',
       icon: 'plus',
       action: () => emit('open-new-board', null),
+    },
+    {
+      id: 'sf-bg-new-deck',
+      label: 'New Presentation',
+      icon: 'plus',
+      action: () => emit('open-new-deck', null),
     },
     {
       id: 'sf-bg-new-folder',
@@ -1137,6 +1177,20 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
             <button
               type="button"
               class="sf-icon-btn"
+              data-testid="sf-new-deck-btn"
+              title="New Presentation (.deck.json)"
+              aria-label="New Presentation"
+              @click="emit('open-new-deck', null)"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="8.2" rx="1.4" stroke="currentColor" stroke-width="1.35" />
+                <path d="M8 10.7v2.8M5.4 13.5h5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                <path d="M6.7 5.2 9.9 6.7 6.7 8.2V5.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="sf-icon-btn"
               title="New Folder"
               @click="emit('open-new-folder', null)"
             >
@@ -1329,6 +1383,13 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
                 title="Spatial Canvas Board"
               >
                 Canvas
+              </span>
+              <span
+                v-else-if="sf.isDeckPath(node.entry.rel_path)"
+                class="sf-doc-kind sf-doc-kind--deck"
+                title="Presentation Deck (.deck.json)"
+              >
+                Deck
               </span>
             </div>
           </template>
@@ -2134,6 +2195,11 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
 
 .sf-doc-kind--ctx:hover {
   background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 28%, transparent);
+}
+
+.sf-doc-kind--deck {
+  background: color-mix(in srgb, var(--ae-emerald-fg, #34d399) 16%, transparent);
+  color: var(--ae-emerald-fg, #34d399);
 }
 
 .sf-doc-kind--owner {

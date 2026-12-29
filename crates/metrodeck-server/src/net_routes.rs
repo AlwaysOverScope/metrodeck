@@ -107,8 +107,15 @@ pub fn in_tailscale_ula_v6(ip: std::net::Ipv6Addr) -> bool {
 /// Host names that *look* like a mesh address (MagicDNS / NetBird names, CGNAT literals). A hint
 /// for discovery and display only; never a reason to trust a route.
 pub fn looks_like_mesh_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
-    if h.ends_with(".ts.net") || h.contains(".netbird.") {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.ends_with(".ts.net")
+        || h.ends_with(".netbird.cloud")
+        || h.ends_with(".netbird.selfhosted")
+    {
         return true;
     }
     h.parse::<Ipv4Addr>()
@@ -116,10 +123,10 @@ pub fn looks_like_mesh_host(host: &str) -> bool {
 }
 
 fn mesh_hint_for_host(host: &str) -> Option<MeshProduct> {
-    let h = host.to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h.ends_with(".ts.net") {
         Some(MeshProduct::Tailscale)
-    } else if h.contains(".netbird.") {
+    } else if h.ends_with(".netbird.cloud") || h.ends_with(".netbird.selfhosted") {
         Some(MeshProduct::Netbird)
     } else {
         None
@@ -147,6 +154,8 @@ pub struct InterfaceAddr {
     pub address: Ipv4Addr,
     pub prefix: u8,
     pub up: bool,
+    /// True when the same interface also carries a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+    pub has_tailscale_ula_v6: bool,
 }
 
 /// Decides whether an interface is a mesh tunnel and which network its peers live in.
@@ -164,7 +173,7 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     let mesh_net = |prefer_cgnat: bool| if prefer_cgnat && cgnat { cgnat_net } else { own_net };
 
     let product_net = if name.starts_with("tailscale") {
-        cgnat.then_some((MeshProduct::Tailscale, cgnat_net))
+        (cgnat || iface.has_tailscale_ula_v6).then_some((MeshProduct::Tailscale, cgnat_net))
     } else if name.starts_with("wt") && name[2..].chars().all(|c| c.is_ascii_digit()) {
         Some((MeshProduct::Netbird, mesh_net(iface.prefix >= 24)))
     } else if name.starts_with("zt") {
@@ -175,14 +184,22 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
         // macOS ZeroTier uses fake-ethernet pairs.
         Some((MeshProduct::Zerotier, own_net))
     } else if name.starts_with("utun") {
-        // macOS: any VPN may own a utun; only count products that are actually installed, so an
-        // unrelated VPN can't pass for a mesh (SRV-R6-M1).
-        if cgnat && installed.tailscale {
+        // Security (NET-R7-H1): On macOS, arbitrary VPNs (OpenVPN, corporate Cisco/GlobalProtect,
+        // iCloud Private Relay) create `utun*` interfaces. Never classify non-CGNAT `utun*`
+        // tunnels as Tailscale/NetBird/WireGuard merely because an app exists on disk.
+        // Accept a `utun*` as Tailscale when:
+        //   1. Kernel `getifaddrs` shows BOTH a `100.64.0.0/10` CGNAT IPv4 AND Tailscale's
+        //      unique `fd7a:115c:a1e0::/48` IPv6 ULA on the exact same UP|RUNNING `utun*`
+        //      (self-corroborating even for Standalone System Extensions where `pgrep` may not
+        //      match or be permitted), OR
+        //   2. Either CGNAT or Tailscale ULA is present AND an active Tailscale daemon/extension
+        //      is corroborated via `installed.tailscale`.
+        if (cgnat && iface.has_tailscale_ula_v6)
+            || ((cgnat || iface.has_tailscale_ula_v6) && installed.tailscale)
+        {
             Some((MeshProduct::Tailscale, cgnat_net))
         } else if cgnat && installed.netbird {
             Some((MeshProduct::Netbird, cgnat_net))
-        } else if !cgnat && installed.wireguard {
-            Some((MeshProduct::Wireguard, own_net))
         } else {
             None
         }
@@ -197,35 +214,116 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     Some(MeshTunnel::new(product, &iface.name, ip, net))
 }
 
+/// Processes that carry a running Tailscale tunnel on macOS. Only the open-source CLI build runs
+/// `tailscaled` with a socket; the Tailscale apps run the tunnel in a network extension instead:
+/// the standalone app as `io.tailscale.ipn.macsys.network-extension`, the App Store app as
+/// `io.tailscale.ipn.macos.network-extension` (older App Store builds: `IPNExtension`).
+/// Missing one makes a live Tailscale route look untrusted, and peers stop syncing over it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TAILSCALE_PROCESSES: &[&str] = &[
+    "tailscaled",
+    "io.tailscale.ipn.macsys.network-extension",
+    "io.tailscale.ipn.macos.network-extension",
+    "IPNExtension",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_NETBIRD_PROCESSES: &[&str] = &[
+    "netbird",
+    "netbirdd",
+    "netbird-ui",
+    "io.netbird.client.network-extension",
+];
+
+/// Escapes POSIX ERE metacharacters for `pgrep -f` matching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_posix_ere(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(ch, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds `(flag, pattern)` for macOS `pgrep`.
+///
+/// Darwin's `kinfo_proc.kp_proc.p_comm` is truncated to `MAXCOMLEN - 1` (15 bytes), so
+/// `pgrep -x` can NEVER match long System/Network Extension binary names like
+/// `io.tailscale.ipn.macsys.network-extension` (41 bytes). Use `-x` for short exact names
+/// (`<= 15` bytes) and anchored `-f` for longer executable names.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_pgrep_flag_and_pattern(proc_name: &str) -> (&'static str, String) {
+    if proc_name.len() <= 15 {
+        ("-x", proc_name.to_string())
+    } else {
+        ("-f", format!("(^|/){}($| )", escape_posix_ere(proc_name)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pgrep_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/pgrep").is_file() {
+        "/usr/bin/pgrep"
+    } else {
+        "pgrep"
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_daemon_running(proc_name: &str) -> bool {
+    let (flag, pattern) = macos_pgrep_flag_and_pattern(proc_name);
+    std::process::Command::new(macos_pgrep_bin())
+        .args([flag, &pattern])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_process_matching(pattern: &str) -> bool {
+    std::process::Command::new(macos_pgrep_bin())
+        .args(["-f", pattern])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[cfg(target_os = "macos")]
 fn installed_products() -> InstalledProducts {
-    use std::path::{Path, PathBuf};
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let group_container = |needle: &str| {
-        home.as_ref()
-            .map(|h| h.join("Library").join("Group Containers"))
-            .and_then(|gc| std::fs::read_dir(gc).ok())
-            .is_some_and(|rd| {
-                rd.flatten()
-                    .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains(needle))
-            })
-    };
-    let any = |paths: &[&str]| paths.iter().any(|p| Path::new(p).exists());
+    use std::path::Path;
+    // Security (NET-R7-H1): Require active daemon socket or running daemon/extension process
+    // corroboration rather than merely checking whether `/Applications/*.app` exists on disk.
+    // Cover all macOS Tailscale distributions: Homebrew/OSS (`tailscaled`), Mac App Store
+    // (`io.tailscale.ipn.macos.network-extension` / `IPNExtension`), and Standalone `.dmg`/`.pkg`
+    // System Extension (`io.tailscale.ipn.macsys.network-extension`).
+    let tailscale = Path::new("/var/run/tailscaled.socket").exists()
+        || Path::new("/var/run/tailscale/tailscaled.sock").exists()
+        || MACOS_TAILSCALE_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.tailscale\\.ipn");
+    let netbird = Path::new("/var/run/netbird.sock").exists()
+        || MACOS_NETBIRD_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.netbird\\.client")
+        || is_macos_process_matching("NetBird\\.app/Contents/MacOS");
+    let zerotier = Path::new("/Library/Application Support/ZeroTier/One/zerotier-one.pid").exists()
+        || is_macos_daemon_running("zerotier-one");
+    let wireguard = std::fs::read_dir("/var/run/wireguard")
+        .ok()
+        .is_some_and(|rd| {
+            rd.flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sock"))
+        })
+        || is_macos_daemon_running("wireguard-go")
+        || is_macos_daemon_running("WireGuardNetworkExtension");
     InstalledProducts {
-        tailscale: any(&["/var/run/tailscaled.socket", "/Applications/Tailscale.app", "/Library/Tailscale"])
-            || group_container("io.tailscale.ipn"),
-        netbird: any(&[
-            "/Applications/NetBird.app",
-            "/var/run/netbird.sock",
-            "/usr/local/bin/netbird",
-            "/opt/homebrew/bin/netbird",
-        ]),
-        zerotier: any(&["/Library/Application Support/ZeroTier/One", "/Applications/ZeroTier.app"]),
-        wireguard: any(&[
-            "/Applications/WireGuard.app",
-            "/usr/local/bin/wg",
-            "/opt/homebrew/bin/wg",
-        ]) || group_container("com.wireguard"),
+        tailscale,
+        netbird,
+        zerotier,
+        wireguard,
     }
 }
 
@@ -238,6 +336,7 @@ fn installed_products() -> InstalledProducts {
 #[cfg(unix)]
 fn list_interfaces() -> Vec<InterfaceAddr> {
     let mut out = Vec::new();
+    let mut ts_ula_ifaces = std::collections::HashSet::new();
     // SAFETY: getifaddrs allocates a linked list we only read and then free exactly once.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -247,26 +346,46 @@ fn list_interfaces() -> Vec<InterfaceAddr> {
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null()
-                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
-                && !ifa.ifa_name.is_null()
-            {
-                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let prefix = if ifa.ifa_netmask.is_null() {
-                    32
-                } else {
-                    let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                    u32::from_be(nm.sin_addr.s_addr).count_ones() as u8
-                };
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                let family = i32::from((*ifa.ifa_addr).sa_family);
                 let flags = ifa.ifa_flags;
-                let up = (flags & (libc::IFF_UP as u32)) != 0 && (flags & (libc::IFF_RUNNING as u32)) != 0;
-                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                out.push(InterfaceAddr { name, address, prefix, up });
+                let up = (flags & (libc::IFF_UP as u32)) != 0
+                    && (flags & (libc::IFF_RUNNING as u32)) != 0;
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let prefix = if ifa.ifa_netmask.is_null() {
+                        32
+                    } else {
+                        let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        u32::from_be(nm.sin_addr.s_addr).count_ones() as u8
+                    };
+                    out.push(InterfaceAddr {
+                        name,
+                        address,
+                        prefix,
+                        up,
+                        has_tailscale_ula_v6: false,
+                    });
+                } else if family == libc::AF_INET6 && up {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    if in_tailscale_ula_v6(v6) {
+                        ts_ula_ifaces.insert(name);
+                    }
+                }
             }
             cur = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
+    }
+    for iface in &mut out {
+        if ts_ula_ifaces.contains(&iface.name) {
+            iface.has_tailscale_ula_v6 = true;
+        }
     }
     #[cfg(target_os = "linux")]
     for iface in &mut out {
@@ -285,35 +404,86 @@ fn list_interfaces() -> Vec<InterfaceAddr> {
     Vec::new()
 }
 
-/// Mesh tunnels reported by the products' own CLIs; used where interfaces can't be listed
-/// (Windows) or as a fallback. The routing check still applies to these.
-fn cli_reported_tunnels() -> Vec<MeshTunnel> {
+/// Pure helper converting CLI-verified Tailscale/NetBird summaries into `MeshTunnel`s.
+/// Security (NET-R7-H1): ONLY trusts a genuine CLI-verified `BackendState == "Running"`
+/// Tailscale tunnel (`ts.cli_verified == true`), NEVER the CGNAT interface fallback!
+fn cli_reported_tunnels_from(
+    ts: &crate::infra_registry::TailscaleSummary,
+    nb: &crate::infra_registry::NetbirdSummary,
+) -> Vec<MeshTunnel> {
     let mut out = Vec::new();
-    let ts = crate::infra_registry::detect_tailscale_summary();
-    if ts.active {
-        if let Some(ip) = ts.ip.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()).filter(|ip| in_cgnat(*ip)) {
-            out.push(MeshTunnel::new(MeshProduct::Tailscale, "tailscale", ip, (Ipv4Addr::new(100, 64, 0, 0), 10)));
+    if ts.active && ts.cli_verified {
+        if let Some(ip) = ts
+            .ip
+            .as_deref()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .filter(|ip| in_cgnat(*ip) && !crate::net_security::is_metadata_or_special_v4(*ip))
+        {
+            out.push(MeshTunnel::new(
+                MeshProduct::Tailscale,
+                "tailscale",
+                ip,
+                (Ipv4Addr::new(100, 64, 0, 0), 10),
+            ));
         }
     }
-    let nb = crate::infra_registry::detect_netbird_summary();
     if nb.active {
-        let ip = nb.ip.as_deref().and_then(|s| s.split('/').next()).and_then(|s| s.parse::<Ipv4Addr>().ok());
-        if let Some(ip) = ip.filter(|ip| in_cgnat(*ip)) {
-            out.push(MeshTunnel::new(MeshProduct::Netbird, "netbird", ip, (Ipv4Addr::new(100, 64, 0, 0), 10)));
+        let ip = nb
+            .ip
+            .as_deref()
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        if let Some(ip) =
+            ip.filter(|ip| in_cgnat(*ip) && !crate::net_security::is_metadata_or_special_v4(*ip))
+        {
+            out.push(MeshTunnel::new(
+                MeshProduct::Netbird,
+                "netbird",
+                ip,
+                (Ipv4Addr::new(100, 64, 0, 0), 10),
+            ));
         }
     }
     out
 }
 
-fn detect_tunnels() -> Vec<MeshTunnel> {
+/// Mesh tunnels reported by the products' own CLIs; used where interfaces can't be listed
+/// (Windows) or as a fallback. The routing check still applies to these.
+///
+/// When `force_fresh` is true (used during cache refreshes and empty-mesh recovery), runs the
+/// synchronous CLI probe directly instead of the SWR wrapper so an expired `net_routes` snapshot
+/// can never re-stamp a stale `active: false` result for another full TTL window.
+fn cli_reported_tunnels_inner(force_fresh: bool) -> Vec<MeshTunnel> {
+    let (ts, nb) = if force_fresh {
+        (
+            crate::infra_registry::refresh_tailscale_summary_sync(),
+            crate::infra_registry::refresh_netbird_summary_sync(),
+        )
+    } else {
+        (
+            crate::infra_registry::detect_tailscale_summary(),
+            crate::infra_registry::detect_netbird_summary(),
+        )
+    };
+    cli_reported_tunnels_from(&ts, &nb)
+}
+
+fn detect_tunnels_inner(force_fresh_cli: bool) -> Vec<MeshTunnel> {
     let installed = installed_products();
     let interfaces = list_interfaces();
     let mut tunnels: Vec<MeshTunnel> =
         interfaces.iter().filter_map(|i| classify_interface(i, installed)).collect();
     // On Unix (Linux/macOS), `getifaddrs` already enumerates every active tunnel interface
-    // directly from the kernel in microseconds; only fall back to CLI probing if `getifaddrs`
-    // returned nothing (or on non-Unix platforms like Windows).
-    #[cfg(unix)]
+    // directly from the kernel in microseconds; fall back to CLI-verified probing only if
+    // `getifaddrs` returned nothing, on non-Unix platforms (Windows), or on macOS when an
+    // active CGNAT `utun*` exists but process corroboration missed the tunnel.
+    #[cfg(target_os = "macos")]
+    let need_cli = interfaces.is_empty()
+        || (tunnels.is_empty()
+            && interfaces
+                .iter()
+                .any(|i| i.up && i.name.to_ascii_lowercase().starts_with("utun") && in_cgnat(i.address)));
+    #[cfg(all(unix, not(target_os = "macos")))]
     let need_cli = interfaces.is_empty();
     #[cfg(not(unix))]
     let need_cli = true;
@@ -322,7 +492,7 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
         let ts_iface_down = interfaces
             .iter()
             .any(|i| i.name.to_ascii_lowercase().starts_with("tailscale") && !i.up);
-        for t in cli_reported_tunnels() {
+        for t in cli_reported_tunnels_inner(force_fresh_cli) {
             if ts_iface_down && t.product == MeshProduct::Tailscale {
                 continue;
             }
@@ -334,9 +504,24 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
     tunnels
 }
 
+fn detect_tunnels() -> Vec<MeshTunnel> {
+    detect_tunnels_inner(false)
+}
+
 const SNAPSHOT_TTL: Duration = Duration::from_secs(45);
+/// Short negative TTL when no mesh VPN tunnel was detected so waking from sleep or reconnecting
+/// Tailscale recovers in seconds instead of locking out OIDC peers for 45–90 seconds.
+const EMPTY_SNAPSHOT_TTL: Duration = Duration::from_secs(3);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(20);
 const DNS_CACHE_MAX_ENTRIES: usize = 64;
+
+fn snapshot_ttl_for(tunnels: &[MeshTunnel]) -> Duration {
+    if tunnels.is_empty() {
+        EMPTY_SNAPSHOT_TTL
+    } else {
+        SNAPSHOT_TTL
+    }
+}
 
 struct MeshSnapshot {
     at: Instant,
@@ -372,7 +557,7 @@ impl Drop for SnapshotRefreshGuard {
 
 fn refresh_mesh_snapshot_sync() -> Arc<Vec<MeshTunnel>> {
     let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = Arc::new(detect_tunnels());
+    let fresh = Arc::new(detect_tunnels_inner(true));
     if let Ok(mut guard) = snapshot_cache().lock() {
         *guard = Some(MeshSnapshot {
             at: Instant::now(),
@@ -413,14 +598,15 @@ fn cache_hostname_dns(host: String, port: u16, addrs: Vec<SocketAddr>, now: Inst
     }
 }
 
-/// Mesh tunnels connected on this machine (cached for 45 seconds, single-flight on cold start,
-/// and non-blocking background refresh on stale hit).
+/// Mesh tunnels connected on this machine (cached for 45 seconds when active, 3 seconds when
+/// empty, single-flight on cold start, and non-blocking background refresh on stale hit).
 pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     let cache = snapshot_cache();
     let mut spawn_bg = false;
     let cached_tunnels = if let Ok(mut guard) = cache.lock() {
         if let Some(ref mut snap) = *guard {
-            if snap.at.elapsed() < SNAPSHOT_TTL {
+            let ttl = snapshot_ttl_for(&snap.tunnels);
+            if snap.at.elapsed() < ttl {
                 return snap.tunnels.clone();
             }
             if !snap.refreshing {
@@ -457,7 +643,7 @@ pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = cache.lock() {
         if let Some(ref snap) = *guard {
-            if snap.at.elapsed() < SNAPSHOT_TTL {
+            if snap.at.elapsed() < snapshot_ttl_for(&snap.tunnels) {
                 return snap.tunnels.clone();
             }
         }
@@ -473,7 +659,9 @@ pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     fresh
 }
 
-/// Drops the cached snapshot and verified DNS cache, e.g. after waking from sleep or a network change.
+/// Drops the cached snapshot, verified DNS cache, and pooled pinned HTTP clients, e.g. after
+/// waking from sleep or a network/VPN change so stale keepalive sockets and negative mesh entries
+/// are never reused.
 pub fn invalidate() {
     if let Ok(mut guard) = snapshot_cache().lock() {
         *guard = None;
@@ -481,6 +669,32 @@ pub fn invalidate() {
     if let Ok(mut guard) = hostname_dns_cache().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = pinned_client_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Rate-limited on-demand mesh refresh used when `assess(url)` is about to fail closed on a
+/// mesh-looking host (`100.64.0.0/10`, `*.ts.net`, `*.netbird.*`) while the cached tunnel list
+/// is empty — recovers within ~2s of Tailscale coming back after sleep without blocking hot paths.
+async fn maybe_refresh_empty_meshes_on_demand() -> Option<Arc<Vec<MeshTunnel>>> {
+    let should_refresh = match snapshot_cache().lock() {
+        Ok(guard) => match &*guard {
+            Some(snap) => snap.tunnels.is_empty() && snap.at.elapsed() >= Duration::from_secs(2),
+            None => true,
+        },
+        Err(_) => false,
+    };
+    if !should_refresh {
+        return None;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(refresh_mesh_snapshot_sync),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
 }
 
 /// The source address the OS would use to reach `dest`. No packets are sent: connecting a UDP
@@ -692,12 +906,26 @@ fn verify_resolved_mesh_addrs(
 /// it resolves to is carried by a connected mesh (or Tailscale dual-stack ULA IPv6 alongside
 /// verified IPv4 mesh addresses); only the verified IPv4 addresses are pinned for the connection.
 pub async fn assess(url: &str) -> RouteAssessment {
-    let tunnels = connected_meshes();
-    let base = assess_sync_with(url, &tunnels, &egress_source);
+    let mut tunnels = connected_meshes();
+    let mut base = assess_sync_with(url, &tunnels, &egress_source);
     if base.credential_safe || base.kind == RouteKind::Invalid {
         return base;
     }
     let Some(p) = parse(url) else { return base };
+    // If we are about to reject a mesh-looking URL while the cached tunnel snapshot is empty
+    // (e.g. right after waking from sleep while Tailscale reconnected), run one rate-limited
+    // synchronous tunnel refresh before failing closed.
+    if tunnels.is_empty() && looks_like_mesh_host(&p.host) {
+        if let Some(refreshed) = maybe_refresh_empty_meshes_on_demand().await {
+            if !refreshed.is_empty() {
+                tunnels = refreshed;
+                base = assess_sync_with(url, &tunnels, &egress_source);
+                if base.credential_safe || base.kind == RouteKind::Invalid {
+                    return base;
+                }
+            }
+        }
+    }
     if p.host.parse::<IpAddr>().is_ok() {
         return base;
     }
@@ -723,15 +951,39 @@ pub async fn assess(url: &str) -> RouteAssessment {
     }
 }
 
-/// Whether the desktop app's web view would refuse this URL: plaintext (`http`/`ws`) to a host
-/// *name*. macOS App Transport Security blocks cleartext WebKit loads and WebSockets to names
-/// such as `node.tailnet.ts.net`, but lets IP literals through. A mesh tunnel already encrypts
-/// the traffic, so among otherwise equal routes the app should be handed the IP form.
+/// Whether the desktop app's web view would refuse this URL: a plaintext (`http`/`ws`) load that
+/// macOS App Transport Security doesn't allow under the app's `Info.plist`
+/// (`NSAllowsLocalNetworking` plus exceptions for `ts.net`, `netbird.cloud`, `netbird.selfhosted`).
+///
+/// Measured in a `tauri://localhost` WKWebView with those keys:
+/// - allowed: loopback, private LAN IPv4 (RFC 1918), link-local, single-label names (`labhost`),
+///   `*.local`, and the excepted mesh domains (`labhost.tailabc123.ts.net`);
+/// - blocked: every other IP literal, including Tailscale/NetBird `100.64.0.0/10` and IPv6 ULA
+///   mesh addresses, and every other host name.
+///
+/// So among otherwise equal mesh routes the app must be handed the MagicDNS *name*, not the IP.
 pub fn webview_blocks_plaintext(url: &str) -> bool {
     let Some(p) = parse(url) else { return false };
-    matches!(p.scheme.as_str(), "http" | "ws")
-        && p.host.parse::<IpAddr>().is_err()
-        && p.host != "localhost"
+    if !matches!(p.scheme.as_str(), "http" | "ws") {
+        return false;
+    }
+    let host = p.host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if host == "localhost" {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local()),
+            IpAddr::V6(v6) => !(v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80),
+        };
+    }
+    let host = host.trim_end_matches('.');
+    let allowed_domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    !(!host.contains('.')
+        || allowed_domain("local")
+        || allowed_domain("ts.net")
+        || allowed_domain("netbird.cloud")
+        || allowed_domain("netbird.selfhosted"))
 }
 
 /// Sort key shared by every ranking: route rank, then routes the app's web view can open.
@@ -863,7 +1115,9 @@ pub fn pinned_client(transport: &CredentialTransport, timeout: Duration) -> Opti
             }
             let built = reqwest::Client::builder()
                 .timeout(timeout)
-                .connect_timeout(Duration::from_secs(2))
+                .connect_timeout(Duration::from_secs(4))
+                .pool_idle_timeout(Duration::from_secs(20))
+                .tcp_keepalive(Duration::from_secs(15))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(Arc::new(PinnedResolver {
@@ -953,7 +1207,13 @@ mod tests {
     use super::*;
 
     fn iface(name: &str, ip: [u8; 4], prefix: u8) -> InterfaceAddr {
-        InterfaceAddr { name: name.into(), address: Ipv4Addr::from(ip), prefix, up: true }
+        InterfaceAddr {
+            name: name.into(),
+            address: Ipv4Addr::from(ip),
+            prefix,
+            up: true,
+            has_tailscale_ula_v6: false,
+        }
     }
     const ALL: InstalledProducts = InstalledProducts { tailscale: true, netbird: true, zerotier: true, wireguard: true };
     const NONE: InstalledProducts = InstalledProducts { tailscale: false, netbird: false, zerotier: false, wireguard: false };
@@ -968,15 +1228,94 @@ mod tests {
         assert_eq!((zt.product, zt.network.as_str()), (MeshProduct::Zerotier, "10.147.17.0/24"));
         let wg = classify_interface(&iface("wg0", [10, 8, 0, 2], 24), NONE).unwrap();
         assert_eq!((wg.product, wg.network.as_str()), (MeshProduct::Wireguard, "10.8.0.0/24"));
-        // macOS: utun owner comes from what's installed.
+        // macOS: utun requires CGNAT or Tailscale ULA + active daemon corroboration.
         let mac_ts = classify_interface(&iface("utun4", [100, 101, 132, 27], 32), InstalledProducts { tailscale: true, ..NONE }).unwrap();
         assert_eq!(mac_ts.product, MeshProduct::Tailscale);
         let mac_nb = classify_interface(&iface("utun5", [100, 92, 4, 7], 32), InstalledProducts { netbird: true, ..NONE }).unwrap();
         assert_eq!(mac_nb.product, MeshProduct::Netbird);
-        let mac_wg = classify_interface(&iface("utun6", [10, 8, 0, 2], 24), InstalledProducts { wireguard: true, ..NONE }).unwrap();
-        assert_eq!(mac_wg.product, MeshProduct::Wireguard);
+        // Security (NET-R7-H1): arbitrary non-CGNAT utun VPN must NEVER be classified as WireGuard/Tailscale/NetBird
+        assert!(classify_interface(&iface("utun6", [10, 8, 0, 2], 24), ALL).is_none());
+        // Uncorroborated CGNAT-only utun without Tailscale ULA must still return None when no daemon is running
+        assert!(classify_interface(&iface("utun8", [100, 101, 132, 27], 32), NONE).is_none());
+        // macOS Standalone Tailscale System Extension: CGNAT + Tailscale ULA (`fd7a:115c:a1e0::/48`)
+        // on the same UP utun* is self-corroborating even if process matching returns false.
+        let mut mac_ts_standalone = iface("utun9", [100, 101, 132, 27], 32);
+        mac_ts_standalone.has_tailscale_ula_v6 = true;
+        let ts_standalone = classify_interface(&mac_ts_standalone, NONE).unwrap();
+        assert_eq!(ts_standalone.product, MeshProduct::Tailscale);
+        let mut mac_ts_ula = iface("utun7", [10, 8, 0, 2], 24);
+        mac_ts_ula.has_tailscale_ula_v6 = true;
+        let ts_ula = classify_interface(&mac_ts_ula, InstalledProducts { tailscale: true, ..NONE }).unwrap();
+        assert_eq!(ts_ula.product, MeshProduct::Tailscale);
         let mac_zt = classify_interface(&iface("feth1234", [10, 147, 17, 5], 24), InstalledProducts { zerotier: true, ..NONE }).unwrap();
         assert_eq!(mac_zt.product, MeshProduct::Zerotier);
+    }
+
+    #[test]
+    fn every_macos_tailscale_app_counts_as_a_running_tailscale() {
+        for name in [
+            "tailscaled",
+            "io.tailscale.ipn.macsys.network-extension",
+            "io.tailscale.ipn.macos.network-extension",
+            "IPNExtension",
+        ] {
+            assert!(MACOS_TAILSCALE_PROCESSES.contains(&name), "{name} is not recognised");
+        }
+        // Names > 15 chars MUST use `-f` (full argv) on macOS because Darwin `p_comm` truncates
+        // at 15 bytes (`MAXCOMLEN - 1`), making `pgrep -x` fail for System/Network Extensions.
+        assert_eq!(macos_pgrep_flag_and_pattern("tailscaled"), ("-x", "tailscaled".into()));
+        assert_eq!(macos_pgrep_flag_and_pattern("IPNExtension"), ("-x", "IPNExtension".into()));
+        let (flag, pat) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macsys.network-extension");
+        assert_eq!(flag, "-f");
+        assert_eq!(pat, r"(^|/)io\.tailscale\.ipn\.macsys\.network-extension($| )");
+        let (flag2, pat2) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macos.network-extension");
+        assert_eq!(flag2, "-f");
+        assert_eq!(pat2, r"(^|/)io\.tailscale\.ipn\.macos\.network-extension($| )");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_is_not_running_is_not_reported() {
+        assert!(!is_macos_daemon_running("metrodeck-no-such-process-for-test"));
+    }
+
+    #[test]
+    fn looks_like_mesh_host_rejects_netbird_substring_spoofing() {
+        assert!(looks_like_mesh_host("homelab.tail1234.ts.net"));
+        assert!(looks_like_mesh_host("node.netbird.cloud"));
+        assert!(looks_like_mesh_host("node.netbird.selfhosted"));
+        assert!(looks_like_mesh_host("100.86.10.5"));
+        // NET-R7-C1: substring `.netbird.` in attacker-controlled domain must NOT match
+        assert!(!looks_like_mesh_host("evil.netbird.attacker.com"));
+        assert!(!looks_like_mesh_host("a.netbird.evil.org"));
+        assert!(!looks_like_mesh_host("100.100.100.200"));
+    }
+
+    #[test]
+    fn cli_reported_tunnels_rejects_unverified_cgnat_fallback() {
+        let fallback_ts = crate::infra_registry::TailscaleSummary {
+            installed: true,
+            active: true,
+            dns_name: None,
+            ip: Some("100.86.10.5".into()),
+            cli_verified: false,
+        };
+        let empty_nb = crate::infra_registry::NetbirdSummary::default();
+        assert!(
+            cli_reported_tunnels_from(&fallback_ts, &empty_nb).is_empty(),
+            "CGNAT fallback without CLI BackendState==Running must NOT become a trusted Tailscale tunnel"
+        );
+
+        let verified_ts = crate::infra_registry::TailscaleSummary {
+            installed: true,
+            active: true,
+            dns_name: Some("node.tail123.ts.net".into()),
+            ip: Some("100.86.10.5".into()),
+            cli_verified: true,
+        };
+        let tunnels = cli_reported_tunnels_from(&verified_ts, &empty_nb);
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0].product, MeshProduct::Tailscale);
     }
 
     #[test]
@@ -1070,13 +1409,21 @@ mod tests {
 
     #[test]
     fn equal_routes_prefer_what_the_app_web_view_can_open() {
-        // macOS ATS blocks plaintext WebSockets to host names but not to IP literals.
-        assert!(webview_blocks_plaintext("http://labhost.tail.ts.net:8420"));
-        assert!(webview_blocks_plaintext("ws://homelab.lan:8420"));
-        assert!(!webview_blocks_plaintext("http://100.86.10.5:8420"));
-        assert!(!webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
+        // Measured in a tauri:// WKWebView with the app's ATS keys.
+        assert!(webview_blocks_plaintext("http://100.86.10.5:8420"));
+        assert!(webview_blocks_plaintext("ws://100.86.10.5:8420"));
+        assert!(webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
+        assert!(webview_blocks_plaintext("http://1.1.1.1/"));
+        assert!(webview_blocks_plaintext("ws://homelab.example.com:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost.tailabc123.ts.net:8420"));
+        assert!(!webview_blocks_plaintext("ws://labhost.tailabc123.ts.net:8420"));
+        assert!(!webview_blocks_plaintext("http://node.netbird.cloud:8420"));
+        assert!(!webview_blocks_plaintext("http://192.168.77.95:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost.local:8420"));
+        assert!(!webview_blocks_plaintext("http://127.0.0.1:8420"));
         assert!(!webview_blocks_plaintext("http://localhost:8420"));
-        assert!(!webview_blocks_plaintext("https://labhost.tail.ts.net"));
+        assert!(!webview_blocks_plaintext("https://100.86.10.5"));
 
         let t = tunnels();
         let mut v: Vec<RouteAssessment> = ["http://labhost.tail.ts.net:8420", "http://100.86.10.5:8420"]
@@ -1092,7 +1439,8 @@ mod tests {
             .collect();
         assert_eq!(v[0].rank, v[1].rank);
         v.sort_by_key(order_key);
-        assert_eq!(v[0].url, "http://100.86.10.5:8420");
+        // The web view can open the MagicDNS name (ts.net exception) but not the mesh IP.
+        assert_eq!(v[0].url, "http://labhost.tail.ts.net:8420");
     }
 
     /// Opt-in live check on a machine on a mesh: `MD_EXPECT_MESH_URL=http://<peer>:8420`.

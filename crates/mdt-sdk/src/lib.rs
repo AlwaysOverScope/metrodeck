@@ -17,7 +17,9 @@ pub use client::{
     build_safe_http_client, check_health, is_loopback_host, push_infra_telemetry,
     read_response_text_capped, register_tool, register_tools, validate_outbound_url,
 };
-pub use infra::{ComputeTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry};
+pub use infra::{
+    ComputeTelemetry, DiskTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry,
+};
 pub use server::{
     HealthPayload, constant_time_eq, generate_random_bearer_token, health_handler, health_router,
     is_loopback_bind_addr, read_auth_token_file, require_auth_for_bind, resolve_service_auth_token,

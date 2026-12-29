@@ -680,9 +680,24 @@ function summarizeTranscript(
   };
 }
 
+const lastFetchedSnippetVersion: Record<string, number> = {};
+
 async function fetchAgentSnippet(entityId: string, force = false) {
   const existing = snippets[entityId];
-  if (!force && existing && Date.now() - existing.fetchedAt < 10_000) return;
+  const currentVersion = app.transcriptVersions[entityId] ?? 0;
+  if (!force && existing) {
+    const age = Date.now() - existing.fetchedAt;
+    if (age < 10_000) return;
+    const liveSse = app.syncState === 'live_sse' && app.syncTransportMode === 'sse';
+    const agent = app.agents.find((a) => a.entity_id === entityId);
+    const isBusy =
+      agent?.status === 'working' ||
+      agent?.status === 'provisioning' ||
+      agent?.status === 'waiting_on_subagents';
+    if (liveSse && !isBusy && lastFetchedSnippetVersion[entityId] === currentVersion && age < 120_000) {
+      return;
+    }
+  }
   snippets[entityId] = {
     ...(existing ?? {
       messages: [],
@@ -700,6 +715,7 @@ async function fetchAgentSnippet(entityId: string, force = false) {
       app.setAgentQueue(entityId, res.queued_prompts);
     }
     const summary = summarizeTranscript(res.messages ?? []);
+    lastFetchedSnippetVersion[entityId] = app.transcriptVersions[entityId] ?? currentVersion;
     snippets[entityId] = { ...summary, loading: false, fetchedAt: Date.now() };
   } catch {
     snippets[entityId] = {
@@ -996,21 +1012,44 @@ const gitRepoPulses = computed<GitRepoPulseItem[]>(() => {
   });
 });
 
-async function fetchAllGitStatuses() {
+let lastGitFetchByProject: Record<string, number> = {};
+let inFlightGitStatuses: Promise<void> | null = null;
+const GIT_STATUS_TTL_MS = 30_000;
+
+async function fetchAllGitStatuses(force = false) {
+  if (inFlightGitStatuses) return inFlightGitStatuses;
+  const isForce = force === true;
+  const now = Date.now();
+  const projectsToFetch = app.projects.filter(
+    (p) => isForce || !lastGitFetchByProject[p.id] || now - lastGitFetchByProject[p.id] >= GIT_STATUS_TTL_MS
+  );
+  if (projectsToFetch.length === 0) return;
   loadingGit.value = true;
-  try {
-    await Promise.allSettled(
-      app.projects.map(async (p) => {
-        try {
-          gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
-        } catch {
-          gitStatusByProject[p.id] = null;
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      const queue = [...projectsToFetch];
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const p = queue.shift();
+          if (!p) break;
+          try {
+            gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
+          } catch {
+            gitStatusByProject[p.id] = null;
+          } finally {
+            lastGitFetchByProject[p.id] = Date.now();
+          }
         }
-      })
-    );
-  } finally {
-    loadingGit.value = false;
-  }
+      });
+      await Promise.allSettled(workers);
+    } finally {
+      loadingGit.value = false;
+      if (inFlightGitStatuses === run) inFlightGitStatuses = null;
+    }
+  })();
+  inFlightGitStatuses = run;
+  return run;
 }
 
 async function runRepoGitAction(repo: GitRepoPulseItem, op: 'fetch' | 'pull' | 'push') {
@@ -1373,9 +1412,11 @@ function stopDashboardTimers() {
   }
 }
 
+let hasCompletedInitialActivation = false;
+
 onMounted(() => {
   void refreshVisibleSnippets(false);
-  void fetchAllGitStatuses();
+  void fetchAllGitStatuses(false);
   void app.refreshUsage().catch(() => null);
   startDashboardTimers();
   window.addEventListener('keydown', onGlobalKeydown);
@@ -1385,9 +1426,13 @@ onMounted(() => {
 
 onActivated(() => {
   isDashboardActive = true;
+  if (!hasCompletedInitialActivation) {
+    hasCompletedInitialActivation = true;
+    return;
+  }
   startDashboardTimers();
   void refreshVisibleSnippets(false);
-  void fetchAllGitStatuses();
+  void fetchAllGitStatuses(false);
 });
 
 onDeactivated(() => {
@@ -1532,7 +1577,7 @@ function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
     items.push(
       {
         id: 'open-tmux',
-        label: 'Open Tmux Terminal',
+        label: 'Open Terminal',
         icon: 'terminal',
         action: () => jumpToAgent(agent, 'tmux'),
       },
@@ -2401,7 +2446,7 @@ function openDashboardGitRowContextMenu(
                   type="button"
                   class="icon-action"
                   :disabled="loadingGit"
-                  @click="fetchAllGitStatuses"
+                  @click="fetchAllGitStatuses(true)"
                 >
                   {{ loadingGit ? 'Scanning…' : 'Rescan' }}
                 </button>

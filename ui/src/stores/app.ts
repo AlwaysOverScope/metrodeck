@@ -9,7 +9,7 @@ import {
   isOutboxEntryStranded,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
-  reconcileApprovalsWithTerminalCache,
+  reconcileApprovalsSnapshot,
   reconcileFederatedPeerAgents,
   shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
@@ -31,6 +31,7 @@ import {
   normalizeQueuedPromptText,
   retainInFlightOptimisticQueueItems,
 } from '@/utils/chatQueueDedup';
+import { reconcileVmTerminalsSnapshot } from '@/utils/sessionGrouping';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
   isActiveUpdateJobState,
@@ -311,6 +312,8 @@ export interface QueuedPromptItem {
   prompt: string;
   source: string;
   waiting_for_infra?: string | null;
+  /** Someone is editing this prompt; it will not be sent before this time unless they finish. */
+  held_until?: string | null;
   created_at: string;
   /** Optional originating outbox command ID for optimistic / tracked queue items. */
   command_id?: string;
@@ -351,6 +354,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   let inflightOidcRefresh: Promise<string | null> | null = null;
+  const verifiedOriginInstanceIds = new Map<string, string>();
   const enrolledDeviceOrigins = new Set<string>();
 
   async function maybeEnrollDeviceSession(
@@ -391,12 +395,14 @@ export const useAppStore = defineStore('app', () => {
         ? 'Android Device'
         : 'MetroDeck Client';
     enrolledDeviceOrigins.add(origin);
+    const activeHealthInstanceId = verifiedOriginInstanceIds.get(origin);
     const rec = await enrollDeviceSession(
       base,
       oidcToken,
       settings.clientId,
       deviceName,
-      siblings
+      siblings,
+      activeHealthInstanceId
     ).catch(() => null);
     if (rec && rec.accessToken) {
       if (settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase().startsWith(origin)) {
@@ -597,6 +603,7 @@ export const useAppStore = defineStore('app', () => {
   const lastQueueServerSeqByAgent = new Map<string, number>();
   const dismissedQueueIdsByAgent = new Map<string, Map<string, number>>();
   const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
+  const pendingApprovalsSeenAt = new Map<string, number>();
   const livePromptSightedAtByAgent = new Map<string, number>();
 
   function getQueueMutationSeq(agentId: string): number {
@@ -632,7 +639,8 @@ export const useAppStore = defineStore('app', () => {
       approvals.value,
       item,
       terminalApprovalsCache,
-      Date.now()
+      Date.now(),
+      pendingApprovalsSeenAt
     );
   }
   const integrations = ref<ProviderIntegration[]>([]);
@@ -683,8 +691,43 @@ export const useAppStore = defineStore('app', () => {
   const browserTabs = ref<BrowserPreviewTab[]>([]);
   const pendingFocusBrowserTabId = ref<string | null>(null);
   const vmTerminals = ref<VmTerminalSession[]>([]);
+  const vmTerminalMissCounts = new Map<string, number>();
+  const closedVmTerminalTimestamps = new Map<string, number>();
+
+  function getActiveClosedVmTerminalIds(nowMs = Date.now()): Set<string> {
+    const out = new Set<string>();
+    for (const [id, at] of closedVmTerminalTimestamps.entries()) {
+      if (nowMs - at < 60_000) {
+        out.add(id);
+      } else {
+        closedVmTerminalTimestamps.delete(id);
+      }
+    }
+    return out;
+  }
+
+  function applyVmTerminalsSnapshot(incoming: VmTerminalSession[]) {
+    const busyOrUnhealthyHostIds = new Set<string>();
+    const knownInfraIds = new Set<string>();
+    for (const inf of managedInfras.value) {
+      knownInfraIds.add(inf.id);
+      if (inf.health !== 'healthy' || Boolean(updatingInfras.value[inf.id])) {
+        busyOrUnhealthyHostIds.add(inf.id);
+      }
+    }
+    vmTerminals.value = reconcileVmTerminalsSnapshot(vmTerminals.value, incoming, {
+      busyOrUnhealthyHostIds,
+      knownInfraIds,
+      closedTerminalIds: getActiveClosedVmTerminalIds(),
+      missCounts: vmTerminalMissCounts,
+      peerMissThreshold: 3,
+    });
+    scheduleOfflineSnapshotSave();
+  }
 
   function upsertVmTerminalLocal(term: VmTerminalSession) {
+    closedVmTerminalTimestamps.delete(term.id);
+    vmTerminalMissCounts.delete(term.id);
     const idx = vmTerminals.value.findIndex((t) => t.id === term.id);
     if (idx >= 0) {
       const next = vmTerminals.value.slice();
@@ -693,11 +736,15 @@ export const useAppStore = defineStore('app', () => {
     } else {
       vmTerminals.value = [...vmTerminals.value, term];
     }
+    scheduleOfflineSnapshotSave();
   }
 
   function removeVmTerminalLocal(id: string) {
+    closedVmTerminalTimestamps.set(id, Date.now());
+    vmTerminalMissCounts.delete(id);
     if (!vmTerminals.value.some((t) => t.id === id)) return;
     vmTerminals.value = vmTerminals.value.filter((t) => t.id !== id);
+    scheduleOfflineSnapshotSave();
   }
 
   function upsertBrowserTabLocal(tab: BrowserPreviewTab) {
@@ -961,11 +1008,16 @@ export const useAppStore = defineStore('app', () => {
 
   function loadDeviceSessionWithSiblings(
     targetUrl?: string | null,
-    extraUrls?: readonly string[]
+    extraUrls?: readonly string[],
+    expectedInstanceId?: string | null
   ): DeviceSessionRecord | null {
     const target = (targetUrl ?? settings.serverUrl).trim();
     if (!target) return null;
-    return loadDeviceSession(target, siblingDeviceSessionUrls(target, extraUrls));
+    return loadDeviceSession(
+      target,
+      siblingDeviceSessionUrls(target, extraUrls),
+      expectedInstanceId !== undefined ? { expectedInstanceId } : undefined
+    );
   }
 
   function revokeCurrentDeviceSession(): Promise<void> {
@@ -1335,9 +1387,9 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function notifyExportLanded(
-    kind: 'PDF' | 'PNG',
+    kind: 'PDF' | 'PNG' | 'PPTX' | 'HTML',
     result: Pick<SaveExportResult, 'filename' | 'path' | 'method' | 'saved' | 'cancelled'>,
-    subject: 'Diagram' | 'Note' = 'Diagram'
+    subject: 'Diagram' | 'Note' | 'Presentation' = 'Diagram'
   ) {
     if (result.cancelled || !result.saved) return;
     const { title, detail } = formatExportLandingNotification(kind, result, subject);
@@ -1372,15 +1424,35 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return;
     if (refreshDebounce) clearTimeout(refreshDebounce);
     refreshDebounce = setTimeout(() => {
-      void refreshAll(true);
+      void refreshAll(true, { allowSecondaryCooldown: true });
     }, 220);
   }
 
   function mergeEvents(incoming: ServerEvent[]) {
     if (incoming.length === 0) return;
+    // Skip ephemeral live push events (`seq <= 0`, e.g. broadcast-only `agent.transcript_updated`)
+    // so streaming ticks never churn `eventLog` or trigger sidebar recomputes.
+    const durable = incoming.filter((ev) => typeof ev.seq === 'number' && ev.seq > 0);
+    if (durable.length === 0) return;
+    const current = eventLog.value;
+    const currentHeadSeq = current.length > 0 ? current[0].seq : 0;
+    let strictlyNewer = true;
+    let prevSeq = currentHeadSeq;
+    for (const ev of durable) {
+      if (ev.seq <= prevSeq) {
+        strictlyNewer = false;
+        break;
+      }
+      prevSeq = ev.seq;
+    }
+    if (strictlyNewer) {
+      const prepended = durable.length === 1 ? durable : [...durable].reverse();
+      eventLog.value = [...prepended, ...current].slice(0, 200);
+      return;
+    }
     const map = new Map<number, ServerEvent>();
-    for (const ev of eventLog.value) map.set(ev.seq, ev);
-    for (const ev of incoming) map.set(ev.seq, ev);
+    for (const ev of current) map.set(ev.seq, ev);
+    for (const ev of durable) map.set(ev.seq, ev);
     eventLog.value = Array.from(map.values())
       .sort((a, b) => b.seq - a.seq)
       .slice(0, 200);
@@ -1546,13 +1618,22 @@ export const useAppStore = defineStore('app', () => {
       );
       if (race?.reachable && race.isDaemon && race.url !== settings.serverUrl) {
         const prevServerUrl = settings.serverUrl;
-        const siblingUrls = [
-          prevServerUrl,
+        const raceInstanceId =
+          typeof race.info?.instance_id === 'string' && race.info.instance_id.trim()
+            ? race.info.instance_id.trim()
+            : null;
+        const profileUrls = [
           profile.url,
           ...(profile.endpoints ?? []).map((e) => e.url),
         ];
+        // Only include prevServerUrl in sibling lookup when it belongs to this same profile!
+        const prevMatchesProfile = selectMatchingSavedProfiles([profile], prevServerUrl).length > 0;
+        const siblingUrls = prevMatchesProfile ? [prevServerUrl, ...profileUrls] : profileUrls;
+        const targetDev = loadDeviceSessionWithSiblings(race.url, siblingUrls, raceInstanceId);
+        if (!targetDev && !prevMatchesProfile && settings.authToken?.startsWith('mdk_ds_')) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(race.url);
-        const targetDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (targetDev && targetDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = targetDev.accessToken;
         } else if (profile.token && !settings.authToken) {
@@ -1635,11 +1716,23 @@ export const useAppStore = defineStore('app', () => {
       }
     },
     onSyncSnapshot: (snap) => {
-      lastSeenSeq.value = snap.lastSeenSeq;
-      lastSyncedAt.value = snap.lastSyncedAt;
-      serverTime.value = snap.serverTime;
-      outbox.value = snap.outbox;
-      recentAcks.value = snap.recentAcks;
+      if (lastSeenSeq.value !== snap.lastSeenSeq) {
+        lastSeenSeq.value = snap.lastSeenSeq;
+      }
+      if (lastSyncedAt.value !== snap.lastSyncedAt) {
+        lastSyncedAt.value = snap.lastSyncedAt;
+      }
+      if (serverTime.value !== snap.serverTime) {
+        serverTime.value = snap.serverTime;
+      }
+      // Avoid replacing `outbox.value` with a fresh empty `[]` on every SSE tick, which would
+      // unnecessarily invalidate `feedItems` and bust `AeChatFeed` `v-memo` on every event.
+      if (outbox.value.length > 0 || snap.outbox.length > 0) {
+        outbox.value = snap.outbox;
+      }
+      if (recentAcks.value.length > 0 || snap.recentAcks.length > 0) {
+        recentAcks.value = snap.recentAcks;
+      }
       for (const ack of snap.recentAcks) {
         if (ack.ok && ack.command_id) {
           recordAckedCommandId(ack.command_id);
@@ -1782,6 +1875,10 @@ export const useAppStore = defineStore('app', () => {
           }
           continue;
         }
+        if (ev.event_type === 'terminal.peer_synced') {
+          void listVmTerminals(null).catch(() => {});
+          continue;
+        }
         if (ev.event_type === 'terminal.closed') {
           const payloadId =
             ev.payload && typeof ev.payload === 'object'
@@ -1846,6 +1943,16 @@ export const useAppStore = defineStore('app', () => {
             : 'Session resumed automatically';
           addToast('info', `Recovered ${label}`, detail);
           needsFullRefresh = true;
+          continue;
+        }
+        if (ev.event_type === 'agent.cli_restarted' && ev.entity_id) {
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          const payload = (ev.payload ?? {}) as { message?: string };
+          addToast(
+            'info',
+            `Restarted ${ag?.name || ev.entity_id}`,
+            payload.message || 'Moved onto the updated Claude Code; conversation resumed.'
+          );
           continue;
         }
         if (
@@ -2024,12 +2131,20 @@ export const useAppStore = defineStore('app', () => {
               );
             }
           }
-          if (!payload.streaming) {
-            needsFullRefresh = true;
-          }
           continue;
         }
-        needsFullRefresh = true;
+        // Events already applied in-place below do not need a 25-request full refresh sweep.
+        const handledInPlace =
+          ev.event_type === 'agent.queue_updated' ||
+          ev.event_type === 'approval.created' ||
+          ev.event_type === 'approval.updated' ||
+          ev.event_type === 'agent.interactive_prompt' ||
+          ev.event_type === 'agent.approval_responded' ||
+          ev.event_type === 'agent.interactive_prompt_cleared' ||
+          ev.event_type === 'agent.prompted';
+        if (!handledInPlace) {
+          needsFullRefresh = true;
+        }
         if (
           ev.event_type === 'agent.queue_updated' &&
           ev.entity_id &&
@@ -2107,6 +2222,7 @@ export const useAppStore = defineStore('app', () => {
             }
           }
           if (p.health === 'healthy' && (wasNotHealthy || p.peer_reconnected || versionChanged)) {
+            void listVmTerminals(null).catch(() => {});
             scheduleRefresh();
           }
         }
@@ -2789,6 +2905,9 @@ export const useAppStore = defineStore('app', () => {
         if (Array.isArray(offlineSnap.integrations)) {
           integrations.value = offlineSnap.integrations as ProviderIntegration[];
         }
+        if (Array.isArray(offlineSnap.vmTerminals) && offlineSnap.vmTerminals.length > 0) {
+          vmTerminals.value = offlineSnap.vmTerminals as VmTerminalSession[];
+        }
         if (offlineSnap.agentQueues && typeof offlineSnap.agentQueues === 'object') {
           const hydratedQueues: Record<string, QueuedPromptItem[]> = {};
           for (const [aid, items] of Object.entries(offlineSnap.agentQueues)) {
@@ -3192,6 +3311,7 @@ export const useAppStore = defineStore('app', () => {
       localInfra: localInfra.value,
       integrations: integrations.value,
       agentQueues: agentQueues.value,
+      vmTerminals: vmTerminals.value,
     });
   }
 
@@ -3218,15 +3338,39 @@ export const useAppStore = defineStore('app', () => {
   }
   let inFlightSecondaryRefresh: Promise<void> | null = null;
   let deferredSettingsTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTier2AServerUrl = '';
+  let lastTier2AAt = 0;
+  let lastTier2BServerUrl = '';
+  let lastTier2BAt = 0;
 
   async function refreshSecondaryState(
     myEpoch: number,
     managedInfraList: ManagedInfraSpec[],
-    cachedCloudBundle: SetupSyncBundle | null
+    cachedCloudBundle: SetupSyncBundle | null,
+    forceAll = false
   ): Promise<void> {
-    if (inFlightSecondaryRefresh) return inFlightSecondaryRefresh;
+    if (forceAll) {
+      lastTier2AAt = 0;
+      lastTier2BAt = 0;
+    }
+    if (inFlightSecondaryRefresh) {
+      if (!forceAll) return inFlightSecondaryRefresh;
+      await inFlightSecondaryRefresh.catch(() => {});
+      if (myEpoch !== refreshEpoch) return;
+    }
+    const nowSec = Date.now();
+    const curUrl = settings.serverUrl;
+    const skipTier2A = !forceAll && lastTier2AServerUrl === curUrl && nowSec - lastTier2AAt < 20_000;
+    const skipTier2B = !forceAll && lastTier2BServerUrl === curUrl && nowSec - lastTier2BAt < 90_000;
+    if (skipTier2A && skipTier2B) {
+      return;
+    }
     const run = (async () => {
       try {
+        if (!skipTier2A) {
+          lastTier2AServerUrl = curUrl;
+          lastTier2AAt = Date.now();
+        }
         // Tier 2A (interactive workspace needs): capped at concurrency 2 so active session
         // transcript + queue ALWAYS win the browser's 5 HTTP/1.1 connection slots!
         let intRes: Awaited<ReturnType<typeof api.listIntegrations>> | null = null;
@@ -3234,10 +3378,16 @@ export const useAppStore = defineStore('app', () => {
         let acctRes: AccountProfileResponse | null = null;
         let storageRes: StorageStatusResponse | null = null;
         let taskList: TaskItem[] | null = null;
-        let termList: VmTerminalSession[] | null = null;
 
+        if (!skipTier2A) {
         await runWithConcurrency(
           [
+            async () => {
+              const list = await api.listVmTerminals(null).catch(() => null);
+              if (list && myEpoch === refreshEpoch) {
+                applyVmTerminalsSnapshot(list);
+              }
+            },
             async () => {
               intRes = await api.listIntegrations().catch(() => null);
             },
@@ -3253,17 +3403,11 @@ export const useAppStore = defineStore('app', () => {
             async () => {
               taskList = await api.listTasks().catch(() => null);
             },
-            async () => {
-              termList = await api.listVmTerminals(null).catch(() => null);
-            },
           ],
           2
         );
 
         if (myEpoch !== refreshEpoch) return;
-        if (termList) {
-          vmTerminals.value = termList;
-        }
 
         const resolvedStorage = storageRes as StorageStatusResponse | null;
         const daemonCloudSynced = Boolean(
@@ -3322,8 +3466,9 @@ export const useAppStore = defineStore('app', () => {
         }
 
         scheduleOfflineSnapshotSave();
+        } // end !skipTier2A
 
-        if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
+        if (!skipTier2A && cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
           void ensureCloudAccountLinkedToDaemon()
             .then(() => {
               if (!daemonClientOnly.value && !isAndroidNativeApp()) {
@@ -3333,6 +3478,7 @@ export const useAppStore = defineStore('app', () => {
             .catch(() => null);
         }
         if (
+          !skipTier2A &&
           isTauriRuntime() &&
           isLocalhostUrl(settings.serverUrl) &&
           !settings.simulatedOffline
@@ -3349,8 +3495,13 @@ export const useAppStore = defineStore('app', () => {
           ).catch(() => null);
         }
 
-        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s and capped at
-        // concurrency 2 so initial chat transcript, queue, and interactive workspace render first.
+        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s, capped at
+        // concurrency 2, and rate-limited to 90s per server so background refreshes stay light.
+        if (skipTier2B) {
+          return;
+        }
+        lastTier2BServerUrl = curUrl;
+        lastTier2BAt = Date.now();
         if (deferredSettingsTimer) {
           clearTimeout(deferredSettingsTimer);
         }
@@ -3447,7 +3598,10 @@ export const useAppStore = defineStore('app', () => {
     return run;
   }
 
-  async function refreshAll(silent = false): Promise<boolean> {
+  async function refreshAll(
+    silent = false,
+    options?: { allowSecondaryCooldown?: boolean }
+  ): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (hasNoDaemonBackend.value) {
       return false;
@@ -3595,11 +3749,13 @@ export const useAppStore = defineStore('app', () => {
         }
 
         if (apprSettled.status === 'fulfilled') {
-          approvals.value = reconcileApprovalsWithTerminalCache(
-            apprSettled.value,
-            terminalApprovalsCache,
-            nowMs
-          );
+          approvals.value = reconcileApprovalsSnapshot({
+            incoming: apprSettled.value,
+            existing: approvals.value,
+            terminalCache: terminalApprovalsCache,
+            pendingSeenAt: pendingApprovalsSeenAt,
+            nowMs,
+          });
         }
 
         if (ctSettled.status === 'fulfilled') {
@@ -3612,9 +3768,9 @@ export const useAppStore = defineStore('app', () => {
 
         lastFullRefreshCompletedAt = Date.now();
 
-        // Persist durable offline workspace snapshot so underground cold-starts are instant and
-        // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
-        persistWorkspaceOfflineSnapshotNow();
+        // Debounce offline workspace snapshot serialization so Tier 1 + Tier 2A + Tier 2B coalesce
+        // into a single IndexedDB write instead of 3 deep JSON clones per refresh.
+        scheduleOfflineSnapshotSave();
         // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
         if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
           void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
@@ -3623,7 +3779,8 @@ export const useAppStore = defineStore('app', () => {
         syncEngine.notifyDaemonReachable();
 
         // Tier 2 (non-blocking background hydration of interactive workspace + deferred settings)
-        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle);
+        const forceSecondary = !(options?.allowSecondaryCooldown ?? false);
+        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle, forceSecondary);
         return true;
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -3823,6 +3980,14 @@ export const useAppStore = defineStore('app', () => {
     const start = performance.now();
     try {
       const h = await client.health();
+      const healthInstanceId =
+        typeof (h as { instance_id?: unknown }).instance_id === 'string'
+          ? ((h as { instance_id?: string }).instance_id ?? '').trim()
+          : '';
+      if (healthInstanceId) {
+        const originKey = normalizeOriginKey(targetUrl);
+        if (originKey) verifiedOriginInstanceIds.set(originKey, healthInstanceId);
+      }
       const activeTarget = settings.serverUrl.replace(/\/+$/, '');
       if (targetUrl === activeTarget) {
         if (typeof h.client_only === 'boolean') {
@@ -4874,6 +5039,11 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  async function holdQueuedPrompt(agentId: string, queueId: string, hold: boolean) {
+    const res = await api.holdAgentQueuedPrompt(agentId, queueId, hold);
+    if (res.items) setAgentQueue(agentId, res.items, { serverSeq: res.seq });
+  }
+
   async function getAgentGoal(agentId: string) {
     const res = await api.getAgentGoal(agentId);
     const ag = agents.value.find((a) => a.entity_id === agentId);
@@ -4975,6 +5145,7 @@ export const useAppStore = defineStore('app', () => {
       next[idx] = optimistic;
       approvals.value = next;
       terminalApprovalsCache.set(approvalId, { item: optimistic, at: Date.now() });
+      pendingApprovalsSeenAt.delete(approvalId);
     }
 
     // When live online, submit directly to /api/v1/approvals/:id/decide for 0ms turnaround.
@@ -5176,6 +5347,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function registerTool(tool: ToolDefinition): Promise<ToolDefinition> {
     const { tool: saved } = await api.registerTool(tool);
+    tools.value = [saved, ...tools.value.filter((t) => t.name !== saved.name)];
     await refreshAll(true);
     addToast('success', `Tool "${saved.name}" registered`, saved.enabled ? 'Enabled' : 'Pending opt-in approval');
     return saved;
@@ -5183,6 +5355,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function upsertPermission(rule: PermissionRule): Promise<PermissionRule> {
     const { rule: saved } = await api.upsertPermission(rule);
+    permissions.value = [saved, ...permissions.value.filter((r) => r.id !== saved.id)];
     await refreshAll(true);
     addToast('success', `Policy rule saved`, `${saved.subject} → ${saved.capability} (${saved.effect})`);
     return saved;
@@ -5528,7 +5701,7 @@ export const useAppStore = defineStore('app', () => {
     }
     addToast(
       'success',
-      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Tmux Mode',
+      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Terminal Mode',
       transport === 'acp'
         ? 'Direct JSON-RPC streaming & native approvals active on the same conversation.'
         : 'Interactive tmux terminal active on the same conversation.'
@@ -5536,8 +5709,9 @@ export const useAppStore = defineStore('app', () => {
     return res.agent;
   }
 
-  async function syncIntegrationSessions(integrationId: string) {
-    const res = await api.syncIntegrationSessions(integrationId, true, true);
+  /** `infraId`: the peer machine the account is signed in on (null = this daemon). */
+  async function syncIntegrationSessions(integrationId: string, infraId: string | null = null) {
+    const res = await api.syncIntegrationSessions(integrationId, true, true, infraId);
     await refreshAll(true);
     const resHint =
       res.integration.credential_hint &&
@@ -5545,11 +5719,29 @@ export const useAppStore = defineStore('app', () => {
         ? res.integration.credential_hint
         : null;
     const accName = res.integration.account_label || resHint || res.integration.name;
-    addToast(
-      'success',
-      `Synced ${res.updated_count} session${res.updated_count === 1 ? '' : 's'}`,
-      `All matching sessions and default now use ${accName}.`
-    );
+    const where = infraId
+      ? managedInfras.value.find((m) => m.id === infraId)?.name || infraId
+      : null;
+    const already = res.already_on_count ?? 0;
+    const plural = (n: number) => `${n} session${n === 1 ? '' : 's'}`;
+    const alreadyNote = already > 0 ? ` ${plural(already)} already used it.` : '';
+    if (res.updated_count === 0) {
+      addToast(
+        'info',
+        already > 0 ? 'Already in sync' : 'No sessions to switch',
+        already > 0
+          ? `All ${plural(already)}${where ? ` on ${where}` : ''} already use ${accName}.`
+          : `${accName} is now the default${where ? ` on ${where}` : ''}, but no sessions ${
+              where ? 'there' : 'on this machine'
+            } use this runtime.`
+      );
+    } else {
+      addToast(
+        'success',
+        `Switched ${plural(res.updated_count)}`,
+        `Matching sessions${where ? ` on ${where}` : ''} and the default now use ${accName}.${alreadyNote}`
+      );
+    }
     return res;
   }
 
@@ -6170,11 +6362,11 @@ export const useAppStore = defineStore('app', () => {
   async function listVmTerminals(projectId?: string | null): Promise<VmTerminalSession[]> {
     const list = await api.listVmTerminals(projectId);
     if (!projectId) {
-      vmTerminals.value = list;
+      applyVmTerminalsSnapshot(list);
     } else {
       for (const t of list) upsertVmTerminalLocal(t);
     }
-    return list;
+    return vmTerminals.value;
   }
 
   async function createVmTerminal(req: CreateVmTerminalRequest): Promise<VmTerminalSession> {
@@ -7023,6 +7215,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deleteTool(name: string) {
     const res = await api.deleteTool(name);
+    tools.value = tools.value.filter((t) => t.name !== name);
     addToast('info', 'Removed tool', name);
     await refreshAll(true);
     return res;
@@ -7030,6 +7223,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deletePermission(id: string) {
     const res = await api.deletePermission(id);
+    permissions.value = permissions.value.filter((r) => r.id !== id);
     addToast('info', 'Removed policy rule', id);
     await refreshAll(true);
     return res;
@@ -7204,6 +7398,8 @@ export const useAppStore = defineStore('app', () => {
     projectSecrets.value = [];
     integrations.value = [];
     approvals.value = [];
+    terminalApprovalsCache.clear();
+    pendingApprovalsSeenAt.clear();
     prefetchedTranscripts.value = {};
     projects.value = [];
     tasks.value = [];
@@ -8603,15 +8799,29 @@ export const useAppStore = defineStore('app', () => {
       if (winner) {
         const { race, infra } = winner;
         const prevServerUrl = settings.serverUrl;
-        const siblingUrls = [
-          prevServerUrl,
+        const raceInstanceId =
+          typeof race.info?.instance_id === 'string' && race.info.instance_id.trim()
+            ? race.info.instance_id.trim()
+            : null;
+        const infraUrls = [
           infra.endpoint,
           ...(infra.endpoints ?? []).map((e) => e.url),
+          ...(infra.metadata?.daemon_endpoint ? [infra.metadata.daemon_endpoint] : []),
+          ...(infra.metadata?.daemon_endpoints
+            ? infra.metadata.daemon_endpoints.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean)
+            : []),
         ];
+        // Never unconditionally seed siblingUrls with an unverified prevServerUrl of a different
+        // origin — only include prevServerUrl when it matches this exact infra!
+        const prevMatchesInfra = infraMatchesServerUrl(infra, prevServerUrl);
+        const siblingUrls = prevMatchesInfra ? [prevServerUrl, ...infraUrls] : infraUrls;
+        const activeDev = loadDeviceSessionWithSiblings(race.url, siblingUrls, raceInstanceId);
+        if (!activeDev && !prevMatchesInfra && settings.authToken?.startsWith('mdk_ds_')) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(race.url);
         // Never clobber an active 30-day rotating device session token (`mdk_ds_`) with a
         // shorter-lived or expired Google JWT during failover / attach!
-        const activeDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (activeDev && activeDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = activeDev.accessToken;
         } else if (bearerToken && !settings.authToken?.startsWith('mdk_ds_')) {
@@ -8768,7 +8978,8 @@ export const useAppStore = defineStore('app', () => {
     const provider = resolveActiveCloudProvider();
     if (!provider || settings.simulatedOffline || cloudSyncing.value) return false;
     const now = Date.now();
-    if (!force && now - lastCloudStatCheckAt < 4000) return false;
+    // Deduplicate concurrent non-forced polls from the 30s App.vue and 45s cloud-peer timers.
+    if (!force && now - lastCloudStatCheckAt < 25_000) return false;
     lastCloudStatCheckAt = now;
 
     if (typeof provider.statRemote === 'function') {
@@ -9199,6 +9410,7 @@ export const useAppStore = defineStore('app', () => {
     sendQueuedPromptNow,
     deleteQueuedPrompt,
     updateAgentQueuedPrompt,
+    holdQueuedPrompt,
     getAgentGoal,
     setAgentGoal,
     stopAgentGoal,

@@ -191,14 +191,48 @@ test('resolveWhatsNewContent falls back to bundled app notes when daemon omits t
     }),
     { version: '0.2.26', notes: appNotes }
   );
-  // Daemon is newer than app and supplied notes -> prefer daemon notes
+  // Daemon is newer than app (e.g. remote Homelab updated while this client did not) ->
+  // stay anchored to this client's appVersion so What's New does NOT pop up before this client updates.
+  const unupdated = resolveWhatsNewContent({
+    daemonVersion: '0.2.27',
+    daemonNotes: '- Newer daemon notes',
+    appVersion: '0.2.26',
+    appNotes,
+  });
+  assert.deepEqual(unupdated, { version: '0.2.26', notes: appNotes });
+  assert.deepEqual(
+    decideWhatsNew({
+      currentVersion: unupdated.version,
+      lastSeenVersion: '0.2.26',
+      notes: unupdated.notes,
+    }),
+    { show: false, recordSeen: null },
+    'un-updated client connected to newer daemon must not open What\'s New or burn 0.2.27'
+  );
+  // Once this client actually updates to 0.2.27, What's New opens cleanly once.
+  const afterClientUpdate = resolveWhatsNewContent({
+    daemonVersion: '0.2.27',
+    daemonNotes: '- Newer daemon notes',
+    appVersion: '0.2.27',
+    appNotes: '- Bundled 0.2.27 notes',
+  });
+  assert.deepEqual(afterClientUpdate, { version: '0.2.27', notes: '- Newer daemon notes' });
+  assert.deepEqual(
+    decideWhatsNew({
+      currentVersion: afterClientUpdate.version,
+      lastSeenVersion: '0.2.26',
+      notes: afterClientUpdate.notes,
+    }),
+    { show: true, recordSeen: '0.2.27' }
+  );
+  // Fallback when appVersion is absent -> still resolves daemonVersion/daemonNotes
   assert.deepEqual(
     resolveWhatsNewContent({
       daemonVersion: '0.2.27',
-      daemonNotes: '- Newer daemon notes',
-      appVersion: '0.2.26',
-      appNotes,
+      daemonNotes: '- Daemon-only notes',
+      appVersion: null,
+      appNotes: null,
     }),
-    { version: '0.2.27', notes: '- Newer daemon notes' }
+    { version: '0.2.27', notes: '- Daemon-only notes' }
   );
 });

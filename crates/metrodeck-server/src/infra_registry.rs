@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use metrodeck_protocol::{
-    ComputeTelemetry, ConnectInfraRequest, HealthState, InfraAuthMode, InfraConnectivityMode,
-    InfraEndpointCandidate, InfraEndpointKind, InfraKind, InfraOidcSettings, InfraSetupState,
-    InfraTelemetryIngest, InstallInfraProviderRequest, InstallInfraSshRequest,
-    LocalHostInfraConfig, ManagedInfraMode, ManagedInfraSpec, SessionAllocationMode,
-    SetupNetbirdRequest, SetupNetbirdResponse, SetupTailscaleRequest, SetupTailscaleResponse,
-    SyncIdentityProvider,
+    ComputeTelemetry, ConnectInfraRequest, DiskTelemetry, HealthState, InfraAuthMode,
+    InfraConnectivityMode, InfraEndpointCandidate, InfraEndpointKind, InfraKind,
+    InfraOidcSettings, InfraSetupState, InfraTelemetryIngest, InstallInfraProviderRequest,
+    InstallInfraSshRequest, LocalHostInfraConfig, ManagedInfraMode, ManagedInfraSpec,
+    SessionAllocationMode, SetupNetbirdRequest, SetupNetbirdResponse, SetupTailscaleRequest,
+    SetupTailscaleResponse, SyncIdentityProvider,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -100,6 +100,22 @@ pub(crate) fn load_local_infra_pairing_token(state: &AppState) -> Option<String>
         .filter(|s| !s.is_empty())
 }
 
+/// Security (NET-R7-L1): Generate 256-bit CSPRNG pairing tokens via `ring::rand::SystemRandom`
+/// instead of predictable timestamp-based UUIDv7 values.
+fn generate_csprng_pairing_token() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| "CSPRNG failure generating pairing token".to_string())?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("aei_{hex}"))
+}
+
 fn load_or_generate_local_pairing_token(state: &AppState, rotate: bool) -> Result<(String, String), String> {
     let path = local_infra_token_path(state);
     if !rotate {
@@ -110,7 +126,7 @@ fn load_or_generate_local_pairing_token(state: &AppState, rotate: bool) -> Resul
             }
         }
     }
-    let raw = format!("aei_{}", uuid::Uuid::now_v7().simple());
+    let raw = generate_csprng_pairing_token()?;
     write_vault_secret(&path, &raw)?;
     Ok((raw.clone(), mask_token(&raw)))
 }
@@ -127,7 +143,308 @@ fn mask_token(token: &str) -> String {
 // Local Host Telemetry Probe (Linux /proc, Windows kernel32, macOS sysctl)
 // -----------------------------------------------------------------------------
 
+static RUNTIME_DB_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+/// `(peak_ms, observed_at)` decaying peak for recent SQLite probe latency (2-minute window).
+static DB_PROBE_LATENCY_STATE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+/// `(peak_ms, observed_at)` decaying peak for Tokio event-loop wake lag (5-minute window).
+static EVENT_LOOP_STALL_STATE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+pub fn register_runtime_db_path(path: PathBuf) {
+    let cell = RUNTIME_DB_PATH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(path);
+    }
+}
+
+fn current_runtime_db_path() -> Option<PathBuf> {
+    RUNTIME_DB_PATH
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|g| g.clone()))
+}
+
+pub fn record_db_probe_latency_ms(ms: u64) {
+    let now = std::time::Instant::now();
+    let cell = DB_PROBE_LATENCY_STATE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let should_replace = match *guard {
+            None => true,
+            Some((prev_ms, prev_at)) => {
+                ms >= prev_ms || now.duration_since(prev_at) >= std::time::Duration::from_secs(120)
+            }
+        };
+        if should_replace {
+            *guard = Some((ms, now));
+        }
+    }
+}
+
+fn current_db_probe_latency_ms() -> Option<u64> {
+    let now = std::time::Instant::now();
+    let cell = DB_PROBE_LATENCY_STATE.get()?;
+    let guard = cell.lock().ok()?;
+    let (ms, at) = (*guard)?;
+    if now.duration_since(at) <= std::time::Duration::from_secs(180) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+fn record_event_loop_lag_ms(lag_ms: u64) {
+    let now = std::time::Instant::now();
+    let cell = EVENT_LOOP_STALL_STATE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let should_replace = match *guard {
+            None => true,
+            Some((prev_ms, prev_at)) => {
+                lag_ms >= prev_ms
+                    || now.duration_since(prev_at) >= std::time::Duration::from_secs(300)
+            }
+        };
+        if should_replace {
+            *guard = Some((lag_ms, now));
+        }
+    }
+}
+
+fn current_event_loop_stall_ms() -> Option<u64> {
+    let now = std::time::Instant::now();
+    let cell = EVENT_LOOP_STALL_STATE.get()?;
+    let guard = cell.lock().ok()?;
+    let (ms, at) = (*guard)?;
+    if now.duration_since(at) <= std::time::Duration::from_secs(360) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+/// Spawn a lightweight 2s Tokio wake-lag watchdog that captures event-loop / disk-induced
+/// daemon stalls across all OSes (Linux, macOS, Windows) with a 5-minute decaying peak.
+pub fn spawn_event_loop_stall_watchdog() {
+    static WATCHDOG_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if WATCHDOG_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let step = std::time::Duration::from_secs(2);
+        loop {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(step).await;
+            let elapsed = started.elapsed();
+            let lag_ms = elapsed
+                .saturating_sub(step)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            record_event_loop_lag_ms(lag_ms);
+            if lag_ms >= 5_000 {
+                tracing::warn!(
+                    lag_ms,
+                    "daemon event loop stalled (likely host disk or CPU saturation)"
+                );
+            }
+        }
+    });
+}
+
+fn current_db_size_mb() -> Option<f64> {
+    let db_path = current_runtime_db_path()?;
+    let main_bytes = std::fs::metadata(&db_path).ok()?.len();
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let total_mb = (main_bytes.saturating_add(wal_bytes)) as f64 / (1024.0 * 1024.0);
+    Some((total_mb * 10.0).round() / 10.0)
+}
+
+/// Parse Linux `/proc/pressure/io` `some avg10=XX.XX` percentage.
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_pressure_io_avg10(raw: &str) -> Option<f64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("some ") {
+            continue;
+        }
+        for tok in trimmed.split_whitespace().skip(1) {
+            if let Some(val) = tok.strip_prefix("avg10=") {
+                if let Ok(pct) = val.parse::<f64>() {
+                    if pct.is_finite() {
+                        return Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse Linux `/proc/diskstats` into `dev_name -> (sectors_read, sectors_written, ms_doing_io)`.
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_diskstats(raw: &str) -> std::collections::HashMap<String, (u64, u64, u64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 13 {
+            continue;
+        }
+        let dev = cols[2];
+        if dev.starts_with("loop") || dev.starts_with("ram") {
+            continue;
+        }
+        let Ok(read_sectors) = cols[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(write_sectors) = cols[9].parse::<u64>() else {
+            continue;
+        };
+        let Ok(io_ms) = cols[12].parse::<u64>() else {
+            continue;
+        };
+        out.insert(dev.to_string(), (read_sectors, write_sectors, io_ms));
+    }
+    out
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn unescape_proc_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_mounts_local(raw: &str) -> Vec<(String, String, String)> {
+    const LOCAL_FS: &[&str] = &[
+        "ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "f2fs", "ntfs", "ntfs3", "vfat", "exfat",
+        "fuseblk", "apfs",
+    ];
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let dev = unescape_proc_mount_field(cols[0]);
+        let mount = unescape_proc_mount_field(cols[1]);
+        let fs = cols[2];
+        if !LOCAL_FS.contains(&fs) {
+            continue;
+        }
+        if !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") {
+            continue;
+        }
+        if mount.starts_with("/boot")
+            || mount.starts_with("/snap/")
+            || mount.starts_with("/var/lib/docker/")
+            || mount.starts_with("/var/lib/containerd/")
+            || mount.starts_with("/run/")
+            || mount.starts_with("/sys/")
+            || mount.starts_with("/proc/")
+            || mount.starts_with("/dev/")
+        {
+            continue;
+        }
+        out.push((dev, mount, fs.to_string()));
+    }
+    out
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parent_block_device(dev: &str) -> Option<String> {
+    if let Some(pos) = dev.rfind('p') {
+        if dev.starts_with("nvme") || dev.starts_with("mmcblk") {
+            let suffix = &dev[pos + 1..];
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                return Some(dev[..pos].to_string());
+            }
+        }
+    }
+    let trimmed = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !trimmed.is_empty() && trimmed.len() < dev.len() && !trimmed.starts_with("dm-") {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_df_kl_disks(raw: &str, db_path: Option<&Path>) -> Vec<DiskTelemetry> {
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    let mut seen_devs = std::collections::HashSet::new();
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let dev = cols[0];
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        let mount = cols[8..].join(" ");
+        if mount != "/" && !mount.starts_with("/Volumes/") {
+            continue;
+        }
+        if !seen_devs.insert(dev.to_string()) {
+            continue;
+        }
+        let Ok(total_kb) = cols[1].parse::<f64>() else {
+            continue;
+        };
+        let Ok(used_kb) = cols[2].parse::<f64>() else {
+            continue;
+        };
+        let to_gb = |kb: f64| ((kb / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+        let total_gb = to_gb(total_kb);
+        let used_gb = to_gb(used_kb);
+        if total_gb < 1.0 && mount != "/" {
+            continue;
+        }
+        let short_dev = dev.strip_prefix("/dev/").unwrap_or(dev).to_string();
+        disks.push(DiskTelemetry {
+            mount_point: mount,
+            device: Some(short_dev),
+            fs_type: Some("apfs".to_string()),
+            used_gb,
+            total_gb,
+            ..Default::default()
+        });
+    }
+    if let Some(db) = db_path {
+        let db_str = db.to_string_lossy();
+        let mut best_idx: Option<(usize, usize)> = None;
+        for (i, d) in disks.iter().enumerate() {
+            let matches = d.mount_point == "/"
+                || db_str.as_ref() == d.mount_point
+                || db_str.starts_with(&format!("{}/", d.mount_point));
+            if matches {
+                let len = d.mount_point.len();
+                if best_idx.map(|(_, l)| len > l).unwrap_or(true) {
+                    best_idx = Some((i, len));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_idx {
+            disks[idx].is_db_disk = true;
+        }
+    }
+    disks
+}
+
 /// Parse `df -k /` (POSIX 1024-byte blocks) into `(used_gb, total_gb)` rounded to 0.1 GB.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_df_k_output(raw: &str) -> (Option<f64>, Option<f64>) {
     // Handle wrapped lines (long device name on line 1, metrics on line 2).
     let lines: Vec<&str> = raw.lines().skip(1).collect();
@@ -245,6 +562,8 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             lp_total_number_of_bytes: *mut u64,
             lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
     }
 
     fn read_win_system_times() -> Option<(u64, u64, u64)> {
@@ -322,29 +641,63 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         }
     };
 
-    // Disk via GetDiskFreeSpaceExW on SystemDrive (e.g. C:\)
+    // All fixed local drives via GetLogicalDrives + GetDriveTypeW(DRIVE_FIXED=3) + GetDiskFreeSpaceExW
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let sys_root = if sys_drive.ends_with('\\') {
+        sys_drive.to_ascii_uppercase()
+    } else {
+        format!("{}\\", sys_drive.to_ascii_uppercase())
+    };
+    let db_drive_prefix = current_runtime_db_path()
+        .and_then(|p| p.to_str().map(|s| s.to_ascii_uppercase()))
+        .and_then(|s| s.get(0..2).map(|p| format!("{p}\\")));
     let mut disk_total_gb = None;
     let mut disk_used_gb = None;
-    {
-        let drive = std::env::var("SystemDrive")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "C:".to_string());
-        let root = if drive.ends_with('\\') {
-            drive
-        } else {
-            format!("{drive}\\")
-        };
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    let drive_mask = unsafe { GetLogicalDrives() };
+    let to_gb = |b: u64| (((b as f64) / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    for bit in 0..26u32 {
+        if (drive_mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = format!("{letter}:\\");
         let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        // DRIVE_FIXED == 3
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+            continue;
+        }
         let mut avail: u64 = 0;
         let mut total: u64 = 0;
         let mut free: u64 = 0;
         if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0
             && total > 0
         {
-            let to_gb = |b: u64| (((b as f64) / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
-            disk_total_gb = Some(to_gb(total));
-            disk_used_gb = Some(to_gb(total.saturating_sub(free)));
+            let total_gb = to_gb(total);
+            let used_gb = to_gb(total.saturating_sub(free));
+            let is_db_disk = db_drive_prefix.as_deref() == Some(root.as_str());
+            if root == sys_root {
+                disk_total_gb = Some(total_gb);
+                disk_used_gb = Some(used_gb);
+            }
+            disks.push(DiskTelemetry {
+                mount_point: root,
+                device: Some(format!("{letter}:")),
+                fs_type: None,
+                used_gb,
+                total_gb,
+                is_db_disk,
+                ..Default::default()
+            });
+        }
+    }
+    if disk_total_gb.is_none() {
+        if let Some(first) = disks.first() {
+            disk_total_gb = Some(first.total_gb);
+            disk_used_gb = Some(first.used_gb);
         }
     }
 
@@ -357,6 +710,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct: None,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -404,13 +762,29 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             Some(now.saturating_sub(boot_sec) as u64)
         });
 
-    let (disk_used_gb, disk_total_gb) = std::process::Command::new("df")
-        .args(["-k", "/"])
+    let db_path = current_runtime_db_path();
+    let disks = std::process::Command::new("df")
+        .args(["-kl"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_df_k_output(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or((None, None));
+        .map(|o| parse_macos_df_kl_disks(&String::from_utf8_lossy(&o.stdout), db_path.as_deref()))
+        .unwrap_or_default();
+
+    let (disk_used_gb, disk_total_gb) = disks
+        .iter()
+        .find(|d| d.mount_point == "/")
+        .or_else(|| disks.first())
+        .map(|d| (Some(d.used_gb), Some(d.total_gb)))
+        .unwrap_or_else(|| {
+            std::process::Command::new("df")
+                .args(["-k", "/"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_df_k_output(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or((None, None))
+        });
 
     ComputeTelemetry {
         cpu_usage_pct,
@@ -421,6 +795,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct: None,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -458,33 +837,176 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             (((load1 / cores) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
         });
 
-    let mut disk_total_gb = None;
-    let mut disk_used_gb = None;
-    if let Ok(out) = std::process::Command::new("df").args(["-BG", "/"]).output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = txt.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    disk_total_gb = cols[1].trim_end_matches('G').parse::<f64>().ok();
-                    disk_used_gb = cols[2].trim_end_matches('G').parse::<f64>().ok();
+    let io_pressure_avg10_pct = std::fs::read_to_string("/proc/pressure/io")
+        .ok()
+        .and_then(|raw| parse_proc_pressure_io_avg10(&raw));
+
+    // Compute live per-device read/write MB/s and busy % from `/proc/diskstats` deltas.
+    type DiskRateMap = std::collections::HashMap<String, (f64, f64, f64)>;
+    type DiskSampleState = (
+        Option<(std::time::Instant, std::collections::HashMap<String, (u64, u64, u64)>)>,
+        DiskRateMap,
+    );
+    static LINUX_DISKSTATS_STATE: std::sync::OnceLock<std::sync::Mutex<DiskSampleState>> =
+        std::sync::OnceLock::new();
+    let disk_rates: DiskRateMap = if let Ok(raw) = std::fs::read_to_string("/proc/diskstats") {
+        let now = std::time::Instant::now();
+        let curr = parse_proc_diskstats(&raw);
+        let cell = LINUX_DISKSTATS_STATE
+            .get_or_init(|| std::sync::Mutex::new((None, std::collections::HashMap::new())));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let should_update = match &guard.0 {
+            None => true,
+            Some((prev_at, _)) => now.duration_since(*prev_at) >= std::time::Duration::from_secs(1),
+        };
+        if should_update {
+            if let Some((prev_at, prev)) = &guard.0 {
+                let dt = now.duration_since(*prev_at).as_secs_f64();
+                if dt >= 0.5 {
+                    let mut next_rates = std::collections::HashMap::new();
+                    for (dev, (r_cur, w_cur, io_cur)) in &curr {
+                        if let Some((r_prev, w_prev, io_prev)) = prev.get(dev) {
+                            let r_mb_s = ((r_cur.saturating_sub(*r_prev) as f64 * 512.0)
+                                / (1024.0 * 1024.0))
+                                / dt;
+                            let w_mb_s = ((w_cur.saturating_sub(*w_prev) as f64 * 512.0)
+                                / (1024.0 * 1024.0))
+                                / dt;
+                            let util_pct = ((io_cur.saturating_sub(*io_prev) as f64)
+                                / (dt * 1000.0)
+                                * 100.0)
+                                .clamp(0.0, 100.0);
+                            next_rates.insert(
+                                dev.clone(),
+                                (
+                                    (r_mb_s * 10.0).round() / 10.0,
+                                    (w_mb_s * 10.0).round() / 10.0,
+                                    (util_pct * 10.0).round() / 10.0,
+                                ),
+                            );
+                        }
+                    }
+                    guard.1 = next_rates;
                 }
             }
+            guard.0 = Some((now, curr));
+        }
+        guard.1.clone()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let db_dev = current_runtime_db_path()
+            .and_then(|p| std::fs::metadata(&p).ok().or_else(|| p.parent().and_then(|d| std::fs::metadata(d).ok())))
+            .map(|m| m.dev());
+        let raw_mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let mut candidates = parse_proc_mounts_local(&raw_mounts);
+        // Prefer root `/` and shortest mount points first when deduplicating bind mounts by `st_dev`.
+        candidates.sort_by(|a, b| {
+            let a_root = a.1 == "/";
+            let b_root = b.1 == "/";
+            b_root
+                .cmp(&a_root)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut seen_st_devs = std::collections::HashSet::new();
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        for (dev_path, mount_point, fs_type) in candidates {
+            let Ok(meta) = std::fs::metadata(&mount_point) else {
+                continue;
+            };
+            let st_dev = meta.dev();
+            if !seen_st_devs.insert(st_dev) {
+                continue;
+            }
+            let Ok(c_mount) = std::ffi::CString::new(mount_point.as_str()) else {
+                continue;
+            };
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &mut stat) };
+            if rc != 0 || stat.f_blocks == 0 {
+                continue;
+            }
+            let frsize = if stat.f_frsize > 0 {
+                stat.f_frsize as u64
+            } else {
+                stat.f_bsize as u64
+            };
+            let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+            let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+            let used_bytes = total_bytes.saturating_sub(avail_bytes);
+            let total_gb = ((total_bytes as f64 / gb) * 10.0).round() / 10.0;
+            let used_gb = ((used_bytes as f64 / gb) * 10.0).round() / 10.0;
+            let is_db_disk = db_dev == Some(st_dev);
+            if total_gb < 1.0 && mount_point != "/" && !is_db_disk {
+                continue;
+            }
+            let canonical_dev = std::fs::canonicalize(&dev_path)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+            let raw_dev_name = Path::new(&dev_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
+            let rate = canonical_dev
+                .as_deref()
+                .and_then(|d| disk_rates.get(d))
+                .or_else(|| {
+                    canonical_dev
+                        .as_deref()
+                        .and_then(parent_block_device)
+                        .and_then(|p| disk_rates.get(&p))
+                })
+                .or_else(|| raw_dev_name.as_deref().and_then(|d| disk_rates.get(d)))
+                .copied();
+            let display_dev = raw_dev_name.or(canonical_dev);
+            disks.push(DiskTelemetry {
+                mount_point,
+                device: display_dev,
+                fs_type: Some(fs_type),
+                used_gb,
+                total_gb,
+                read_mb_s: rate.map(|r| r.0),
+                write_mb_s: rate.map(|r| r.1),
+                io_util_pct: rate.map(|r| r.2),
+                is_db_disk,
+            });
         }
     }
-    if disk_total_gb.is_none() || disk_used_gb.is_none() {
-        if let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() {
-            if out.status.success() {
-                let (u, t) = parse_df_k_output(&String::from_utf8_lossy(&out.stdout));
-                if disk_used_gb.is_none() {
-                    disk_used_gb = u;
-                }
-                if disk_total_gb.is_none() {
-                    disk_total_gb = t;
+
+    let (disk_used_gb, disk_total_gb) = disks
+        .iter()
+        .find(|d| d.mount_point == "/")
+        .or_else(|| disks.first())
+        .map(|d| (Some(d.used_gb), Some(d.total_gb)))
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+                let c_root = std::ffi::CString::new("/").unwrap();
+                let rc = unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) };
+                if rc == 0 && stat.f_blocks > 0 {
+                    let frsize = if stat.f_frsize > 0 {
+                        stat.f_frsize as u64
+                    } else {
+                        stat.f_bsize as u64
+                    };
+                    let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+                    let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+                    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+                    let gb = 1024.0 * 1024.0 * 1024.0;
+                    return (
+                        Some(((used_bytes as f64 / gb) * 10.0).round() / 10.0),
+                        Some(((total_bytes as f64 / gb) * 10.0).round() / 10.0),
+                    );
                 }
             }
-        }
-    }
+            (None, None)
+        });
 
     ComputeTelemetry {
         cpu_usage_pct,
@@ -495,6 +1017,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -504,6 +1031,10 @@ pub struct TailscaleSummary {
     pub active: bool,
     pub dns_name: Option<String>,
     pub ip: Option<String>,
+    /// True ONLY when verified directly by the Tailscale CLI (`BackendState == "Running"`),
+    /// NEVER via the CGNAT interface fallback (NET-R7-H1).
+    #[serde(skip)]
+    pub cli_verified: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -605,8 +1136,14 @@ pub fn parse_netbird_status_output(raw: &str) -> NetbirdSummary {
 }
 
 const MESH_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+/// Short negative TTL when Tailscale/NetBird reports inactive so waking from sleep recovers in
+/// seconds instead of stranding OIDC peers for 45–90 seconds.
+const MESH_SUMMARY_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 const NETBIRD_NOT_INSTALLED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const TAILSCALE_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(target_os = "windows")]
+const SUBPROCESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+#[cfg(not(target_os = "windows"))]
 const SUBPROCESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 struct CachedMeshSummary<T> {
@@ -730,10 +1267,14 @@ fn spawn_background_probe(name: &str, job: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn refresh_netbird_summary_sync() -> NetbirdSummary {
+pub(crate) fn refresh_netbird_summary_sync() -> NetbirdSummary {
     let _gate = netbird_detect_gate()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let prev = netbird_summary_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|e| e.summary.clone()));
     let fresh = detect_netbird_summary_uncached();
     if let Ok(mut guard) = netbird_summary_cache().lock() {
         *guard = Some(CachedMeshSummary {
@@ -741,6 +1282,12 @@ fn refresh_netbird_summary_sync() -> NetbirdSummary {
             summary: fresh.clone(),
             refreshing: false,
         });
+    }
+    if fresh.active
+        && prev.as_ref().map_or(true, |p| !p.active || p.ip != fresh.ip)
+    {
+        crate::net_routes::invalidate();
+        crate::peer_federation::invalidate_peer_cache();
     }
     fresh
 }
@@ -854,7 +1401,7 @@ fn detect_netbird_summary_uncached() -> NetbirdSummary {
     parse_netbird_status_output(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn refresh_tailscale_summary_sync() -> TailscaleSummary {
+pub(crate) fn refresh_tailscale_summary_sync() -> TailscaleSummary {
     let _gate = tailscale_detect_gate()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -867,14 +1414,14 @@ fn refresh_tailscale_summary_sync() -> TailscaleSummary {
     // On Windows/WSL, a transient `tailscale.exe status --json` error or lock must not immediately
     // wipe a recently confirmed active Tailscale tunnel (which would break OIDC peer federation).
     let effective = if was_transient_cli_error {
-        if let Some((at, prev)) = prev_cached {
-            if prev.active && now.saturating_duration_since(at) < TAILSCALE_ERROR_GRACE {
+        if let Some((at, prev)) = prev_cached.as_ref() {
+            if prev.active && now.saturating_duration_since(*at) < TAILSCALE_ERROR_GRACE {
                 if let Ok(mut guard) = tailscale_summary_cache().lock() {
                     if let Some(ref mut entry) = *guard {
                         entry.refreshing = false;
                     }
                 }
-                return prev;
+                return prev.clone();
             }
         }
         fresh
@@ -888,6 +1435,16 @@ fn refresh_tailscale_summary_sync() -> TailscaleSummary {
             refreshing: false,
         });
     }
+    // Whenever Tailscale transitions from inactive -> active (or changes IP after wake),
+    // invalidate cached mesh/peer routes immediately so OIDC peers reconnect without waiting 45s.
+    if effective.active
+        && prev_cached
+            .as_ref()
+            .map_or(true, |(_, p)| !p.active || p.ip != effective.ip)
+    {
+        crate::net_routes::invalidate();
+        crate::peer_federation::invalidate_peer_cache();
+    }
     effective
 }
 
@@ -896,7 +1453,12 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
     let mut spawn_bg = false;
     let cached = if let Ok(mut guard) = tailscale_summary_cache().lock() {
         if let Some(ref mut entry) = *guard {
-            if now.saturating_duration_since(entry.at) < MESH_SUMMARY_TTL {
+            let ttl = if entry.summary.active {
+                MESH_SUMMARY_TTL
+            } else {
+                MESH_SUMMARY_NEGATIVE_TTL
+            };
+            if now.saturating_duration_since(entry.at) < ttl {
                 return entry.summary.clone();
             }
             if !entry.refreshing {
@@ -931,7 +1493,12 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
         .unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = tailscale_summary_cache().lock() {
         if let Some(ref entry) = *guard {
-            if entry.at.elapsed() < MESH_SUMMARY_TTL {
+            let ttl = if entry.summary.active {
+                MESH_SUMMARY_TTL
+            } else {
+                MESH_SUMMARY_NEGATIVE_TTL
+            };
+            if entry.at.elapsed() < ttl {
                 return entry.summary.clone();
             }
         }
@@ -990,6 +1557,7 @@ fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
                     active: true,
                     dns_name: None,
                     ip: Some(ts_ip),
+                    cli_verified: false,
                 },
                 false,
             );
@@ -1032,12 +1600,14 @@ fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
                 .find(|s| !s.contains(':'))
                 .map(String::from)
         });
+    let cli_running = backend_state == "Running";
     (
         TailscaleSummary {
             installed: true,
-            active: backend_state == "Running" || ip.is_some(),
+            active: cli_running || ip.is_some(),
             dns_name,
             ip,
+            cli_verified: cli_running,
         },
         false,
     )
@@ -3231,16 +3801,7 @@ pub async fn infra_v1_telemetry(
     let tenant = check_local_infra_auth(&state, &headers).await?;
     let compute = tokio::task::spawn_blocking(collect_local_compute_telemetry)
         .await
-        .unwrap_or_else(|_| ComputeTelemetry {
-            cpu_usage_pct: None,
-            memory_used_mb: None,
-            memory_total_mb: None,
-            disk_used_gb: None,
-            disk_total_gb: None,
-            temperature_c: None,
-            uptime_sec: None,
-            active_vms: None,
-        });
+        .unwrap_or_default();
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     let update_signal = crate::updater::current_update_signal();
     Ok(Json(json!({
@@ -3464,8 +4025,36 @@ pub(crate) fn collect_infra_probe_candidates(spec: &ManagedInfraSpec) -> Vec<Str
 
     let primary = spec.endpoint.trim().trim_end_matches('/').to_string();
     let allow_loopback = is_loopback_http_url(&primary);
+    let has_explicit_daemon_endpoints = spec
+        .metadata
+        .get("daemon_endpoints")
+        .is_some_and(|s| !s.trim().is_empty())
+        || spec
+            .metadata
+            .get("daemon_endpoint")
+            .is_some_and(|s| !s.trim().is_empty());
+
+    // When explicit unified Core Daemon endpoints (`:8420`) are configured, prefer them ahead of
+    // legacy standalone `ae-infra` (`:8430`) endpoints so version probing doesn't ping-pong with
+    // legacy `0.1.0` info payloads.
+    if let Some(raw_list) = spec.metadata.get("daemon_endpoints") {
+        for (idx, part) in raw_list.split([',', ';', '\n']).enumerate() {
+            let u = part.trim().trim_end_matches('/').to_string();
+            if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
+                continue;
+            }
+            scored.push((6u16.saturating_add(idx as u16), u));
+        }
+    }
+    if let Some(raw_single) = spec.metadata.get("daemon_endpoint") {
+        let u = raw_single.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() && (allow_loopback || !is_loopback_http_url(&u)) {
+            scored.push((9, u));
+        }
+    }
+
     if !primary.is_empty() {
-        scored.push((5, primary));
+        scored.push((if has_explicit_daemon_endpoints { 25 } else { 5 }, primary));
     }
 
     for ep in &spec.endpoints {
@@ -3473,23 +4062,8 @@ pub(crate) fn collect_infra_probe_candidates(spec: &ManagedInfraSpec) -> Vec<Str
         if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
             continue;
         }
-        scored.push((10u16.saturating_add(ep.priority as u16), u));
-    }
-
-    if let Some(raw_list) = spec.metadata.get("daemon_endpoints") {
-        for (idx, part) in raw_list.split([',', ';', '\n']).enumerate() {
-            let u = part.trim().trim_end_matches('/').to_string();
-            if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
-                continue;
-            }
-            scored.push((80u16.saturating_add(idx as u16), u));
-        }
-    }
-    if let Some(raw_single) = spec.metadata.get("daemon_endpoint") {
-        let u = raw_single.trim().trim_end_matches('/').to_string();
-        if !u.is_empty() && (allow_loopback || !is_loopback_http_url(&u)) {
-            scored.push((85, u));
-        }
+        let base = if has_explicit_daemon_endpoints { 30u16 } else { 10u16 };
+        scored.push((base.saturating_add(ep.priority as u16), u));
     }
 
     scored.sort_by_key(|(prio, _)| *prio);
@@ -3540,9 +4114,12 @@ async fn fetch_remote_infra_info_with_client(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("invalid info json: {e}"))
+    crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("invalid info json: {e}"))
 }
 
 async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
@@ -3568,9 +4145,12 @@ async fn fetch_remote_infra_telemetry_with_client(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("invalid telemetry json: {e}"))
+    crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("invalid telemetry json: {e}"))
 }
 
 fn extract_url_host_lower(raw: &str) -> Option<String> {
@@ -3611,9 +4191,10 @@ fn is_private_lan_or_mesh_host_str(host_lower: &str) -> bool {
     false
 }
 
-/// Security (SRV-R6-H1): Filter endpoints advertised by an unauthenticated `/infra/v1/info`
-/// probe so a hostile or compromised endpoint cannot inject metadata IPs, loopback targets,
-/// or unrelated cross-origin public hosts, and can never evict the operator-configured origin.
+/// Security (SRV-R6-H1 / NET-R7-C1): Filter endpoints advertised by an unauthenticated
+/// `/infra/v1/info` probe so a hostile or compromised endpoint cannot inject metadata IPs,
+/// loopback targets, or cross-origin public/HTTPS hosts (even `*.ts.net` / `*.netbird.*`),
+/// and can never outrank operator-configured origins.
 fn filter_safe_probed_endpoints(
     configured_endpoint: &str,
     existing_endpoints: &[InfraEndpointCandidate],
@@ -3635,6 +4216,15 @@ fn filter_safe_probed_endpoints(
         }
     }
 
+    // Operator-configured origins always retain priority over newly discovered cross-host IPs.
+    let cross_host_priority_floor = existing_endpoints
+        .iter()
+        .map(|e| e.priority)
+        .max()
+        .unwrap_or(10)
+        .saturating_add(10)
+        .max(25);
+
     let mut out = Vec::new();
     for mut ep in discovered {
         let clean_url = ep.url.trim().trim_end_matches('/').to_string();
@@ -3647,19 +4237,37 @@ fn filter_safe_probed_endpoints(
         if is_loopback_host_str(&cand_host) && !cfg_is_loopback {
             continue;
         }
+        let cand_is_https = clean_url.to_ascii_lowercase().starts_with("https://");
         let same_known_host = allowed_hosts.contains(&cand_host);
-        let allowed_mesh_discovery = cfg_is_private_or_mesh
-            && is_tailscale_or_netbird_host_str(&cand_host);
-        if !same_known_host && !allowed_mesh_discovery {
+        // Restrict cross-origin discovery strictly to non-HTTPS literal mesh IP addresses
+        // (CGNAT 100.64.0.0/10 or Tailscale ULA fd7a:115c:a1e0::/48) when the configured origin
+        // is itself a non-loopback private/mesh host (never arbitrary hostnames like `*.ts.net`
+        // / `*.netbird.*`, never new cross-origin HTTPS, and never arbitrary RFC1918 LAN IPs
+        // injected onto a loopback or different-host infra).
+        let is_literal_mesh_ip = cand_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => {
+                    crate::net_routes::in_cgnat(v4)
+                        && !crate::net_security::is_metadata_or_special_v4(v4)
+                }
+                std::net::IpAddr::V6(v6) => crate::net_routes::in_tailscale_ula_v6(v6),
+            });
+        let allowed_cross_host_mesh_ip =
+            !cfg_is_loopback && cfg_is_private_or_mesh && !cand_is_https && is_literal_mesh_ip;
+        if !same_known_host && !allowed_cross_host_mesh_ip {
             continue;
         }
         // Prevent HTTPS -> non-mesh plaintext HTTP downgrade on cross-host discovery
         if cfg_is_https
-            && !clean_url.to_ascii_lowercase().starts_with("https://")
+            && !cand_is_https
             && !is_tailscale_or_netbird_host_str(&cand_host)
             && !cfg_is_loopback
         {
             continue;
+        }
+        if !same_known_host {
+            ep.priority = ep.priority.max(cross_host_priority_floor);
         }
         ep.url = clean_url;
         out.push(ep);
@@ -3672,6 +4280,9 @@ fn filter_safe_probed_endpoints(
 ///   (HTTPS, loopback, or active Tailscale WireGuard tunnel) over plain-HTTP LAN, matching
 ///   `peer_federation::pick_peer_endpoint` so authenticated follow-ups (`/telemetry`, `/environments`)
 ///   succeed instead of being refused on plain LAN HTTP.
+/// - Security (NET-R7-H3): Pre-validates every candidate URL with `validate_outbound_http_url`
+///   and resolves a DNS-pinned OIDC client via `resolve_verified_infra_client_and_mode` per
+///   candidate (zero DNS TOCTOU, never sends OIDC tokens over unverified/unpinned transport).
 /// - If the best-ranked route responds first, returns immediately; otherwise waits a short 250ms
 ///   grace window for a higher-ranked route, then aborts any hanging LAN sockets.
 /// - Records the winning URL in `RESOLVED_INFRA_ENDPOINTS` without mutating the synced `spec.endpoint`.
@@ -3680,22 +4291,27 @@ pub(crate) async fn probe_remote_infra_endpoints(
     token: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<(String, Value), String> {
-    let candidates = collect_infra_probe_candidates(spec);
+    let candidates: Vec<String> = collect_infra_probe_candidates(spec)
+        .into_iter()
+        .filter(|u| crate::extensions::validate_outbound_http_url(u, &[]).is_ok())
+        .collect();
     if candidates.is_empty() {
-        return Err("no endpoint candidates configured for infra".into());
+        return Err("no valid endpoint candidates configured for infra".into());
     }
     let client = crate::net_security::build_lan_http_client(timeout, false)?;
     let needs_secure_oidc = effective_infra_auth_mode(spec) == InfraAuthMode::Oidc;
     if candidates.len() == 1 {
         let ep = candidates.into_iter().next().unwrap();
-        let eff_tok = if needs_secure_oidc
-            && !crate::peer_federation::is_secure_oidc_peer_transport(&ep).await
-        {
-            None
+        let (eff_client, eff_tok) = if needs_secure_oidc && token.is_some() {
+            match resolve_verified_infra_client_and_mode(spec, &ep, timeout).await {
+                Ok((Some(pinned), true)) => (pinned, token),
+                Ok((None, true)) => (client.clone(), token),
+                _ => (client.clone(), None),
+            }
         } else {
-            token
+            (client.clone(), None)
         };
-        let info = fetch_remote_infra_info_with_client(&client, &ep, eff_tok).await?;
+        let info = fetch_remote_infra_info_with_client(&eff_client, &ep, eff_tok).await?;
         remember_resolved_infra_endpoint(&spec.id, &ep);
         return Ok((ep, info));
     }
@@ -3705,18 +4321,27 @@ pub(crate) async fn probe_remote_infra_endpoints(
     for (idx, url) in candidates.into_iter().enumerate() {
         let c = client.clone();
         let tok = token_owned.clone();
+        let spec_clone = spec.clone();
         set.spawn(async move {
-            let secure = if needs_secure_oidc {
-                crate::peer_federation::is_secure_oidc_peer_transport(&url).await
+            let (eff_client, secure, eff_tok) = if needs_secure_oidc {
+                if tok.is_some() {
+                    match resolve_verified_infra_client_and_mode(&spec_clone, &url, timeout).await {
+                        Ok((Some(pinned), true)) => (pinned, true, tok.as_deref()),
+                        Ok((None, true)) => (c, true, tok.as_deref()),
+                        _ => (c, false, None),
+                    }
+                } else {
+                    // Public unauthenticated `/infra/v1/info` discovery: check transport safety
+                    // quietly so plaintext LAN candidates don't spam OIDC bearer-token warnings
+                    // every 30 seconds while still ranking verified mesh/HTTPS routes first.
+                    let secure =
+                        crate::peer_federation::is_secure_oidc_peer_transport(&url).await;
+                    (c, secure, None)
+                }
             } else {
-                true
+                (c, true, tok.as_deref())
             };
-            let eff_tok = if needs_secure_oidc && !secure {
-                None
-            } else {
-                tok.as_deref()
-            };
-            let res = fetch_remote_infra_info_with_client(&c, &url, eff_tok).await;
+            let res = fetch_remote_infra_info_with_client(&eff_client, &url, eff_tok).await;
             (idx, secure, url, res)
         });
     }
@@ -3753,11 +4378,14 @@ pub(crate) async fn probe_remote_infra_endpoints(
                     best_winner = Some((rank.0, idx, url, info));
                 }
                 // Win immediately only when the top-priority candidate responded AND satisfies
-                // OIDC transport security (otherwise wait briefly for a secure Tailscale/HTTPS route).
+                // OIDC transport security. When only an insecure LAN candidate has answered so far
+                // for an OIDC peer, do NOT cut off slower secure Tailscale/HTTPS candidates at
+                // 250ms — wait for a secure candidate (or the outer probe timeout) so a fast LAN
+                // `/health` reply never poisons RESOLVED_INFRA_ENDPOINTS for 45s.
                 if idx == 0 && !rank.0 {
                     break;
                 }
-                if grace_deadline.is_none() {
+                if !rank.0 && grace_deadline.is_none() {
                     grace_deadline =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
                 }
@@ -4909,7 +5537,12 @@ pub async fn api_list_infra_environments(
         })));
     }
 
-    let raw: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+    let raw: Value = crate::peer_federation::read_bounded_json(
+        resp,
+        crate::peer_federation::MAX_PEER_LIST_JSON_BYTES,
+    )
+    .await
+    .unwrap_or_else(|_| json!([]));
     let envs = if let Some(arr) = raw.as_array() {
         arr.clone()
     } else if let Some(arr) = raw.get("environments").and_then(|v| v.as_array()) {
@@ -5049,10 +5682,12 @@ pub async fn remote_infra_provision_session(
                 infra.name
             ));
         }
-        let env_val: Value = env_resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid remote environment response: {e}"))?;
+        let env_val: Value = crate::peer_federation::read_bounded_json(
+            env_resp,
+            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+        )
+        .await
+        .map_err(|e| format!("invalid remote environment response: {e}"))?;
         let created_id = env_val
             .get("id")
             .and_then(|v| v.as_str())
@@ -5100,11 +5735,13 @@ pub async fn remote_infra_provision_session(
     }
 
     let remote_sess_id = match sess_resp {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from)),
+        Ok(r) if r.status().is_success() => crate::peer_federation::read_bounded_json::<Value>(
+            r,
+            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from)),
         Ok(r) if trimmed_existing.is_some() => {
             let code = r.status();
             let text = r.text().await.unwrap_or_default();
@@ -5264,7 +5901,15 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     } else {
         HealthState::Offline
     };
-    let probed_version = probed_info.as_ref().and_then(extract_probed_version);
+    let mut probed_version = probed_info.as_ref().and_then(extract_probed_version);
+    // Legacy standalone `ae-infra` on :8430 reports `0.1.0`; never let it overwrite a higher
+    // unified Core Daemon version (e.g. `0.4.2`) or trigger false `0.1.0 -> 0.4.2` auto-syncs.
+    if probed_version.as_deref() == Some("0.1.0")
+        && infra.metadata.contains_key("daemon_endpoints")
+        && infra.version.as_deref().is_some_and(|cur| cur != "0.1.0")
+    {
+        probed_version = None;
+    }
     mark_infra_health_and_version_if_changed(state, infra, next_health, probed_version).await;
     ok
 }
@@ -5357,6 +6002,16 @@ pub(crate) fn maybe_persist_infra_telemetry_snapshot(
     });
 }
 
+fn shared_telemetry_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false)
+        })
+        .clone()
+}
+
 async fn sample_local_and_remote_telemetry_once(state: &AppState) {
     let local_telemetry = tokio::task::spawn_blocking(collect_local_compute_telemetry)
         .await
@@ -5365,7 +6020,7 @@ async fn sample_local_and_remote_telemetry_once(state: &AppState) {
         state.compute.record_telemetry_sample("local-pc", t, Utc::now());
     }
 
-    let Ok(client) = crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false) else {
+    let Ok(client) = shared_telemetry_http_client() else {
         return;
     };
     let infras = state.store.list_managed_infras().unwrap_or_default();
@@ -5423,16 +6078,22 @@ pub fn spawn_infra_health_watcher(state: AppState) {
         sample_local_and_remote_telemetry_once(&state).await;
 
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip immediate tick since warm-up just ran
         interval.tick().await;
         loop {
             interval.tick().await;
-            // Re-reconcile peer listener & hosted machine endpoints on network/Tailscale changes
-            state.peer_listener.reconcile(&state);
-            let local_cfg = get_local_infra_config(&state);
-            if local_cfg.enabled || !is_loopback_bind_addr_str(&state.config.bind_addr) {
-                let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
-            }
+            // Re-reconcile peer listener & hosted machine endpoints on a blocking thread so
+            // synchronous `ip`/`ifconfig` probes never stall Tokio async workers.
+            let state_bg = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                state_bg.peer_listener.reconcile(&state_bg);
+                let local_cfg = get_local_infra_config(&state_bg);
+                if local_cfg.enabled || !is_loopback_bind_addr_str(&state_bg.config.bind_addr) {
+                    let _ = upsert_local_hosted_infra_records(&state_bg, &local_cfg);
+                }
+            })
+            .await;
             sample_local_and_remote_telemetry_once(&state).await;
         }
     });
@@ -5739,7 +6400,12 @@ async fn run_install_infra_ssh(
         if let Some(existing_tok) = load_infra_token(&state, &id) {
             Some(existing_tok)
         } else {
-            let tok = format!("aei_{}", uuid::Uuid::now_v7().simple());
+            let tok = generate_csprng_pairing_token().map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             save_infra_token(&state, &id, &tok).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -7177,54 +7843,80 @@ pub async fn collect_stack_topology(
             && matches!(infra.health, HealthState::Healthy | HealthState::Warning)
             && !infra.endpoint.trim().is_empty()
         {
-            if let Some(ref client) = http_client {
+            if let Some(ref base_client) = http_client {
                 let active_base = get_resolved_infra_endpoint(&infra.id)
                     .unwrap_or_else(|| infra.endpoint.trim_end_matches('/').to_string());
                 let url = format!("{}/infra/v1/environments", active_base.trim_end_matches('/'));
-                let mut req = client.get(&url);
-                if let Some(tok) = resolve_infra_auth_token(state, infra) {
-                    req = req.bearer_auth(tok);
-                }
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(raw) = resp.json::<Value>().await {
-                            let arr = raw
-                                .as_array()
-                                .cloned()
-                                .or_else(|| {
-                                    raw.get("environments")
-                                        .and_then(|v| v.as_array())
+                if crate::extensions::validate_outbound_http_url(&url, &[]).is_ok() {
+                    if let Ok((pinned_client, transport_verified)) =
+                        resolve_verified_infra_client_and_mode(
+                            infra,
+                            &url,
+                            std::time::Duration::from_secs(3),
+                        )
+                        .await
+                    {
+                        let client = pinned_client.as_ref().unwrap_or(base_client);
+                        let mut req = client.get(&url);
+                        if let Some(tok) = resolve_infra_auth_token_with_verified_transport(
+                            state,
+                            infra,
+                            false,
+                            transport_verified,
+                        )
+                        .await
+                        {
+                            req = req.bearer_auth(tok);
+                        }
+                        if let Ok(resp) = req.send().await {
+                            if resp.status().is_success() {
+                                if let Ok(raw) = crate::peer_federation::read_bounded_json::<Value>(
+                                    resp,
+                                    crate::peer_federation::MAX_PEER_LIST_JSON_BYTES,
+                                )
+                                .await
+                                {
+                                    let arr = raw
+                                        .as_array()
                                         .cloned()
-                                })
-                                .unwrap_or_default();
-                            for env_val in arr {
-                                let env_id = env_val
-                                    .get("id")
-                                    .or_else(|| env_val.get("environment_id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let sessions_on_env = env_val
-                                    .get("active_sessions")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or_else(|| {
-                                        if !env_id.is_empty() && active_env_ids.contains(env_id.as_str()) {
-                                            1
-                                        } else {
-                                            0
+                                        .or_else(|| {
+                                            raw.get("environments")
+                                                .and_then(|v| v.as_array())
+                                                .cloned()
+                                        })
+                                        .unwrap_or_default();
+                                    for env_val in arr {
+                                        let env_id = env_val
+                                            .get("id")
+                                            .or_else(|| env_val.get("environment_id"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let sessions_on_env = env_val
+                                            .get("active_sessions")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or_else(|| {
+                                                if !env_id.is_empty()
+                                                    && active_env_ids.contains(env_id.as_str())
+                                                {
+                                                    1
+                                                } else {
+                                                    0
+                                                }
+                                            });
+                                        if sessions_on_env == 0 {
+                                            let vm_entry = json!({
+                                                "infra_id": infra.id,
+                                                "infra_name": infra.name,
+                                                "environment_id": env_id,
+                                                "environment": env_val,
+                                            });
+                                            station_free_vms.push(vm_entry.clone());
+                                            free_vms.push(vm_entry);
                                         }
-                                    });
-                                if sessions_on_env == 0 {
-                                    let vm_entry = json!({
-                                        "infra_id": infra.id,
-                                        "infra_name": infra.name,
-                                        "environment_id": env_id,
-                                        "environment": env_val,
-                                    });
-                                    station_free_vms.push(vm_entry.clone());
-                                    free_vms.push(vm_entry);
+                                        live_envs.push(env_val);
+                                    }
                                 }
-                                live_envs.push(env_val);
                             }
                         }
                     }
@@ -7368,7 +8060,12 @@ pub async fn api_install_infra_provider(
     }
 
     let pairing_token = if effective_auth_mode == InfraAuthMode::PairingToken {
-        Some(format!("aei_{}", uuid::Uuid::now_v7().simple()))
+        Some(generate_csprng_pairing_token().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?)
     } else {
         None
     };
@@ -7566,12 +8263,25 @@ pub async fn api_infra_power_action(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.post(format!("{base}/infra/v1/power/{clean_action}"));
+    let url = format!("{base}/infra/v1/power/{clean_action}");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.post(&url);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7581,10 +8291,18 @@ pub async fn api_infra_power_action(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .post(format!("{base}/infra/v1/power/{clean_action}"))
+                .post(&url)
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
@@ -7592,7 +8310,12 @@ pub async fn api_infra_power_action(
         }
     }
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": status.is_success() }));
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "ok": status.is_success() }));
     if !status.is_success() {
         return Err((StatusCode::BAD_GATEWAY, Json(body)));
     }
@@ -7610,11 +8333,25 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.get(format!("{base}/infra/v1/config"));
+    let url = format!("{base}/infra/v1/config");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(6),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.get(&url);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7624,17 +8361,30 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .get(format!("{base}/infra/v1/config"))
+                .get(&url)
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
         }
     }
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     Ok(Json(body))
 }
 
@@ -7649,11 +8399,25 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    let mut req = client.put(format!("{base}/infra/v1/config")).json(&payload);
+    let url = format!("{base}/infra/v1/config");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let (pinned_client, transport_verified) = resolve_verified_infra_client_and_mode(
+        &spec,
+        &url,
+        std::time::Duration::from_secs(8),
+    )
+    .await
+    .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?,
+    };
+    let token =
+        resolve_infra_auth_token_with_verified_transport(&state, &spec, false, transport_verified)
+            .await;
+    let mut req = client.put(&url).json(&payload);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -7663,10 +8427,18 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &spec,
+            true,
+            transport_verified,
+        )
+        .await
+        {
             resp = client
-                .put(format!("{base}/infra/v1/config"))
+                .put(&url)
                 .json(&payload)
                 .bearer_auth(&fresh_tok)
                 .send()
@@ -7674,7 +8446,12 @@ pub async fn api_put_infra_remote_config(
                 .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
         }
     }
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body = crate::peer_federation::read_bounded_json::<Value>(
+        resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     Ok(Json(body))
 }
 
@@ -7804,7 +8581,12 @@ async fn trigger_peer_daemon_system_update(
     {
         return None;
     }
-    let check_body = check_resp.json::<Value>().await.unwrap_or(Value::Null);
+    let check_body = crate::peer_federation::read_bounded_json::<Value>(
+        check_resp,
+        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+    )
+    .await
+    .unwrap_or(Value::Null);
     if !check_status.is_success() {
         let status_label = if check_status == reqwest::StatusCode::UNAUTHORIZED
             || check_status == reqwest::StatusCode::FORBIDDEN
@@ -7937,7 +8719,12 @@ async fn trigger_peer_daemon_system_update(
                 }
                 Ok(r) => {
                     let st = r.status();
-                    let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                    let body = crate::peer_federation::read_bounded_json::<Value>(
+                        r,
+                        crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                    )
+                    .await
+                    .unwrap_or(Value::Null);
                     let err = body
                         .get("error")
                         .and_then(Value::as_str)
@@ -7996,7 +8783,12 @@ async fn trigger_peer_daemon_system_update(
     {
         Ok(resp) => {
             let st = resp.status();
-            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let body = crate::peer_federation::read_bounded_json::<Value>(
+                resp,
+                crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+            )
+            .await
+            .unwrap_or(Value::Null);
             if st.is_success() {
                 let target_label = available_version
                     .map(|v| format!("v{}", v.trim_start_matches(['v', 'V'])))
@@ -8384,7 +9176,12 @@ async fn trigger_infra_http_update_internal(
                 {
                     let status_code = resp.status();
                     if status_code.is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
+                        if let Ok(val) = crate::peer_federation::read_bounded_json::<Value>(
+                            resp,
+                            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                        )
+                        .await
+                        {
                             let status_str =
                                 val.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             let updated =
@@ -8426,7 +9223,12 @@ async fn trigger_infra_http_update_internal(
                     } else if status_code == reqwest::StatusCode::UNAUTHORIZED
                         || status_code == reqwest::StatusCode::FORBIDDEN
                     {
-                        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                        let body = crate::peer_federation::read_bounded_json::<Value>(
+                            resp,
+                            crate::peer_federation::MAX_PEER_INFO_JSON_BYTES,
+                        )
+                        .await
+                        .unwrap_or(Value::Null);
                         let raw_err = body
                             .get("error")
                             .and_then(Value::as_str)
@@ -12653,10 +13455,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         // Remote peer with distinct IP must NOT match self.
         standalone_self.id = "host-remote-peer".into();
-        standalone_self.endpoint = "http://100.101.132.27:8420".into();
+        standalone_self.endpoint = "http://100.86.10.27:8420".into();
         standalone_self.endpoints = vec![InfraEndpointCandidate {
             kind: InfraEndpointKind::Tailscale,
-            url: "http://100.101.132.27:8420".into(),
+            url: "http://100.86.10.27:8420".into(),
             priority: 20,
         }];
         assert!(!is_self_machine_infra(&state, &standalone_self));
@@ -12726,5 +13528,215 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert!(local_status.get("update_state").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn net_r7_c1_filter_safe_probed_endpoints_blocks_cross_origin_https_mesh_and_priority_upgrade() {
+        let existing = vec![InfraEndpointCandidate {
+            kind: InfraEndpointKind::Lan,
+            url: "http://192.168.1.50:8430".into(),
+            priority: 10,
+        }];
+        let discovered = vec![
+            // Attacker attempts to inject cross-origin HTTPS endpoints via .ts.net / .netbird.*
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "https://attacker.tail1234.ts.net:443".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url: "https://evil.netbird.cloud".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url: "https://evil.netbird.attacker.com".into(),
+                priority: 1,
+            },
+            // Arbitrary RFC1918 LAN IP on a different host must NOT be injected via unauthenticated probe
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://10.1.0.5:8430".into(),
+                priority: 1,
+            },
+            // Legitimate CGNAT mesh IP discovery is allowed but MUST NOT outrank operator-configured origin
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://100.86.10.5:8430".into(),
+                priority: 1,
+            },
+        ];
+        let filtered =
+            filter_safe_probed_endpoints("http://192.168.1.50:8430", &existing, discovered);
+        assert_eq!(filtered.len(), 1, "only literal mesh IP discovery should survive: {filtered:?}");
+        assert_eq!(filtered[0].url, "http://100.86.10.5:8430");
+        assert!(
+            filtered[0].priority > existing[0].priority,
+            "cross-host discovered IP must NEVER outrank operator-configured origin"
+        );
+
+        // Loopback-configured origins must never ingest cross-host LAN or mesh IPs
+        let loopback_filtered = filter_safe_probed_endpoints(
+            "http://127.0.0.1:8420",
+            &[],
+            vec![
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://10.1.0.5:8420".into(),
+                    priority: 10,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Tailscale,
+                    url: "http://100.86.10.5:8420".into(),
+                    priority: 20,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://127.0.0.1:8420".into(),
+                    priority: 10,
+                },
+            ],
+        );
+        assert_eq!(loopback_filtered.len(), 1);
+        assert_eq!(loopback_filtered[0].url, "http://127.0.0.1:8420");
+    }
+
+    #[test]
+    fn net_r7_l1_csprng_pairing_token_has_256_bit_hex_entropy() {
+        let t1 = generate_csprng_pairing_token().unwrap();
+        let t2 = generate_csprng_pairing_token().unwrap();
+        assert!(t1.starts_with("aei_"));
+        assert_eq!(t1.len(), 4 + 64, "token must be aei_ + 64 hex chars (256 bits)");
+        assert!(t1[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[tokio::test]
+    async fn net_r7_h3_power_and_remote_config_fail_closed_on_insecure_oidc_and_imds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-net-r7-h3-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        let insecure_oidc = ManagedInfraSpec {
+            id: "infra-insecure-oidc".into(),
+            name: "PlainOidc".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.1.77:8430".into(),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(insecure_oidc).unwrap();
+
+        let pwr_err = api_infra_power_action(
+            State(state.clone()),
+            AxumPath(("infra-insecure-oidc".into(), "reboot".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(pwr_err.0, StatusCode::FORBIDDEN);
+
+        let get_err = api_get_infra_remote_config(
+            State(state.clone()),
+            AxumPath("infra-insecure-oidc".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(get_err.0, StatusCode::FORBIDDEN);
+
+        let put_err = api_put_infra_remote_config(
+            State(state.clone()),
+            AxumPath("infra-insecure-oidc".into()),
+            Json(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(put_err.0, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_linux_disk_io_psi_and_local_mounts() {
+        let psi = "some avg10=42.75 avg60=18.20 avg300=9.10 total=123456\nfull avg10=12.00 avg60=5.00 avg300=2.00 total=4567\n";
+        assert_eq!(parse_proc_pressure_io_avg10(psi), Some(42.8));
+
+        let diskstats = "\
+   8       0 sda 100 0 2000 50 300 0 4000 80 0 1200 130
+   8       1 sda1 90 0 1800 45 250 0 3600 75 0 1100 120
+   7       0 loop0 10 0 20 1 0 0 0 0 0 5 1
+ 253       0 dm-0 500 0 8000 100 600 0 9000 150 0 250 250
+";
+        let parsed = parse_proc_diskstats(diskstats);
+        assert_eq!(parsed.get("sda1"), Some(&(1800, 3600, 1100)));
+        assert_eq!(parsed.get("dm-0"), Some(&(8000, 9000, 250)));
+        assert!(!parsed.contains_key("loop0"));
+
+        let mounts = "\
+/dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw,relatime 0 0
+/dev/sda1 /storage3 ext4 rw,relatime 0 0
+/dev/loop0 /snap/core22/123 squashfs ro 0 0
+/dev/sda2 /boot/efi vfat rw 0 0
+tmpfs /run tmpfs rw 0 0
+/dev/nvme0n1p2 /mnt/my\\040data xfs rw 0 0
+";
+        let local = parse_proc_mounts_local(mounts);
+        assert_eq!(local.len(), 3);
+        assert_eq!(local[0], ("/dev/mapper/ubuntu--vg-ubuntu--lv".into(), "/".into(), "ext4".into()));
+        assert_eq!(local[1], ("/dev/sda1".into(), "/storage3".into(), "ext4".into()));
+        assert_eq!(local[2], ("/dev/nvme0n1p2".into(), "/mnt/my data".into(), "xfs".into()));
+
+        assert_eq!(parent_block_device("sda1").as_deref(), Some("sda"));
+        assert_eq!(parent_block_device("nvme0n1p2").as_deref(), Some("nvme0n1"));
+        assert_eq!(parent_block_device("dm-0"), None);
+    }
+
+    #[test]
+    fn parses_macos_df_kl_disks_and_marks_db_mount() {
+        let df_out = "\
+Filesystem     1024-blocks      Used Available Capacity iused      ifree %iused  Mounted on
+/dev/disk3s1s1   971350180 420000000 500000000    46%  400000 4000000000    0%   /
+/dev/disk4s1    1953525164 900000000 950000000    49%   50000 1000000000    0%   /Volumes/Fast SSD
+devfs                  200       200         0   100%     700          0  100%   /dev
+";
+        let disks = parse_macos_df_kl_disks(
+            df_out,
+            Some(Path::new("/Volumes/Fast SSD/metrodeck/auto-entity.db")),
+        );
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].mount_point, "/");
+        assert!(!disks[0].is_db_disk);
+        assert_eq!(disks[1].mount_point, "/Volumes/Fast SSD");
+        assert!(disks[1].is_db_disk);
     }
 }

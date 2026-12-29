@@ -475,3 +475,56 @@ test('CollabDraftOtSession does not fire premature 350ms fallback before very fi
   assert.ok(firstEdit);
   assert.equal(applyTextOp('', firstEdit), 'cached draft!');
 });
+
+test('UI-R7-M2: transformOpLists clamps negative indices and caps adversarial op-list blowup without freezing', () => {
+  // Negative indices and delete counts are clamped defensively
+  const negRes = transformOpLists(
+    [{ base_version: 1, index: -50, delete_count: -10, insert: 'A' }],
+    [{ base_version: 1, index: -5, delete_count: 2, insert: 'B' }],
+    true,
+    2
+  );
+  assert.equal(negRes.overflow, false);
+  assert.ok(negRes.aPrime.every((op) => op.index >= 0 && op.delete_count >= 0));
+  assert.ok(negRes.bPrime.every((op) => op.index >= 0 && op.delete_count >= 0));
+
+  // Adversarial O(K^2) op list triggers bounded overflow quickly (<100ms) instead of freezing renderer
+  const manyAs: CollabTextOp[] = Array.from({ length: 200 }, (_, i) => ({
+    base_version: 1,
+    index: i,
+    delete_count: 10,
+    insert: 'x',
+  }));
+  const manyBs: CollabTextOp[] = Array.from({ length: 200 }, (_, i) => ({
+    base_version: 1,
+    index: i + 1,
+    delete_count: 0,
+    insert: 'y',
+  }));
+  const t0 = Date.now();
+  const capped = transformOpLists(manyAs, manyBs, true, 2);
+  const elapsed = Date.now() - t0;
+  assert.equal(capped.overflow, true);
+  assert.ok(elapsed < 250, `bounded OT must bail out rapidly, took ${elapsed}ms`);
+
+  // CollabDraftOtSession falls back cleanly to snapshot convergence on oversized op broadcast
+  const sess = new CollabDraftOtSession('mac-1', 'hello');
+  sess.hydrateFromSnapshot({ text: 'hello', version: 1 });
+  sess.applyLocalEdit('hello world', 1000);
+  const hugeOps: CollabTextOp[] = Array.from({ length: 400 }, (_, i) => ({
+    base_version: 1,
+    index: i % 5,
+    delete_count: 0,
+    insert: 'z',
+  }));
+  const merged = sess.handleRemoteBroadcast({
+    text: 'authoritative snapshot text',
+    version: 2,
+    ops: hugeOps,
+    cursor_start: 5,
+    cursor_end: 5,
+    updated_by: makeActor('win-1', 'Windows PC'),
+  });
+  assert.ok(typeof merged.nextLocalText === 'string');
+  assert.equal(sess.serverVersion, 2);
+});

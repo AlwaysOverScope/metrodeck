@@ -60,22 +60,3 @@ export function queueIndexForCursor(cursor: number, queueLength: number): number
   if (cursor >= queueLength) return null;
   return queueLength - 1 - cursor;
 }
-
-/**
- * Cursor to use after the queue changes under an active recall.
- *
- * A prompt can drain or be revoked while you are editing one. Clamping to the new last position
- * keeps you on a real message instead of silently saving your edit over an unrelated one.
- */
-export function clampRecallCursor(cursor: number, queueLength: number): number {
-  if (cursor <= DRAFT_CURSOR) return DRAFT_CURSOR;
-  if (queueLength <= 0) return DRAFT_CURSOR;
-  return Math.min(cursor, queueLength - 1);
-}
-
-/** Human position for the recall banner: "2 of 3", counted in run order. */
-export function recallPositionLabel(cursor: number, queueLength: number): string {
-  const index = queueIndexForCursor(cursor, queueLength);
-  if (index === null) return '';
-  return `${index + 1} of ${queueLength}`;
-}

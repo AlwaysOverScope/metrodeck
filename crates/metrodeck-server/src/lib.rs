@@ -7,10 +7,12 @@
 // Core control-plane state, HTTP routing, authentication, compatibility, and self-updater
 pub mod auth;
 pub mod branch_runner;
+pub mod cli_auto_update;
 pub mod compat;
 pub mod net_security;
 pub mod net_routes;
 pub mod routes;
+pub mod short_id;
 pub mod state;
 pub mod updater;
 
@@ -22,6 +24,8 @@ pub mod engine;
 pub mod mcp;
 pub mod orchestrator;
 pub mod privacy;
+pub mod pty_backend;
+pub mod pty_migration;
 pub mod queue_supervisor;
 pub mod recovery;
 pub mod resource_guard;
@@ -56,6 +60,7 @@ pub mod storage_sync;
 
 // Multi-machine homelab fleet, compute catalog/kill switch, rotating infra leases, peer federation, and WSL/Windows interop
 pub mod compute;
+pub mod compute_cleanup;
 pub mod infra_leases;
 pub mod infra_registry;
 pub mod interop;

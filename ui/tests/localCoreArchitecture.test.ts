@@ -4,6 +4,7 @@ import {
   buildMigratedRemoteInfraPayload,
   canCoreHostLocalSessions,
   DESKTOP_LOCAL_CORE_URL,
+  isLoopbackUrl,
   planLocalCoreInfraRegistrations,
   resolveManagedCoreBinding,
   shouldAutoManageCoreDaemon,
@@ -185,4 +186,24 @@ test('planLocalCoreInfraRegistrations skips infras already persisted on the loca
   });
 
   assert.equal(planned.length, 0);
+});
+
+test('UI-R7-M1: isLoopbackUrl rejects prefix spoofs and embedded credentials', () => {
+  assert.equal(isLoopbackUrl('http://127.0.0.1:8420'), true);
+  assert.equal(isLoopbackUrl('http://localhost:8420'), true);
+  assert.equal(isLoopbackUrl('http://[::1]:8420'), true);
+
+  assert.equal(isLoopbackUrl('http://localhost.evil.com:8420'), false);
+  assert.equal(isLoopbackUrl('http://127.0.0.1.evil.com:8420'), false);
+  assert.equal(isLoopbackUrl('http://localhost@evil.com:8420'), false);
+  assert.equal(isLoopbackUrl('http://user:pass@127.0.0.1:8420'), false);
+  assert.equal(isLoopbackUrl('http://127.0.0.1:8420\r\n'), false);
+
+  const bound = resolveManagedCoreBinding({
+    isTauri: true,
+    isAndroid: false,
+    currentServerUrl: 'http://localhost.evil.com:8420',
+  });
+  assert.equal(bound.serverUrl, DESKTOP_LOCAL_CORE_URL);
+  assert.equal(bound.migratedRemoteUrl, 'http://localhost.evil.com:8420');
 });

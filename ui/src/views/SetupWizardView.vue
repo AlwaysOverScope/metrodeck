@@ -29,8 +29,13 @@ import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
 import AePairPhoneModal from '@/components/AePairPhoneModal.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { loadDeviceSession } from '@/services/driveSync';
-import { isLocalhostUrl } from '@/services/endpointRace';
-import { resolveAuthTokenForServerSwitch } from '@/utils/serverUrl';
+import { isEncryptedOrMeshEndpoint, isLocalhostUrl } from '@/services/endpointRace';
+import { infraMatchesServerUrl } from '@/utils/endpointFailover';
+import {
+  normalizeServerUrl,
+  resolveAuthTokenForServerSwitch,
+  serverOriginOf,
+} from '@/utils/serverUrl';
 import { shouldAutoManageCoreDaemon } from '@/utils/localCorePolicy';
 
 type ChecklistSectionId = 'daemon' | 'sync' | 'providers' | 'hosting';
@@ -355,7 +360,29 @@ async function testDaemonConnection() {
   testingHealth.value = true;
   const previousUrl = settings.serverUrl;
   const previousToken = settings.authToken;
-  settings.setServerUrl(daemonUrlInput.value);
+  const nextUrl = normalizeServerUrl(daemonUrlInput.value);
+
+  const targetDev = loadDeviceSession(nextUrl);
+  const usableTargetDevToken =
+    targetDev && targetDev.accessExpiresAt > Date.now() + 30_000 ? targetDev.accessToken : null;
+  const targetTrustedForCloudOidc =
+    isEncryptedOrMeshEndpoint(nextUrl) &&
+    app.managedInfras.some((inf) => infraMatchesServerUrl(inf, nextUrl));
+  const nextToken = resolveAuthTokenForServerSwitch({
+    previousUrl,
+    nextUrl,
+    inputToken: authTokenInput.value,
+    currentToken: previousToken,
+    targetDeviceAccessToken: usableTargetDevToken,
+    fallbackCloudIdToken: app.cloudSession?.idToken ?? null,
+    targetTrustedForCloudOidc,
+  });
+
+  // Never let a cross-origin serverUrl switch momentarily expose the previous server's token.
+  if (serverOriginOf(previousUrl) !== serverOriginOf(nextUrl)) {
+    settings.clearAuthToken();
+  }
+  settings.setServerUrl(nextUrl);
   daemonUrlInput.value = settings.serverUrl;
   if (typeof localStorage !== 'undefined') {
     if (!isLocalhostUrl(settings.serverUrl)) {
@@ -364,18 +391,6 @@ async function testDaemonConnection() {
       localStorage.removeItem('mdt_allow_remote_core_override');
     }
   }
-
-  const targetDev = loadDeviceSession(settings.serverUrl);
-  const usableTargetDevToken =
-    targetDev && targetDev.accessExpiresAt > Date.now() + 30_000 ? targetDev.accessToken : null;
-  const nextToken = resolveAuthTokenForServerSwitch({
-    previousUrl,
-    nextUrl: settings.serverUrl,
-    inputToken: authTokenInput.value,
-    currentToken: previousToken,
-    targetDeviceAccessToken: usableTargetDevToken,
-    fallbackCloudIdToken: app.cloudSession?.idToken ?? null,
-  });
   settings.authToken = nextToken;
   authTokenInput.value = nextToken;
 

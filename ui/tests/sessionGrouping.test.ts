@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isNativeDaemonTerminal,
+  reconcileVmTerminalsSnapshot,
   resolveActiveProjectTerminal,
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
@@ -278,5 +279,57 @@ test('resolveActiveProjectTerminal never leaks a terminal from another project i
   assert.equal(
     resolveActiveProjectTerminal(projATerm.id, [projATerm, projBTerm], 'proj-b'),
     null
+  );
+});
+
+test('reconcileVmTerminalsSnapshot retains terminals when a machine gets busy and drops explicitly closed ones immediately', () => {
+  const busyTerm = { id: 'peer__homelab__term_1', host_id: 'homelab' };
+  const healthyTerm = { id: 'term_local_1', host_id: 'local-pc' };
+  const misses = new Map<string, number>();
+
+  // 1. Busy/degraded host misses a poll -> terminal is retained unconditionally!
+  const keptWhileBusy = reconcileVmTerminalsSnapshot([busyTerm, healthyTerm], [healthyTerm], {
+    busyOrUnhealthyHostIds: new Set(['homelab']),
+    knownInfraIds: new Set(['homelab', 'local-pc']),
+    missCounts: misses,
+    peerMissThreshold: 3,
+  });
+  assert.deepEqual(
+    keptWhileBusy.map((t) => t.id),
+    ['term_local_1', 'peer__homelab__term_1']
+  );
+
+  // 2. Online peer has transient 1-2 poll blips while under load -> retained until 3rd consecutive miss
+  const blip1 = reconcileVmTerminalsSnapshot([busyTerm, healthyTerm], [healthyTerm], {
+    knownInfraIds: new Set(['homelab', 'local-pc']),
+    missCounts: misses,
+    peerMissThreshold: 3,
+  });
+  assert.equal(blip1.length, 2);
+  const blip2 = reconcileVmTerminalsSnapshot(blip1, [healthyTerm], {
+    knownInfraIds: new Set(['homelab', 'local-pc']),
+    missCounts: misses,
+    peerMissThreshold: 3,
+  });
+  assert.equal(blip2.length, 2);
+  const blip3 = reconcileVmTerminalsSnapshot(blip2, [healthyTerm], {
+    knownInfraIds: new Set(['homelab', 'local-pc']),
+    missCounts: misses,
+    peerMissThreshold: 3,
+  });
+  assert.deepEqual(
+    blip3.map((t) => t.id),
+    ['term_local_1']
+  );
+
+  // 3. Explicitly closed terminal is removed immediately even if its host is busy/degraded
+  const closed = reconcileVmTerminalsSnapshot([busyTerm, healthyTerm], [busyTerm, healthyTerm], {
+    busyOrUnhealthyHostIds: new Set(['homelab']),
+    closedTerminalIds: new Set(['peer__homelab__term_1']),
+    missCounts: misses,
+  });
+  assert.deepEqual(
+    closed.map((t) => t.id),
+    ['term_local_1']
   );
 });
