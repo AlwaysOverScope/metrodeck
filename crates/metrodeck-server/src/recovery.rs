@@ -464,9 +464,7 @@ pub fn claude_transcript_path(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
-        return None;
-    }
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     let projects = claude_dir.join("projects");
     let file = format!("{conv_id}.jsonl");
     if let Some(dir) = cwd {
@@ -621,9 +619,9 @@ fn any_claude_transcript_in_cwd(claude_dir: &Path, cwd: Option<&Path>) -> bool {
 
 /// Check if an AGY conversation exists inside an isolated `HOME`.
 pub fn agy_conversation_exists(home: &Path, conv_id: &str) -> bool {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
         return false;
-    }
+    };
     let base = home.join(".gemini").join("antigravity-cli");
     base.join("conversations")
         .join(format!("{conv_id}.db"))
@@ -737,7 +735,9 @@ pub async fn discover_agy_conversation_id_from_tmux(
             } else {
                 None
             };
-            if let Some(cid) = id.filter(|s| !s.is_empty()) {
+            if let Some(cid) = id
+                .and_then(|s| crate::net_security::validate_conversation_id(s).ok())
+            {
                 open.push((fd_num, cid.to_string()));
             }
         }
@@ -807,6 +807,7 @@ fn ensure_claude_transcript_in_profile(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     if let Some(existing) = claude_transcript_path(target_claude_dir, cwd, conv_id) {
         return Some(existing);
     }
@@ -855,6 +856,9 @@ fn ensure_agy_conversation_in_profile(
     target_home: &Path,
     conv_id: &str,
 ) -> bool {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
+        return false;
+    };
     if agy_conversation_exists(target_home, conv_id) {
         return true;
     }
@@ -3715,6 +3719,20 @@ for raw in sys.stdin:
             EntityStatus::Idle
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recovery_rejects_path_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-recovery-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for bad in ["", ".", "..", "../secret", r"..\secret", "a/b", "cid\0x"] {
+            assert!(claude_transcript_path(&tmp, None, bad).is_none());
+            assert!(!agy_conversation_exists(&tmp, bad));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

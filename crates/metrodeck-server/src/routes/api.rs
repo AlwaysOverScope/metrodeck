@@ -2042,14 +2042,9 @@ pub(crate) fn repair_agy_conversation_db_if_mismatched(
 /// Best-effort pre-launch check that repairs `<home>/.gemini/antigravity-cli/conversations/<cid>.db`
 /// if its internal `trajectory_meta.cascade_id` disagrees with `expected_cid`.
 pub(crate) fn maybe_repair_agy_conversation_db(home: Option<&str>, expected_cid: &str) {
-    let cid = expected_cid.trim();
-    if cid.is_empty()
-        || cid.contains('/')
-        || cid.contains('\\')
-        || cid.contains("..")
-    {
+    let Ok(cid) = crate::net_security::validate_conversation_id(expected_cid.trim()) else {
         return;
-    }
+    };
     let home_dir = home
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2120,7 +2115,11 @@ pub async fn fork_agent(
         match &source.runtime {
             metrodeck_protocol::AgentRuntime::Claude => {
                 if let (Some(src_cid), Some(claude_dir)) = (
-                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    source
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(|s| crate::net_security::validate_conversation_id(s).ok()),
                     env_map.get("CLAUDE_CONFIG_DIR"),
                 ) {
                     let new_uuid = uuid::Uuid::new_v4().to_string();
@@ -2148,7 +2147,11 @@ pub async fn fork_agent(
             }
             metrodeck_protocol::AgentRuntime::Agy => {
                 if let (Some(src_cid), Some(home)) = (
-                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    source
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(|s| crate::net_security::validate_conversation_id(s).ok()),
                     env_map.get("HOME"),
                 ) {
                     let new_uuid = uuid::Uuid::new_v4().to_string();
@@ -2938,41 +2941,6 @@ pub(crate) fn sanitize_path_segment(raw: &str) -> String {
         .to_string()
 }
 
-fn ext_for_mime(mime: &str, filename: Option<&str>) -> &'static str {
-    let lower = mime.to_lowercase();
-    if lower.contains("jpeg") || lower.contains("jpg") {
-        return "jpg";
-    }
-    if lower.contains("webp") {
-        return "webp";
-    }
-    if lower.contains("gif") {
-        return "gif";
-    }
-    if lower.contains("bmp") {
-        return "bmp";
-    }
-    if lower.contains("svg") {
-        return "svg";
-    }
-    if let Some(name) = filename {
-        let lower_name = name.to_lowercase();
-        if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
-            return "jpg";
-        }
-        if lower_name.ends_with(".webp") {
-            return "webp";
-        }
-        if lower_name.ends_with(".gif") {
-            return "gif";
-        }
-        if lower_name.ends_with(".bmp") {
-            return "bmp";
-        }
-    }
-    "png"
-}
-
 fn mime_for_ext(filename: &str) -> &'static str {
     let lower = filename.to_lowercase();
     if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -3007,6 +2975,64 @@ pub fn uploads_root_dir(state: &AppState) -> std::path::PathBuf {
     }
 }
 
+/// Inspect image magic bytes for raster attachment uploads (TRM-R8-L1).
+/// Rejects SVG, HTML, scripts, and mismatched/untrusted bytes before writing to disk.
+fn detect_raster_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn validate_raster_attachment(
+    bytes: &[u8],
+    mime_type: &str,
+    filename: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    let lower_mime = mime_type.trim().to_ascii_lowercase();
+    if lower_mime.contains("svg") || lower_mime.contains("html") || lower_mime.contains("javascript") {
+        return Err("unsupported attachment MIME type; only raster PNG/JPEG/GIF/WebP/BMP images are permitted");
+    }
+    let detected = detect_raster_image_ext(bytes)
+        .ok_or("attachment bytes do not match a valid PNG, JPEG, GIF, WebP, or BMP image header")?;
+
+    // If the caller declared a specific raster MIME or filename extension, reject mismatched bytes.
+    let declared_mime_ext = if lower_mime.contains("png") {
+        Some("png")
+    } else if lower_mime.contains("jpeg") || lower_mime.contains("jpg") {
+        Some("jpg")
+    } else if lower_mime.contains("gif") {
+        Some("gif")
+    } else if lower_mime.contains("webp") {
+        Some("webp")
+    } else if lower_mime.contains("bmp") {
+        Some("bmp")
+    } else {
+        None
+    };
+    if let Some(expected) = declared_mime_ext {
+        if expected != detected {
+            return Err("attachment image bytes do not match declared MIME type");
+        }
+    }
+    if let Some(name) = filename {
+        let lower_name = name.trim().to_ascii_lowercase();
+        if lower_name.ends_with(".svg") || lower_name.ends_with(".html") || lower_name.ends_with(".htm") {
+            return Err("unsupported attachment filename extension; only raster images are permitted");
+        }
+    }
+    Ok(detected)
+}
+
 /// `POST /api/v1/agents/{id}/attachments` — Save a pasted/dropped image to disk so both
 /// Chat previews and live AGY/Claude/Codex CLI agents can inspect it directly.
 /// When `{id}` lives on a federated peer machine (e.g. Homelab), forwards the upload directly
@@ -3018,7 +3044,7 @@ pub async fn upload_agent_attachment(
     Json(body): Json<UploadAttachmentBody>,
 ) -> ApiResult<Value> {
     let safe_agent = sanitize_path_segment(&id);
-    if safe_agent.is_empty() {
+    if safe_agent.is_empty() || safe_agent != id {
         return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
     }
 
@@ -3051,17 +3077,56 @@ pub async fn upload_agent_attachment(
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "image exceeds 20 MB limit"));
     }
 
-    let ext = ext_for_mime(&body.mime_type, body.filename.as_deref());
+    // Security (TRM-R8-L1): Validate raster image magic bytes & reject untrusted/mismatched payloads.
+    let ext = validate_raster_attachment(&bytes, &body.mime_type, body.filename.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let short_id = &crate::short_id::random_hex(12);
     let ts = chrono::Utc::now().timestamp();
     let filename = format!("img-{ts}-{short_id}.{ext}");
 
-    let agent_dir = uploads_root_dir(&state).join(&safe_agent);
+    let uploads_root = uploads_root_dir(&state);
+    let agent_dir = uploads_root.join(&safe_agent);
+
+    // Security (TRM-R8-L1): Reject symlinks on `uploads_root` / `agent_dir` before creating or writing.
+    for check_path in [&uploads_root, &agent_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "symlinks are not permitted in attachments directory",
+                ));
+            }
+        }
+    }
+
     tokio::fs::create_dir_all(&agent_dir)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}")))?;
 
-    let file_path = agent_dir.join(&filename);
+    for check_path in [&uploads_root, &agent_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "symlinks are not permitted in attachments directory",
+                ));
+            }
+        }
+    }
+    let canon_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("canonicalize uploads root: {e}")))?;
+    let canon_agent_dir = std::fs::canonicalize(&agent_dir)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("canonicalize agent uploads dir: {e}")))?;
+    if !canon_agent_dir.starts_with(&canon_root) {
+        return Err(err(StatusCode::FORBIDDEN, "attachment directory escaped uploads root"));
+    }
+
+    let file_path = canon_agent_dir.join(&filename);
+    if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+        if meta.file_type().is_symlink() {
+            return Err(err(StatusCode::FORBIDDEN, "symlinks are not permitted in attachments"));
+        }
+    }
     tokio::fs::write(&file_path, &bytes)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("write image: {e}")))?;
@@ -3348,7 +3413,7 @@ fn build_attachment_response(
             ),
             (
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=86400"),
+                HeaderValue::from_static("private, max-age=86400"),
             ),
         ],
         bytes,
@@ -5529,6 +5594,106 @@ mod apply_sessions_target_tests {
         assert_eq!(peer_resp["auth_mode"], "oidc");
         assert_eq!(peer_resp["auth_required"], true);
         assert_eq!(peer_resp["peer_auth_mode"], "oidc");
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_and_response_enforce_private_cache_raster_magic_and_symlink_guard() {
+        use base64::Engine;
+
+        // 1. Response uses `private, max-age=86400` (TRM-R8-L1)
+        let resp = build_attachment_response("image/png", "shot.png", b"\x89PNG\r\n\x1a\n1234".to_vec());
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=86400")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-attach-sec-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: tmp.join("creds"),
+                workspaces_dir: ws,
+                db_path: tmp.join("test.db"),
+                ..Default::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+
+        // 2. Reject HTML/SVG/non-raster bytes disguised as image/png
+        let html_b64 = base64::engine::general_purpose::STANDARD.encode(b"<script>alert(1)</script>");
+        let bad_bytes_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("evil.png".into()),
+                mime_type: "image/png".into(),
+                data_base64: html_b64,
+            }),
+        )
+        .await;
+        assert!(bad_bytes_res.is_err(), "non-raster HTML bytes must be rejected");
+
+        // 3. Reject MIME mismatch (JPEG bytes claiming image/png)
+        let jpg_b64 = base64::engine::general_purpose::STANDARD.encode(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]);
+        let mismatch_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("fake.png".into()),
+                mime_type: "image/png".into(),
+                data_base64: jpg_b64.clone(),
+            }),
+        )
+        .await;
+        assert!(mismatch_res.is_err(), "mismatched MIME vs magic bytes must be rejected");
+
+        // 4. Valid JPEG with matching MIME succeeds
+        let ok_res = upload_agent_attachment(
+            State(state.clone()),
+            Path("agt-1".into()),
+            Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+            Json(UploadAttachmentBody {
+                filename: Some("ok.jpg".into()),
+                mime_type: "image/jpeg".into(),
+                data_base64: jpg_b64.clone(),
+            }),
+        )
+        .await;
+        assert!(ok_res.is_ok(), "valid JPEG upload should succeed");
+
+        // 5. Reject symlinked agent_dir inside uploads root
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let uploads = uploads_root_dir(&state);
+            std::fs::create_dir_all(&uploads).unwrap();
+            let link_dir = uploads.join("agt-symlink");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            let sym_res = upload_agent_attachment(
+                State(state.clone()),
+                Path("agt-symlink".into()),
+                Query(LocalOnlyQuery { local_only: Some("true".into()) }),
+                Json(UploadAttachmentBody {
+                    filename: Some("ok.jpg".into()),
+                    mime_type: "image/jpeg".into(),
+                    data_base64: jpg_b64,
+                }),
+            )
+            .await;
+            assert!(sym_res.is_err(), "symlinked agent_dir must be rejected");
+            assert_eq!(sym_res.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
