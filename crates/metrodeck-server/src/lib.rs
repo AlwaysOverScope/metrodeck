@@ -60,6 +60,7 @@ pub mod storage_sync;
 
 // Multi-machine homelab fleet, compute catalog/kill switch, rotating infra leases, peer federation, and WSL/Windows interop
 pub mod compute;
+pub mod compute_cleanup;
 pub mod infra_leases;
 pub mod infra_registry;
 pub mod interop;

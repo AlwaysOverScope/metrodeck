@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -2278,7 +2278,7 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
             );
             emit_update_state_changed(&state);
             if req.auto_restart {
-                let _ = schedule_self_restart();
+                tokio::spawn(restart_when_compute_jobs_finish(state.clone()));
             }
         }
         Err(err) => {
@@ -3147,6 +3147,51 @@ fn strip_sensitive_restart_args(args: &[String]) -> (Vec<String>, Vec<(&'static 
     (clean, envs)
 }
 
+/// Longest a restart waits for running compute jobs: a job can run for an hour at most.
+const COMPUTE_DRAIN_MAX_WAIT: Duration = Duration::from_secs(3_660);
+
+/// Restart to activate an update, but only once the compute jobs this daemon is running are done:
+/// a restart in the middle of one ends it. New jobs are refused meanwhile, so the wait has an end.
+pub(crate) async fn restart_when_compute_jobs_finish(state: AppState) {
+    state.compute.begin_drain();
+    let started = Instant::now();
+    let mut last_reported = usize::MAX;
+    loop {
+        let running = state.compute.active_total();
+        if running == 0 {
+            break;
+        }
+        if started.elapsed() >= COMPUTE_DRAIN_MAX_WAIT {
+            push_job_log(format!(
+                "[restarting] {running} compute job(s) still running after an hour; restarting anyway"
+            ));
+            break;
+        }
+        if running != last_reported {
+            last_reported = running;
+            let msg = format!(
+                "Update installed. Restarting once {running} running compute job(s) finish."
+            );
+            push_job_log(format!("[waiting] {msg}"));
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.message = Some(msg);
+            }
+            emit_update_state_changed(&state);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    if let Err(e) = schedule_self_restart() {
+        state.compute.end_drain();
+        if let Ok(mut guard) = runtime_state().lock() {
+            guard.job.state = "failed".into();
+            guard.job.finished_at = Some(Utc::now());
+            guard.job.error = Some(e.clone());
+            guard.job.logs.push(format!("[failed] {e}"));
+        }
+        emit_update_state_changed(&state);
+    }
+}
+
 /// Spawn a detached replacement `metrodeck-daemon` with the same CLI args and exit cleanly so the new
 /// binary binds the same port immediately.
 pub fn schedule_self_restart() -> Result<(), String> {
@@ -3901,12 +3946,7 @@ pub async fn trigger_self_update_for_infra_target(
                 guard.job.restart_required = true;
             }
             emit_update_state_changed(state);
-            schedule_self_restart().map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": e })),
-                )
-            })?;
+            tokio::spawn(restart_when_compute_jobs_finish(state.clone()));
             return Ok(json!({
                 "ok": true,
                 "status": "restarting",

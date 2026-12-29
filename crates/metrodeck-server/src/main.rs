@@ -355,6 +355,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    // Restore persisted regular terminal sessions across daemon restarts/updates (reattaching to
+    // surviving detached `ae-term-*` tmux sessions on Unix or cleanly respawning with the same ID).
+    let _ = state.vm_terminals.restore_persisted_terminals(&state).await;
     // Repair sessions recorded against the `local-default` placeholder before it was possible to
     // resolve which Infra this machine is. Idempotent, and a no-op when that cannot be
     // determined unambiguously.
@@ -375,6 +378,9 @@ async fn main() -> anyhow::Result<()> {
         metrodeck_server::pty_migration::spawn_pty_migration_supervisor(state.clone());
         metrodeck_server::subagent_pool::spawn_subagent_pool_supervisor(state.clone());
     }
+    // Before taking requests: stop and clean up compute jobs a previous daemon left running
+    // (it restarted mid-job), and report them as interrupted.
+    metrodeck_server::compute_cleanup::recover_local_jobs_after_restart(&state);
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
@@ -486,6 +492,10 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(daemon_shutdown_signal())
         .await?;
     }
+
+    // Signal graceful shutdown to regular terminals BEFORE exit so detaching tmux clients never
+    // wipe persisted terminals from SQLite; detached `ae-term-*` tmux sessions stay alive.
+    state.vm_terminals.begin_shutdown();
 
     // Cleanly terminate all live ACP child process groups before exiting so a restarting daemon
     // never leaves an old ACP agent editing files concurrently with a resumed copy. Detached tmux
