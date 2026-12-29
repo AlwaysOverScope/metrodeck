@@ -95,6 +95,18 @@ pub async fn run_queue_drain_pass(state: &AppState) {
             .clear();
         return;
     }
+    // Fast path: when no agent has any runnable queued prompt in RAM, skip the periodic
+    // SQLite `list_agent_sessions()` scan completely.
+    if !crate::engine::has_any_runnable_queued_prompts() {
+        let mut counts = state
+            .queue_idle_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !counts.is_empty() {
+            counts.clear();
+        }
+        return;
+    }
     let Ok(sessions) = state.store.list_agent_sessions() else {
         return;
     };
