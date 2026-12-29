@@ -186,10 +186,17 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     } else if name.starts_with("utun") {
         // Security (NET-R7-H1): On macOS, arbitrary VPNs (OpenVPN, corporate Cisco/GlobalProtect,
         // iCloud Private Relay) create `utun*` interfaces. Never classify non-CGNAT `utun*`
-        // tunnels as Tailscale/NetBird/WireGuard merely because an app exists on disk; require
-        // CGNAT `100.64.0.0/10` or Tailscale ULA `fd7a:115c:a1e0::/48` PLUS active daemon
-        // socket/process corroboration.
-        if (cgnat || iface.has_tailscale_ula_v6) && installed.tailscale {
+        // tunnels as Tailscale/NetBird/WireGuard merely because an app exists on disk.
+        // Accept a `utun*` as Tailscale when:
+        //   1. Kernel `getifaddrs` shows BOTH a `100.64.0.0/10` CGNAT IPv4 AND Tailscale's
+        //      unique `fd7a:115c:a1e0::/48` IPv6 ULA on the exact same UP|RUNNING `utun*`
+        //      (self-corroborating even for Standalone System Extensions where `pgrep` may not
+        //      match or be permitted), OR
+        //   2. Either CGNAT or Tailscale ULA is present AND an active Tailscale daemon/extension
+        //      is corroborated via `installed.tailscale`.
+        if (cgnat && iface.has_tailscale_ula_v6)
+            || ((cgnat || iface.has_tailscale_ula_v6) && installed.tailscale)
+        {
             Some((MeshProduct::Tailscale, cgnat_net))
         } else if cgnat && installed.netbird {
             Some((MeshProduct::Netbird, cgnat_net))
@@ -220,10 +227,66 @@ const MACOS_TAILSCALE_PROCESSES: &[&str] = &[
     "IPNExtension",
 ];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_NETBIRD_PROCESSES: &[&str] = &[
+    "netbird",
+    "netbirdd",
+    "netbird-ui",
+    "io.netbird.client.network-extension",
+];
+
+/// Escapes POSIX ERE metacharacters for `pgrep -f` matching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_posix_ere(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(ch, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds `(flag, pattern)` for macOS `pgrep`.
+///
+/// Darwin's `kinfo_proc.kp_proc.p_comm` is truncated to `MAXCOMLEN - 1` (15 bytes), so
+/// `pgrep -x` can NEVER match long System/Network Extension binary names like
+/// `io.tailscale.ipn.macsys.network-extension` (41 bytes). Use `-x` for short exact names
+/// (`<= 15` bytes) and anchored `-f` for longer executable names.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_pgrep_flag_and_pattern(proc_name: &str) -> (&'static str, String) {
+    if proc_name.len() <= 15 {
+        ("-x", proc_name.to_string())
+    } else {
+        ("-f", format!("(^|/){}($| )", escape_posix_ere(proc_name)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pgrep_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/pgrep").is_file() {
+        "/usr/bin/pgrep"
+    } else {
+        "pgrep"
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn is_macos_daemon_running(proc_name: &str) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", proc_name])
+    let (flag, pattern) = macos_pgrep_flag_and_pattern(proc_name);
+    std::process::Command::new(macos_pgrep_bin())
+        .args([flag, &pattern])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_process_matching(pattern: &str) -> bool {
+    std::process::Command::new(macos_pgrep_bin())
+        .args(["-f", pattern])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -233,12 +296,19 @@ fn is_macos_daemon_running(proc_name: &str) -> bool {
 #[cfg(target_os = "macos")]
 fn installed_products() -> InstalledProducts {
     use std::path::Path;
-    // Security (NET-R7-H1): Require active daemon socket or running daemon process corroboration
-    // rather than merely checking whether `/Applications/*.app` exists on disk.
+    // Security (NET-R7-H1): Require active daemon socket or running daemon/extension process
+    // corroboration rather than merely checking whether `/Applications/*.app` exists on disk.
+    // Cover all macOS Tailscale distributions: Homebrew/OSS (`tailscaled`), Mac App Store
+    // (`io.tailscale.ipn.macos.network-extension` / `IPNExtension`), and Standalone `.dmg`/`.pkg`
+    // System Extension (`io.tailscale.ipn.macsys.network-extension`).
     let tailscale = Path::new("/var/run/tailscaled.socket").exists()
-        || MACOS_TAILSCALE_PROCESSES.iter().any(|p| is_macos_daemon_running(p));
-    let netbird =
-        Path::new("/var/run/netbird.sock").exists() || is_macos_daemon_running("netbird");
+        || Path::new("/var/run/tailscale/tailscaled.sock").exists()
+        || MACOS_TAILSCALE_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.tailscale\\.ipn");
+    let netbird = Path::new("/var/run/netbird.sock").exists()
+        || MACOS_NETBIRD_PROCESSES.iter().any(|p| is_macos_daemon_running(p))
+        || is_macos_process_matching("io\\.netbird\\.client")
+        || is_macos_process_matching("NetBird\\.app/Contents/MacOS");
     let zerotier = Path::new("/Library/Application Support/ZeroTier/One/zerotier-one.pid").exists()
         || is_macos_daemon_running("zerotier-one");
     let wireguard = std::fs::read_dir("/var/run/wireguard")
@@ -246,7 +316,9 @@ fn installed_products() -> InstalledProducts {
         .is_some_and(|rd| {
             rd.flatten()
                 .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sock"))
-        });
+        })
+        || is_macos_daemon_running("wireguard-go")
+        || is_macos_daemon_running("WireGuardNetworkExtension");
     InstalledProducts {
         tailscale,
         netbird,
@@ -389,9 +461,16 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
     let mut tunnels: Vec<MeshTunnel> =
         interfaces.iter().filter_map(|i| classify_interface(i, installed)).collect();
     // On Unix (Linux/macOS), `getifaddrs` already enumerates every active tunnel interface
-    // directly from the kernel in microseconds; only fall back to CLI probing if `getifaddrs`
-    // returned nothing (or on non-Unix platforms like Windows).
-    #[cfg(unix)]
+    // directly from the kernel in microseconds; fall back to CLI-verified probing only if
+    // `getifaddrs` returned nothing, on non-Unix platforms (Windows), or on macOS when an
+    // active CGNAT `utun*` exists but process corroboration missed the tunnel.
+    #[cfg(target_os = "macos")]
+    let need_cli = interfaces.is_empty()
+        || (tunnels.is_empty()
+            && interfaces
+                .iter()
+                .any(|i| i.up && i.name.to_ascii_lowercase().starts_with("utun") && in_cgnat(i.address)));
+    #[cfg(all(unix, not(target_os = "macos")))]
     let need_cli = interfaces.is_empty();
     #[cfg(not(unix))]
     let need_cli = true;
@@ -1083,6 +1162,14 @@ mod tests {
         assert_eq!(mac_nb.product, MeshProduct::Netbird);
         // Security (NET-R7-H1): arbitrary non-CGNAT utun VPN must NEVER be classified as WireGuard/Tailscale/NetBird
         assert!(classify_interface(&iface("utun6", [10, 8, 0, 2], 24), ALL).is_none());
+        // Uncorroborated CGNAT-only utun without Tailscale ULA must still return None when no daemon is running
+        assert!(classify_interface(&iface("utun8", [100, 101, 132, 27], 32), NONE).is_none());
+        // macOS Standalone Tailscale System Extension: CGNAT + Tailscale ULA (`fd7a:115c:a1e0::/48`)
+        // on the same UP utun* is self-corroborating even if process matching returns false.
+        let mut mac_ts_standalone = iface("utun9", [100, 101, 132, 27], 32);
+        mac_ts_standalone.has_tailscale_ula_v6 = true;
+        let ts_standalone = classify_interface(&mac_ts_standalone, NONE).unwrap();
+        assert_eq!(ts_standalone.product, MeshProduct::Tailscale);
         let mut mac_ts_ula = iface("utun7", [10, 8, 0, 2], 24);
         mac_ts_ula.has_tailscale_ula_v6 = true;
         let ts_ula = classify_interface(&mac_ts_ula, InstalledProducts { tailscale: true, ..NONE }).unwrap();
@@ -1101,6 +1188,16 @@ mod tests {
         ] {
             assert!(MACOS_TAILSCALE_PROCESSES.contains(&name), "{name} is not recognised");
         }
+        // Names > 15 chars MUST use `-f` (full argv) on macOS because Darwin `p_comm` truncates
+        // at 15 bytes (`MAXCOMLEN - 1`), making `pgrep -x` fail for System/Network Extensions.
+        assert_eq!(macos_pgrep_flag_and_pattern("tailscaled"), ("-x", "tailscaled".into()));
+        assert_eq!(macos_pgrep_flag_and_pattern("IPNExtension"), ("-x", "IPNExtension".into()));
+        let (flag, pat) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macsys.network-extension");
+        assert_eq!(flag, "-f");
+        assert_eq!(pat, r"(^|/)io\.tailscale\.ipn\.macsys\.network-extension($| )");
+        let (flag2, pat2) = macos_pgrep_flag_and_pattern("io.tailscale.ipn.macos.network-extension");
+        assert_eq!(flag2, "-f");
+        assert_eq!(pat2, r"(^|/)io\.tailscale\.ipn\.macos\.network-extension($| )");
     }
 
     #[cfg(target_os = "macos")]
