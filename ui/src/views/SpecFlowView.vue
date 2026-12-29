@@ -3044,7 +3044,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   @input="autoResizeAgentComposer"
                 />
                 <button
-                  v-if="selectedAgentBusy && agentComposer.trim()"
+                  v-if="!isRecalling && selectedAgentBusy && agentComposer.trim()"
                   type="button"
                   class="sf-btn-ghost sf-composer-now"
                   :class="{ 'sf-composer-now--armed': sfComposerCtrlCue.highlightSendNow }"

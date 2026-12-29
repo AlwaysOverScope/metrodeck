@@ -15683,6 +15683,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
                 <button
                   v-if="
+                    !isRecalling &&
                     isSessionActivelyWorking &&
                     activeSession.entityId &&
                     (promptText.trim() || pastedImages.length > 0)
