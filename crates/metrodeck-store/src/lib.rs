@@ -433,6 +433,55 @@ impl Store {
         Ok(events)
     }
 
+    /// The newest `limit` events of any of `event_types`, newest first, across every entity.
+    pub fn list_recent_events_by_types(
+        &self,
+        event_types: &[&str],
+        limit: usize,
+    ) -> StoreResult<Vec<ServerEvent>> {
+        if event_types.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 2000) as i64;
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_param = event_types.len() + 1;
+        let sql = format!(
+            "SELECT seq, event_id, event_type, entity_id, project_id, payload_json, created_at
+             FROM events
+             WHERE event_type IN ({placeholders})
+             ORDER BY seq DESC
+             LIMIT ?{limit_param}"
+        );
+        let conn = self.read_lock()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(event_types.len() + 1);
+        for et in event_types {
+            bound.push(et);
+        }
+        bound.push(&capped);
+        let rows = stmt.query_map(bound.as_slice(), |row| {
+            let payload_str: String = row.get(5)?;
+            let created_str: String = row.get(6)?;
+            Ok(ServerEvent {
+                seq: row.get(0)?,
+                event_id: row.get(1)?,
+                event_type: row.get(2)?,
+                entity_id: row.get(3)?,
+                project_id: row.get(4)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(Value::Null),
+                created_at: parse_dt(&created_str),
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
     /// Durable per-agent prompt queue persistence (survives daemon restarts & reconnects).
     pub fn list_agent_prompt_queue(&self, agent_id: &str) -> StoreResult<Vec<Value>> {
         let conn = self.read_lock()?;
