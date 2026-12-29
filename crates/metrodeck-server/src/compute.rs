@@ -104,11 +104,24 @@ impl EphemeralDirGuard {
 
 impl Drop for EphemeralDirGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.0 {
-            let _ = std::fs::remove_dir_all(p);
+        if let Some(p) = self.0.take() {
+            crate::compute_cleanup::remove_dir_in_background(p);
         }
     }
 }
+
+/// Drop guard that removes a job's "still running" marker once the job is over.
+struct RunningMarkerGuard {
+    compute_root: PathBuf,
+    job_id: String,
+}
+
+impl Drop for RunningMarkerGuard {
+    fn drop(&mut self) {
+        crate::compute_cleanup::remove_running_marker(&self.compute_root, &self.job_id);
+    }
+}
+
 
 struct ActiveJobEntry {
     infra_id: String,
@@ -135,6 +148,8 @@ pub struct ComputeManager {
     telemetry_history: Arc<Mutex<HashMap<String, VecDeque<TelemetryHistoryPoint>>>>,
     revoked_delegated_grants: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     delegated_grants_revoked_before: Arc<Mutex<Option<DateTime<Utc>>>>,
+    /// Set while the daemon waits to restart: no new job starts, running ones finish.
+    draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ComputeManager {
@@ -427,6 +442,27 @@ impl ComputeManager {
     fn unregister_active(&self, job_id: &str) {
         let mut guard = self.active.lock().unwrap();
         guard.remove(job_id);
+    }
+
+    /// Jobs running right now, on any machine this daemon started them on.
+    pub fn active_total(&self) -> usize {
+        self.active.lock().unwrap().len()
+    }
+
+    /// Stop accepting new jobs, ahead of a restart.
+    pub fn begin_drain(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Accept jobs again (the restart did not happen).
+    pub fn end_drain(&self) {
+        self.draining
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Immediately terminate all active compute jobs targeting `infra_id`.
@@ -3877,53 +3913,182 @@ fn escape_sbpl_string(raw: &str) -> String {
     out
 }
 
-/// Build a macOS Seatbelt (`sandbox-exec`) profile for `sandbox_dir` that preserves toolchain
-/// compatibility (`/opt/homebrew`, `/usr`, `/System`, `/Library/Developer`) while explicitly
-/// blocking reads and writes to sensitive owner directories (Desktop, Documents, Downloads,
-/// `.ssh`, `.aws`, `.gnupg`, `.kube`, `.config/gh`, Keychains, Cookies).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Home-relative folders a job must never read or write: the owner's documents and the places
+/// command-line tools keep sign-ins and keys.
+const SANDBOX_SECRET_HOME_DIRS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".password-store",
+    ".config/gh",
+    ".config/glab-cli",
+    ".config/gcloud",
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Mail",
+    "Library/Messages",
+];
+
+/// Home-relative files a job must never read or write, for the same reason.
+const SANDBOX_SECRET_HOME_FILES: &[&str] = &[
+    ".claude.json",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+];
+
+/// Home-relative folders macOS developer tools write caches into; a job may write there even
+/// though the rest of the owner's home is read-only to it.
+const SANDBOX_WRITABLE_HOME_DIRS: &[&str] = &["Library/Caches", "Library/Developer"];
+
+/// The daemon's own folders a job must not see: its database, credentials, agents' workspaces,
+/// and the compute area that holds every other job's folder. A folder that is (or holds) the
+/// owner's home or the whole disk is left out: hiding it would hide the job's toolchains too.
+pub(crate) fn sandbox_hidden_daemon_dirs(
+    state: &AppState,
+    real_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let candidates = [
+        state.config.db_path.parent().map(Path::to_path_buf),
+        Some(state.config.credentials_dir.clone()),
+        Some(state.config.workspaces_dir.clone()),
+        Some(local_compute_root_dir(state)),
+    ];
+    for dir in candidates.into_iter().flatten() {
+        if !dir.is_absolute() || dir.parent().is_none() {
+            continue;
+        }
+        if real_home.is_some_and(|h| h.starts_with(&dir)) {
+            continue;
+        }
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Build a macOS Seatbelt (`sandbox-exec`) profile for `sandbox_dir`. Everything stays readable
+/// for toolchains (`/opt/homebrew`, `/usr`, `/System`, `/Library/Developer`), except the owner's
+/// secrets and documents and the daemon's own folders (`hidden_dirs`), which other jobs' folders
+/// live in. The owner's home is read-only apart from developer caches, so a job cannot plant
+/// anything there (shell start-up files, launch agents). The job's own folder and cache volume
+/// are allowed last, and later rules win.
 pub(crate) fn build_macos_seatbelt_profile(
     sandbox_dir: &Path,
     cache_volume_dir: Option<&Path>,
     real_home: Option<&Path>,
+    hidden_dirs: &[PathBuf],
 ) -> String {
     let mut sbpl = String::from("(version 1)\n(allow default)\n");
+    let esc = |p: &Path| escape_sbpl_string(&p.to_string_lossy());
+    // Seatbelt matches the real path a program opens, so a rule written through a symlink
+    // (macOS's /var and /tmp are links into /private) would never match anything.
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real_home = real_home.map(real);
+    let real_home = real_home.as_deref();
+    let hidden_dirs: Vec<PathBuf> = hidden_dirs.iter().map(|d| real(d)).collect();
+    let sandbox_dir = real(sandbox_dir);
+    let sandbox_dir = sandbox_dir.as_path();
+    let cache_volume_dir = cache_volume_dir.map(real);
+    let cache_volume_dir = cache_volume_dir.as_deref();
     if let Some(home) = real_home {
-        let sensitive_rel = [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".kube",
-            ".config/gh",
-            ".config/glab-cli",
-            "Library/Keychains",
-            "Library/Cookies",
-            "Library/Mail",
-            "Library/Messages",
-        ];
-        for rel in sensitive_rel {
-            let target = home.join(rel);
-            let esc = escape_sbpl_string(&target.to_string_lossy());
+        sbpl.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", esc(home)));
+        for rel in SANDBOX_WRITABLE_HOME_DIRS {
             sbpl.push_str(&format!(
-                "(deny file-read* file-write* (subpath \"{esc}\"))\n"
+                "(allow file-write* (subpath \"{}\"))\n",
+                esc(&home.join(rel))
+            ));
+        }
+        for rel in SANDBOX_SECRET_HOME_DIRS {
+            sbpl.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))\n",
+                esc(&home.join(rel))
+            ));
+        }
+        for rel in SANDBOX_SECRET_HOME_FILES {
+            sbpl.push_str(&format!(
+                "(deny file-read* file-write* (literal \"{}\"))\n",
+                esc(&home.join(rel))
             ));
         }
     }
-    // Always re-allow the ephemeral workspace and optional cache volume (later rules win in SBPL).
-    let sbx_esc = escape_sbpl_string(&sandbox_dir.to_string_lossy());
+    for dir in &hidden_dirs {
+        sbpl.push_str(&format!(
+            "(deny file-read* file-write* (subpath \"{}\"))\n",
+            esc(dir)
+        ));
+    }
     sbpl.push_str(&format!(
-        "(allow file-read* file-write* (subpath \"{sbx_esc}\"))\n"
+        "(allow file-read* file-write* (subpath \"{}\"))\n",
+        esc(sandbox_dir)
     ));
     if let Some(cache) = cache_volume_dir {
-        let cache_esc = escape_sbpl_string(&cache.to_string_lossy());
         sbpl.push_str(&format!(
-            "(allow file-read* file-write* (subpath \"{cache_esc}\"))\n"
+            "(allow file-read* file-write* (subpath \"{}\"))\n",
+            esc(cache)
         ));
     }
     sbpl
+}
+
+/// `bwrap` arguments that hide what a Linux job must not see, given `--ro-bind / /` already:
+/// the daemon's own folders (holding other jobs' folders) and, when the owner's home stays
+/// visible because the sandbox lives inside it, their secrets. Must come before the job's own
+/// `--bind` mounts, which bwrap then re-creates inside the empty folders.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn bwrap_hide_args(
+    sandbox_dir: &Path,
+    real_home: Option<&Path>,
+    hidden_dirs: &[PathBuf],
+    exists: impl Fn(&Path) -> Option<bool>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let tmpfs = |args: &mut Vec<std::ffi::OsString>, p: &Path| {
+        args.push("--tmpfs".into());
+        args.push(p.as_os_str().to_os_string());
+    };
+    if let Some(home) = real_home {
+        if exists(home) == Some(true) {
+            if !sandbox_dir.starts_with(home) {
+                tmpfs(&mut args, home);
+            } else {
+                for rel in SANDBOX_SECRET_HOME_DIRS {
+                    let p = home.join(rel);
+                    if exists(&p) == Some(true) {
+                        tmpfs(&mut args, &p);
+                    }
+                }
+                for rel in SANDBOX_SECRET_HOME_FILES {
+                    let p = home.join(rel);
+                    if exists(&p) == Some(false) {
+                        args.push("--ro-bind".into());
+                        args.push("/dev/null".into());
+                        args.push(p.into_os_string());
+                    }
+                }
+            }
+        }
+    }
+    for dir in hidden_dirs {
+        if exists(dir) == Some(true) {
+            tmpfs(&mut args, dir);
+        }
+    }
+    args
 }
 
 async fn export_project_git_patch(ws_dir: &Path) -> Result<String, String> {
@@ -4025,6 +4190,8 @@ pub(crate) struct SandboxResourceLimits {
     pub max_memory_mb: u64,
     pub max_disk_mb: u64,
     pub sandbox_dir: PathBuf,
+    /// The job these limits belong to; after the job ends, anything it left running is stopped.
+    pub job_id: String,
 }
 
 /// Parse `ps` cumulative CPU time strings (`SS`, `MM:SS`, `MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`)
@@ -4185,6 +4352,19 @@ struct ExecOutcome {
     error: Option<String>,
 }
 
+async fn join_output_reader(task: Option<tokio::task::JoinHandle<String>>) -> String {
+    let Some(mut task) = task else {
+        return String::new();
+    };
+    match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
+        Ok(out) => out.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
 async fn spawn_and_watch_command(
     mut cmd: Command,
     timeout: Duration,
@@ -4227,6 +4407,10 @@ async fn spawn_and_watch_command(
     }
 
     let pid = child.id();
+    let spawned_at = std::time::SystemTime::now();
+    let leftover_sweep = sandbox_limits
+        .as_ref()
+        .map(|l| (l.job_id.clone(), l.sandbox_dir.clone()));
     let stdout_task = child
         .stdout
         .take()
@@ -4383,14 +4567,27 @@ async fn spawn_and_watch_command(
         signal_process_group(pgid, libc::SIGCONT);
     }
 
-    let stdout = match stdout_task {
-        Some(t) => t.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    let stderr = match stderr_task {
-        Some(t) => t.await.unwrap_or_default(),
-        None => String::new(),
-    };
+    // A sandbox job is over when its command is: stop whatever it started in the background,
+    // in its process group or not, so nothing keeps running (or keeps its output pipes open).
+    if let Some((job_id, sandbox_dir)) = leftover_sweep {
+        #[cfg(unix)]
+        if let Some(pgid) = pid {
+            signal_process_group(pgid, libc::SIGKILL);
+        }
+        let swept = tokio::task::spawn_blocking(move || {
+            crate::compute_cleanup::kill_job_processes(&job_id, &sandbox_dir, spawned_at)
+        })
+        .await
+        .unwrap_or(0);
+        if swept > 0 {
+            tracing::info!(swept, "stopped programs a compute job left running");
+        }
+    }
+
+    // Output readers end when every writer is gone. A program that escaped the sweep can hold
+    // a pipe open forever, so give up on more output after a short wait instead of hanging.
+    let stdout = join_output_reader(stdout_task).await;
+    let stderr = join_output_reader(stderr_task).await;
 
     ExecOutcome {
         status,
@@ -4566,6 +4763,15 @@ async fn start_compute_job_inner(
                 ));
             }
         }
+    }
+
+    if state.compute.is_draining() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this machine's MetroDeck daemon is about to restart for an update and is letting \
+             running jobs finish first; try again in a few minutes"
+                .into(),
+        ));
     }
 
     let active_count = state.compute.active_count_for_infra(&infra_id);
@@ -5221,7 +5427,7 @@ fn copy_sandbox_artifacts_safely(
 /// Security (SRV-R6-L2): Derive a daemon-owned `0700` root directory under the daemon's data
 /// directory (instead of world-writable `/tmp/mdt-compute*`) for local compute sandboxes and
 /// container `--env-file` directories.
-fn local_compute_root_dir(state: &AppState) -> PathBuf {
+pub(crate) fn local_compute_root_dir(state: &AppState) -> PathBuf {
     let base = state
         .config
         .db_path
@@ -5314,6 +5520,22 @@ async fn run_local_compute_job(
         );
     }
     let _cleanup = EphemeralDirGuard::new(sandbox_dir.clone());
+    // Written down so a daemon that restarts mid-job can stop what the job left running, clean
+    // up, and answer for the job instead of forgetting it. Declared after `_cleanup`, so it is
+    // dropped first: the marker goes, then the folder.
+    crate::compute_cleanup::write_running_marker(
+        &compute_root,
+        &crate::compute_cleanup::RunningJobMarker {
+            job_id: job_id.to_string(),
+            sandbox_dir: sandbox_dir.clone(),
+            started_at: Utc::now(),
+            record: state.compute.get_job(job_id),
+        },
+    );
+    let _marker = RunningMarkerGuard {
+        compute_root: compute_root.clone(),
+        job_id: job_id.to_string(),
+    };
 
     // Optional persistent named cache volume scoped under the daemon's 0700 compute root
     let cache_volume_dir = if let Some(ref vol_name) = req.cache_volume {
@@ -5602,6 +5824,7 @@ async fn run_local_compute_job(
                     &sandbox_dir,
                     cache_volume_dir.as_deref(),
                     real_home.as_deref(),
+                    &sandbox_hidden_daemon_dirs(state, real_home.as_deref()),
                 );
                 let sbpl_parent = compute_root.join("seatbelt");
                 let _ = ensure_private_dir_0700(&sbpl_parent);
@@ -5633,13 +5856,15 @@ async fn run_local_compute_job(
                 used_bwrap = true;
                 let mut c = Command::new("bwrap");
                 c.args(["--die-with-parent", "--ro-bind", "/", "/"]);
-                // Hide the daemon OS user's personal home directory behind an empty tmpfs when
-                // it does not enclose our sandbox_dir; then explicitly bind sandbox_dir & cache rw.
-                if let Some(ref home) = real_home {
-                    if home.is_dir() && !sandbox_dir.starts_with(home) {
-                        c.arg("--tmpfs").arg(home);
-                    }
-                }
+                // Hide the owner's home (or only their secrets, when the sandbox lives inside it)
+                // and the daemon's own folders behind empty tmpfs mounts; then bind sandbox_dir and
+                // the cache volume back in, read-write.
+                c.args(bwrap_hide_args(
+                    &sandbox_dir,
+                    real_home.as_deref(),
+                    &sandbox_hidden_daemon_dirs(state, real_home.as_deref()),
+                    |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
+                ));
                 c.args(["--dev", "/dev", "--proc", "/proc"]);
                 c.arg("--bind").arg(&sandbox_dir).arg(&sandbox_dir);
                 if let Some(ref vol_dir) = cache_volume_dir {
@@ -5745,6 +5970,7 @@ async fn run_local_compute_job(
             }
             cmd.env("HOME", &sandbox_dir);
             cmd.env("TMPDIR", &sandbox_dir);
+            cmd.env(crate::compute_cleanup::JOB_ENV_TAG, job_id);
             cmd.env("TERM", "dumb");
             cmd.env("METRODECK_MAX_DISK_MB", effective_disk_mb.to_string());
             cmd.env("METRODECK_JOB_PRIORITY", req.priority.as_str());
@@ -5808,6 +6034,7 @@ async fn run_local_compute_job(
                     max_memory_mb: effective_memory_mb,
                     max_disk_mb: effective_disk_mb,
                     sandbox_dir: sandbox_dir.clone(),
+                    job_id: job_id.to_string(),
                 }),
             )
             .await;
@@ -6442,18 +6669,25 @@ pub async fn api_cancel_compute_job(
 }
 
 /// `GET /api/v1/compute/audit` — Recent compute security & execution audit events.
+pub(crate) const COMPUTE_AUDIT_EVENT_TYPES: &[&str] = &[
+    "compute.access_granted",
+    "compute.container_engine_changed",
+    "compute.delegated_grant_revoked",
+    "compute.denied",
+    "compute.job_finished",
+    "compute.job_started",
+    "compute.kill_switch",
+    "compute.policy_updated",
+];
+
 pub async fn api_compute_audit(State(state): State<AppState>) -> Json<Value> {
-    let events = state
+    // Newest first, read straight from the compute event types: the events table holds every
+    // event the daemon ever wrote, so reading its oldest rows and filtering left this empty.
+    let compute_events = state
         .store
-        .list_events_after(0, 500)
-        .map(|(ev, _, _)| ev)
+        .list_recent_events_by_types(COMPUTE_AUDIT_EVENT_TYPES, 100)
         .unwrap_or_default();
-    let compute_events: Vec<_> = events
-        .into_iter()
-        .filter(|e| e.event_type.starts_with("compute."))
-        .rev()
-        .take(100)
-        .collect();
+
     Json(json!({
         "ok": true,
         "audit": compute_events,
@@ -8168,6 +8402,120 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_finished_local_job_leaves_no_programs_files_or_markers_behind() {
+        let data = std::env::temp_dir().join(format!("mdt-job-leaks-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&data).unwrap();
+        let config = crate::state::AppConfig {
+            db_path: data.join("metrodeck.db"),
+            credentials_dir: data.join("credentials"),
+            workspaces_dir: data.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        std::fs::write(&config.db_path, b"daemon database").unwrap();
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(config, store);
+        let root = local_compute_root_dir(&state);
+        let sibling = root.join("jobs").join("cjob_someone_else");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("secret.txt"), b"another job's output").unwrap();
+
+        let db = data.join("metrodeck.db");
+        let command = format!(
+            "mkdir -p ro/inner && touch ro/inner/f && chmod 500 ro/inner ro; \
+             (sleep 300 &); nohup sleep 301 >/dev/null 2>&1 & \
+             if cat '{db}' >/dev/null 2>&1; then echo db=visible; else echo db=hidden; fi; \
+             if cat '{sib}' >/dev/null 2>&1; then echo sibling=visible; else echo sibling=hidden; fi; \
+             echo tag=$METRODECK_COMPUTE_JOB",
+            db = db.display(),
+            sib = sibling.join("secret.txt").display(),
+        );
+        let job = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "local-pc".into(),
+                command,
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: None,
+                workspace_patch: None,
+                wait: true,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+            },
+            true,
+        )
+        .await
+        .expect("operator job starts");
+        assert_eq!(job.status, ComputeJobStatus::Succeeded, "{job:?}");
+        assert!(
+            job.stdout_tail.contains(&format!("tag={}", job.job_id)),
+            "{}",
+            job.stdout_tail
+        );
+        let os_sandboxed = job
+            .isolation_details
+            .as_ref()
+            .map(|d| serde_json::to_string(d).unwrap_or_default())
+            .is_some_and(|d| {
+                d.contains("seatbelt") || d.contains("bwrap") || d.contains("bubblewrap")
+            });
+        if os_sandboxed {
+            assert!(job.stdout_tail.contains("db=hidden"), "{}", job.stdout_tail);
+            assert!(
+                job.stdout_tail.contains("sibling=hidden"),
+                "{}",
+                job.stdout_tail
+            );
+        }
+
+        let job_dir = root.join("jobs").join(&job.job_id);
+        for _ in 0..100 {
+            if !job_dir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !job_dir.exists(),
+            "the job folder, read-only parts included, is removed"
+        );
+        assert!(
+            !root
+                .join("running")
+                .join(format!("{}.json", job.job_id))
+                .exists()
+        );
+        assert!(
+            !root
+                .join("seatbelt")
+                .join(format!("{}.sb", job.job_id))
+                .exists()
+        );
+        let started = std::time::SystemTime::now() - Duration::from_secs(120);
+        assert!(
+            crate::compute_cleanup::find_job_processes(&job.job_id, &job_dir, started).is_empty(),
+            "background programs the job started are stopped"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[tokio::test]
     async fn container_isolation_enforced_when_docker_available_even_without_default_image() {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
@@ -8592,12 +8940,136 @@ mod tests {
     }
 
     #[test]
+    fn a_job_cannot_see_the_daemons_folders_other_jobs_or_the_owners_secrets() {
+        let data = Path::new("/Users/devuser/.local/share/metrodeck");
+        let job = data.join("compute-sandboxes/jobs/cjob_1");
+        let sbpl = build_macos_seatbelt_profile(
+            &job,
+            None,
+            Some(Path::new("/Users/devuser")),
+            &[data.to_path_buf()],
+        );
+        let pos = |needle: &str| {
+            sbpl.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in:\n{sbpl}"))
+        };
+        let hide_data = pos(
+            "(deny file-read* file-write* (subpath \"/Users/devuser/.local/share/metrodeck\"))",
+        );
+        let allow_job = pos(
+            "(allow file-read* file-write* (subpath \"/Users/devuser/.local/share/metrodeck/compute-sandboxes/jobs/cjob_1\"))",
+        );
+        assert!(
+            hide_data < allow_job,
+            "the job's own folder must be re-allowed after the data folder is hidden"
+        );
+        let home_read_only = pos("(deny file-write* (subpath \"/Users/devuser\"))");
+        assert!(
+            home_read_only < pos("(allow file-write* (subpath \"/Users/devuser/Library/Caches\"))")
+        );
+        pos("(deny file-read* file-write* (subpath \"/Users/devuser/.claude\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.claude.json\"))");
+
+        // Linux: the data folder becomes an empty tmpfs (the job's folder is bound back in after),
+        // and with the sandbox inside home, only the secrets that exist are covered.
+        let home = Path::new("/home/devuser");
+        let ldata = home.join(".local/share/metrodeck");
+        let ljob = ldata.join("compute-sandboxes/jobs/cjob_1");
+        let present = |p: &Path| -> Option<bool> {
+            match p.to_str()? {
+                "/home/devuser" | "/home/devuser/.ssh" | "/home/devuser/.local/share/metrodeck" => {
+                    Some(true)
+                }
+                "/home/devuser/.netrc" => Some(false),
+                _ => None,
+            }
+        };
+        let args: Vec<String> = bwrap_hide_args(&ljob, Some(home), &[ldata.clone()], present)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--tmpfs",
+                "/home/devuser/.ssh",
+                "--ro-bind",
+                "/dev/null",
+                "/home/devuser/.netrc",
+                "--tmpfs",
+                "/home/devuser/.local/share/metrodeck",
+            ]
+        );
+        // A sandbox outside home hides all of home.
+        let outside = bwrap_hide_args(Path::new("/srv/jobs/cjob_1"), Some(home), &[], present);
+        assert_eq!(
+            outside,
+            vec![std::ffi::OsString::from("--tmpfs"), "/home/devuser".into()]
+        );
+
+        // The daemon's folders are hidden, but never home itself or the whole disk.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(
+            crate::state::AppConfig {
+                db_path: PathBuf::from("/home/devuser/.local/share/metrodeck/metrodeck.db"),
+                credentials_dir: PathBuf::from("/home/devuser"),
+                workspaces_dir: PathBuf::from("/"),
+                ..crate::state::AppConfig::default()
+            },
+            store,
+        );
+        let hidden = sandbox_hidden_daemon_dirs(&state, Some(home));
+        assert!(hidden.contains(&PathBuf::from("/home/devuser/.local/share/metrodeck")));
+        assert!(!hidden.contains(&PathBuf::from("/home/devuser")));
+        assert!(!hidden.contains(&PathBuf::from("/")));
+    }
+
+    #[tokio::test]
+    async fn the_audit_shows_the_newest_compute_events_however_many_other_events_there_are() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+        let _ = state.store.append_event(
+            "compute.job_started",
+            None,
+            None,
+            json!({"job_id": "cjob_old"}),
+        );
+        for i in 0..600 {
+            let _ = state
+                .store
+                .append_event("entity.status_changed", None, None, json!({"i": i}));
+        }
+        let _ = state.store.append_event(
+            "compute.job_finished",
+            None,
+            None,
+            json!({"job_id": "cjob_new"}),
+        );
+        let Json(body) = api_compute_audit(State(state)).await;
+        let audit = body["audit"].as_array().unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0]["payload"]["job_id"], "cjob_new", "newest first");
+        assert_eq!(audit[1]["payload"]["job_id"], "cjob_old");
+    }
+
+    #[test]
+    fn a_draining_machine_refuses_new_jobs_until_it_accepts_again() {
+        let m = ComputeManager::new();
+        assert!(!m.is_draining());
+        m.begin_drain();
+        assert!(m.is_draining());
+        m.end_drain();
+        assert!(!m.is_draining());
+    }
+
+    #[test]
     fn seatbelt_profile_windows_paths_and_tar_traversal_guards() {
         // 1. Seatbelt profile blocks sensitive user dirs while re-allowing sandbox + cache dirs
         let sbpl = build_macos_seatbelt_profile(
             Path::new("/Users/alice/Library/Application Support/metrodeck/compute-sandboxes/jobs/cjob_1"),
             Some(Path::new("/Users/alice/Library/Application Support/metrodeck/compute-sandboxes/volumes/p/c")),
             Some(Path::new("/Users/alice")),
+            &[PathBuf::from("/Users/alice/Library/Application Support/metrodeck")],
         );
         assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alice/.ssh\"))"));
         assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alice/Documents\"))"));
@@ -8706,6 +9178,7 @@ mod tests {
                 max_memory_mb: 32,
                 max_disk_mb: 1024,
                 sandbox_dir: tmp.clone(),
+                job_id: "cjob_mem".into(),
             }),
         )
         .await;
