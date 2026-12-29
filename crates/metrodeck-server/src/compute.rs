@@ -14,9 +14,10 @@
 //! 4. Direct SSH elevation can never be satisfied by a generic `"*"` wildcard rule and requires
 //!    explicit host opt-in (`allow_direct_ssh == true`) plus explicit operator approval with TTL.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,14 +28,15 @@ use base64::{engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD},
 use chrono::{DateTime, Utc};
 use metrodeck_policy::{EvalContext, PolicyProver};
 use metrodeck_protocol::{
-    ComputeAccessTier, ComputeCapabilities, ComputeCatalogEntry, ComputeCatalogResponse,
-    ComputeDelegatedGrant, ComputeExecRequest, ComputeHostPolicy, ComputeIsolationDetails,
-    ComputeIsolationMode, ComputeJobPriority, ComputeJobRecord, ComputeJobStatus,
-    ComputeLimitsEnforcement, ComputeTelemetry, ComputeWorkspaceSyncMode, ContainerEngineAction,
-    ContainerEngineRequest, ContainerEngineResponse, HealthState, HostComputeMode, InfraAuthMode,
-    KillSwitchRequest, KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec,
-    OwnerActivityRequest, PermissionRule, PolicyDecision, PolicyEffect, TelemetryHistoryPoint,
-    UpdateComputePolicyRequest, WorkspaceSyncManifest,
+    ClearComputeCacheRequest, ComputeAccessTier, ComputeCacheEntry, ComputeCapabilities,
+    ComputeCatalogEntry, ComputeCatalogResponse, ComputeDelegatedGrant, ComputeExecRequest,
+    ComputeHostPolicy, ComputeIsolationDetails, ComputeIsolationMode, ComputeJobPriority,
+    ComputeJobRecord, ComputeJobStatus, ComputeLimitsEnforcement, ComputeTelemetry,
+    ComputeWorkspaceSyncMode, ContainerEngineAction, ContainerEngineRequest,
+    ContainerEngineResponse, HealthState, HostComputeMode, InfraAuthMode, KillSwitchRequest,
+    KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec, OwnerActivityRequest, PermissionRule,
+    PolicyDecision, PolicyEffect, TelemetryHistoryPoint, UpdateComputePolicyRequest,
+    WorkspaceSyncManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,18 +54,21 @@ use crate::infra_registry::{
 };
 use crate::state::AppState;
 
-const MAX_RETAINED_JOBS: usize = 250;
+const MAX_RETAINED_JOBS: usize = 500;
+const MAX_PERSISTED_JOBS: usize = 60;
+const MAX_PERSISTED_TAIL_BYTES: usize = 128 * 1024;
 const MAX_TELEMETRY_HISTORY_POINTS: usize = 60;
 const MAX_TELEMETRY_TRACKED_MACHINES: usize = 128;
 const MIN_TELEMETRY_SAMPLE_GAP_SECS: i64 = 3;
 const REMOTE_CAPS_CACHE_TTL_SECS: i64 = 60;
-const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_WORKSPACE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WORKSPACE_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WORKSPACE_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_WORKSPACE_UNPACK_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARTIFACT_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_SYNC_MANIFEST_FILES: usize = 200;
 const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
 const DEFAULT_JOB_MEMORY_MB: u64 = 16_384;
@@ -73,6 +78,7 @@ const MAX_DELEGATED_PROOF_WINDOW_SECS: i64 = 300;
 const MAX_DELEGATED_GRANT_REPLAY_CACHE: usize = 4096;
 const DELEGATED_GRANT_HMAC_DOMAIN: &str = "metrodeck-compute-delegated-grant-v2:";
 const COMPUTE_REVOKED_GRANTS_SETTING_KEY: &str = "compute_revoked_delegated_grants";
+const COMPUTE_RECENT_JOBS_SETTING_KEY: &str = "compute_recent_jobs";
 
 /// Drop guard that securely deletes an ephemeral `0600` SSH key file once a brokered command ends.
 struct EphemeralFileGuard(Option<PathBuf>);
@@ -145,6 +151,9 @@ struct PersistedRevokedDelegatedGrants {
 pub struct ComputeManager {
     active: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
     jobs: Arc<Mutex<VecDeque<ComputeJobRecord>>>,
+    fetched_jobs: Arc<Mutex<HashSet<String>>>,
+    persisted_jobs_loaded: Arc<AtomicBool>,
+    preferred_container_runtime: Arc<Mutex<Option<String>>>,
     local_caps_cache: Arc<Mutex<Option<(DateTime<Utc>, ComputeCapabilities)>>>,
     remote_caps_cache: Arc<Mutex<HashMap<String, (DateTime<Utc>, ComputeCapabilities)>>>,
     telemetry_history: Arc<Mutex<HashMap<String, VecDeque<TelemetryHistoryPoint>>>>,
@@ -494,6 +503,100 @@ impl ComputeManager {
         guard.iter().find(|j| j.job_id == job_id).cloned()
     }
 
+    /// Look up a compute job in memory or lazily hydrated from durable SQLite storage,
+    /// marking terminal jobs as fetched so eviction prefers already-fetched records.
+    pub fn get_job_and_mark_fetched(
+        &self,
+        state: &AppState,
+        job_id: &str,
+    ) -> Option<ComputeJobRecord> {
+        self.ensure_persisted_jobs_loaded(state);
+        let found = self.get_job(job_id);
+        if let Some(ref rec) = found {
+            if !matches!(
+                rec.status,
+                ComputeJobStatus::Queued | ComputeJobStatus::Syncing | ComputeJobStatus::Running
+            ) {
+                let mut f = self
+                    .fetched_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                f.insert(job_id.to_string());
+            }
+        }
+        found
+    }
+
+    pub fn list_jobs_hydrated(
+        &self,
+        state: &AppState,
+        infra_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Vec<ComputeJobRecord> {
+        self.ensure_persisted_jobs_loaded(state);
+        self.list_jobs(infra_id, project_id)
+    }
+
+    fn ensure_persisted_jobs_loaded(&self, state: &AppState) {
+        if self.persisted_jobs_loaded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(Some(saved)) = state
+            .store
+            .get_system_setting::<Vec<ComputeJobRecord>>(COMPUTE_RECENT_JOBS_SETTING_KEY)
+        {
+            let mut guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let existing: HashSet<String> = guard.iter().map(|j| j.job_id.clone()).collect();
+            for rec in saved {
+                if !existing.contains(&rec.job_id) && guard.len() < MAX_RETAINED_JOBS {
+                    guard.push_back(rec);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn persist_recent_jobs_to_store(&self, state: &AppState) {
+        let snapshot: Vec<ComputeJobRecord> = {
+            let guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|j| {
+                    !matches!(
+                        j.status,
+                        ComputeJobStatus::Queued
+                            | ComputeJobStatus::Syncing
+                            | ComputeJobStatus::Running
+                    )
+                })
+                .take(MAX_PERSISTED_JOBS)
+                .map(|j| {
+                    let mut c = j.clone();
+                    c.artifacts_archive_b64 = None;
+                    if c.stdout_tail.len() > MAX_PERSISTED_TAIL_BYTES {
+                        let start = c.stdout_tail.len() - MAX_PERSISTED_TAIL_BYTES;
+                        let mut cut = start;
+                        while cut < c.stdout_tail.len() && !c.stdout_tail.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        c.stdout_tail = c.stdout_tail[cut..].to_string();
+                    }
+                    if c.stderr_tail.len() > MAX_PERSISTED_TAIL_BYTES {
+                        let start = c.stderr_tail.len() - MAX_PERSISTED_TAIL_BYTES;
+                        let mut cut = start;
+                        while cut < c.stderr_tail.len() && !c.stderr_tail.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        c.stderr_tail = c.stderr_tail[cut..].to_string();
+                    }
+                    c
+                })
+                .collect()
+        };
+        let _ = state
+            .store
+            .set_system_setting(COMPUTE_RECENT_JOBS_SETTING_KEY, &snapshot);
+    }
+
     pub fn active_count_for_infra(&self, infra_id: &str) -> u32 {
         let guard = self.active.lock().unwrap();
         guard.values().filter(|e| e.infra_id == infra_id).count() as u32
@@ -502,8 +605,37 @@ impl ComputeManager {
     pub(crate) fn insert_job(&self, record: ComputeJobRecord) {
         let mut guard = self.jobs.lock().unwrap();
         guard.push_front(record);
-        while guard.len() > MAX_RETAINED_JOBS {
-            guard.pop_back();
+        if guard.len() > MAX_RETAINED_JOBS {
+            let fetched = self
+                .fetched_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while guard.len() > MAX_RETAINED_JOBS {
+                // Prefer evicting the oldest already-fetched terminal job so unfetched results
+                // (status, full output, exit code) are never evicted prematurely.
+                if let Some(idx) = guard.iter().rposition(|j| {
+                    fetched.contains(&j.job_id)
+                        && !matches!(
+                            j.status,
+                            ComputeJobStatus::Queued
+                                | ComputeJobStatus::Syncing
+                                | ComputeJobStatus::Running
+                        )
+                }) {
+                    guard.remove(idx);
+                } else if let Some(idx) = guard.iter().rposition(|j| {
+                    !matches!(
+                        j.status,
+                        ComputeJobStatus::Queued
+                            | ComputeJobStatus::Syncing
+                            | ComputeJobStatus::Running
+                    )
+                }) {
+                    guard.remove(idx);
+                } else {
+                    guard.pop_back();
+                }
+            }
         }
     }
 
@@ -612,6 +744,27 @@ impl ComputeManager {
         Ok(true)
     }
 
+    /// Sync the owner-configured preferred container runtime (`auto`, `docker_desktop`, `wsl_docker`,
+    /// `podman`, `colima`, or `wsl-docker:<distro>`) and invalidate cached capabilities if it changed.
+    pub fn sync_preferred_container_runtime(&self, pref: Option<&str>) {
+        let normalized = pref.and_then(validate_preferred_container_runtime);
+        let changed = {
+            let mut guard = self
+                .preferred_container_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard != normalized {
+                *guard = normalized;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate_local_capabilities_cache();
+        }
+    }
+
     /// Probe local hardware, OS, arch, and installed build toolchains (cached for 60s, or 15s
     /// when a container CLI is installed without a running engine so engine startup is noticed fast).
     pub fn probe_local_capabilities(&self) -> ComputeCapabilities {
@@ -629,7 +782,12 @@ impl ComputeManager {
             }
         }
 
-        let caps = detect_local_capabilities_fresh();
+        let pref = self
+            .preferred_container_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let caps = detect_local_capabilities_fresh_with_preference(pref.as_deref());
         {
             let mut guard = self.local_caps_cache.lock().unwrap();
             *guard = Some((Utc::now(), caps.clone()));
@@ -2462,17 +2620,121 @@ fn probe_wsl_container_engine() -> (bool, Option<String>, Option<String>, Option
     (false, None, None, None)
 }
 
+/// Validate owner-selected `preferred_container_runtime` policy field.
+/// Returns `None` for `"auto"` / empty / invalid values, or a normalized runtime selector.
+pub(crate) fn validate_preferred_container_runtime(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "docker_desktop" | "docker" | "wsl_docker" | "podman" | "colima" => Some(lower),
+        _ => {
+            // Allow explicit WSL distro pin: `wsl-docker:<distro>` or `wsl-docker-root:<distro>`
+            if let Some(distro) = trimmed
+                .strip_prefix("wsl-docker:")
+                .or_else(|| trimmed.strip_prefix("wsl-docker-root:"))
+            {
+                let d = distro.trim();
+                if !d.is_empty()
+                    && d.len() <= 64
+                    && d.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                {
+                    return Some(trimmed.to_string());
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Probe whether a container engine (`docker` or `podman`) is actually reachable/running,
 /// distinguishing between "CLI installed on PATH" vs "engine daemon answering info".
 /// Also discovers MetroDeck's dedicated Colima socket (`~/.colima/metrodeck/docker.sock`) on macOS
-/// and WSL 2 Docker/Podman engines on Windows when no native host engine is answering.
-fn probe_container_engine() -> (bool, Option<String>, Option<String>, Option<String>) {
+/// and WSL 2 Docker/Podman engines on Windows when no native host engine is answering, while
+/// honoring an optional owner-configured `preferred_container_runtime`.
+fn probe_container_engine_with_preference(
+    preferred: Option<&str>,
+) -> (bool, Option<String>, Option<String>, Option<String>) {
+    let pref = preferred.and_then(validate_preferred_container_runtime);
     let docker_bin = resolve_host_binary("docker");
     let podman_bin = resolve_host_binary("podman");
     let has_docker_cli = docker_bin.is_some();
     let has_podman_cli = podman_bin.is_some();
     let cli_installed = has_docker_cli || has_podman_cli;
     let probe_timeout = Duration::from_millis(2500);
+
+    // Owner explicitly pinned WSL 2 Docker (never probe Docker Desktop's Windows pipe first).
+    if let Some(ref p) = pref {
+        if p == "wsl_docker" || p.starts_with("wsl-docker:") || p.starts_with("wsl-docker-root:") {
+            #[cfg(target_os = "windows")]
+            {
+                let (wsl_cli, wsl_rt, wsl_docker_host, wsl_note) = probe_wsl_container_engine();
+                if let Some(rt) = wsl_rt {
+                    return (true, Some(rt), wsl_docker_host, None);
+                }
+                return (
+                    wsl_cli || cli_installed,
+                    None,
+                    None,
+                    wsl_note.or_else(|| {
+                        Some("Preferred container runtime is set to WSL 2 Docker, but no running Docker daemon was found inside WSL 2".into())
+                    }),
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                // On Linux/macOS fall through to normal native probing.
+            }
+        } else if p == "podman" {
+            if let Some(ref bin) = podman_bin {
+                if run_short_probe_command_env(
+                    bin,
+                    &["info", "--format", "{{.Version.Version}}"],
+                    &[],
+                    probe_timeout,
+                ) {
+                    return (true, Some("podman".into()), None, None);
+                }
+                return (
+                    true,
+                    None,
+                    None,
+                    Some("Preferred container runtime 'podman' is installed, but the Podman engine is not answering".into()),
+                );
+            }
+            return (
+                cli_installed,
+                None,
+                None,
+                Some("Preferred container runtime 'podman' was not found on PATH".into()),
+            );
+        } else if p == "colima" {
+            if let Some(ref bin) = docker_bin {
+                for sock_uri in candidate_managed_docker_sockets() {
+                    if sock_uri.contains("colima")
+                        && run_short_probe_command_env(
+                            bin,
+                            &["info", "--format", "{{.ServerVersion}}"],
+                            &[("DOCKER_HOST", sock_uri.as_str())],
+                            probe_timeout,
+                        )
+                    {
+                        return (true, Some("docker".into()), Some(sock_uri), None);
+                    }
+                }
+                return (
+                    true,
+                    None,
+                    None,
+                    Some("Preferred container runtime 'colima' is not running (call operator_fleet_container_engine(action='setup') to start Colima)".into()),
+                );
+            }
+        }
+    }
+
     if let Some(ref bin) = docker_bin {
         if run_short_probe_command_env(
             bin,
@@ -2493,6 +2755,14 @@ fn probe_container_engine() -> (bool, Option<String>, Option<String>, Option<Str
                 return (true, Some("docker".into()), Some(sock_uri), None);
             }
         }
+    }
+    if matches!(pref.as_deref(), Some("docker_desktop" | "docker")) {
+        return (
+            cli_installed,
+            None,
+            None,
+            Some("Preferred container runtime 'docker_desktop' is not answering (start Docker Desktop or switch Container Runtime to 'Auto' / 'WSL 2 Docker')".into()),
+        );
     }
     if let Some(ref bin) = podman_bin {
         if run_short_probe_command_env(
@@ -2540,7 +2810,9 @@ fn probe_container_engine() -> (bool, Option<String>, Option<String>, Option<Str
     (true, None, None, Some(note))
 }
 
-fn detect_local_capabilities_fresh() -> ComputeCapabilities {
+fn detect_local_capabilities_fresh_with_preference(
+    preferred_container_runtime: Option<&str>,
+) -> ComputeCapabilities {
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
@@ -2595,7 +2867,7 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
     }
 
     let (container_cli_installed, container_runtime, container_docker_host, container_engine_note) =
-        probe_container_engine();
+        probe_container_engine_with_preference(preferred_container_runtime);
     let container_engine_running = container_runtime.is_some();
     let docker_available = container_engine_running;
     if let Some(ref rt) = container_runtime {
@@ -2827,14 +3099,16 @@ pub(crate) fn describe_limits_enforcement(
 ) -> ComputeLimitsEnforcement {
     match isolation {
         ComputeIsolationMode::Container => ComputeLimitsEnforcement {
-            enforced_by: "container_cgroups".into(),
+            enforced_by: "container_cgroups_and_disk_watchdog".into(),
             cpu: "enforced".into(),
             memory: "enforced".into(),
-            disk: "best_effort".into(),
+            disk: "enforced".into(),
+            disk_enforced: true,
+            disk_enforcement_scope: Some("workspace_cache_and_tmpfs".into()),
             priority: "enforced".into(),
             notes: vec![
                 "CPU (--cpus), memory (--memory), and priority (--cpu-shares) are enforced by the container runtime.".into(),
-                "Disk cap is enforced for /tmp tmpfs and pre-run cache volume size checks; container rootfs overlay quota depends on host storage driver.".into(),
+                "Disk cap (max_disk_mb) is actively enforced for /workspace, /cache, and /tmp tmpfs via live host watchdog + tmpfs cap (terminating the container if exceeded); container rootfs overlay quota depends on host storage driver.".into(),
             ],
         },
         ComputeIsolationMode::SandboxDir => {
@@ -2845,6 +3119,8 @@ pub(crate) fn describe_limits_enforcement(
                     cpu: "enforced".into(),
                     memory: "enforced".into(),
                     disk: "enforced".into(),
+                    disk_enforced: true,
+                    disk_enforcement_scope: Some("sandbox_dir_cache_and_rlimit_fsize".into()),
                     priority: if priority == ComputeJobPriority::Low {
                         "enforced".into()
                     } else {
@@ -2861,18 +3137,20 @@ pub(crate) fn describe_limits_enforcement(
             #[cfg(windows)]
             {
                 ComputeLimitsEnforcement {
-                    enforced_by: "policy_advisory".into(),
+                    enforced_by: "disk_watchdog_and_priority".into(),
                     cpu: "advisory_only".into(),
                     memory: "advisory_only".into(),
-                    disk: "best_effort".into(),
+                    disk: "enforced".into(),
+                    disk_enforced: true,
+                    disk_enforcement_scope: Some("sandbox_dir_and_cache_watchdog".into()),
                     priority: if priority != ComputeJobPriority::Normal {
                         "enforced".into()
                     } else {
                         "default".into()
                     },
                     notes: vec![
-                        "Windows sandbox_dir sets Windows process priority class and cooperative thread-count env hints, plus pre-run cache volume size checks.".into(),
-                        "Hard RAM and CPU limits require Docker Desktop container isolation.".into(),
+                        "Windows sandbox_dir enforces disk usage for sandbox_dir + cache_volume via a live watchdog, sets Windows process priority class, and passes cooperative thread-count env hints.".into(),
+                        "Hard RAM and CPU limits require Docker / WSL 2 container isolation.".into(),
                     ],
                 }
             }
@@ -2884,6 +3162,8 @@ pub(crate) fn describe_limits_enforcement(
                     cpu: "advisory_only".into(),
                     memory: "advisory_only".into(),
                     disk: "best_effort".into(),
+                    disk_enforced: false,
+                    disk_enforcement_scope: None,
                     priority: "advisory_only".into(),
                     notes: vec![
                         "Limits are advisory in sandbox_dir on this OS; use container isolation for strict enforcement.".into(),
@@ -2896,6 +3176,8 @@ pub(crate) fn describe_limits_enforcement(
             cpu: "advisory_only".into(),
             memory: "advisory_only".into(),
             disk: "advisory_only".into(),
+            disk_enforced: false,
+            disk_enforcement_scope: None,
             priority: "advisory_only".into(),
             notes: vec!["Direct SSH does not apply container/cgroup resource caps.".into()],
         },
@@ -2974,6 +3256,14 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
             .and_then(|s| validate_container_image(s).ok())
             .map(String::from);
     }
+    if let Some(ref rt_opt) = req.preferred_container_runtime {
+        policy.preferred_container_runtime = rt_opt
+            .as_deref()
+            .and_then(validate_preferred_container_runtime);
+    }
+    if let Some(cache_opt) = req.max_cache_mb {
+        policy.max_cache_mb = cache_opt.map(|m| m.clamp(256, 1_048_576));
+    }
     policy.updated_at = Some(Utc::now());
 }
 
@@ -2987,6 +3277,10 @@ pub fn update_local_compute_policy(
     let mut cfg = get_local_infra_config(state);
     apply_compute_policy_patch(&mut cfg.compute_policy, req);
     cfg.updated_at = Utc::now();
+
+    state.compute.sync_preferred_container_runtime(
+        cfg.compute_policy.preferred_container_runtime.as_deref(),
+    );
 
     state
         .store
@@ -4963,6 +5257,18 @@ pub(crate) fn build_macos_seatbelt_profile(
             esc(cache)
         ));
     }
+    // Allow `/bin/ps` and `proc_pidinfo` to inspect processes strictly inside this job's own
+    // sandbox (e.g. measuring memory/CPU of test child processes) without exposing other host PIDs.
+    sbpl.push_str(
+        "(deny process-info*)\n\
+(allow process-info-listpids (target same-sandbox))\n\
+(allow process-info-pidinfo (target same-sandbox))\n\
+(allow process-info-pidfdinfo (target same-sandbox))\n\
+(allow process-info-pidfileportinfo (target same-sandbox))\n\
+(allow process-info-rusage (target same-sandbox))\n\
+(allow process-info-setcontrol (target same-sandbox))\n\
+(allow sysctl-read)\n",
+    );
     sbpl
 }
 
@@ -5150,6 +5456,13 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> 
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ContainerCleanupSpec {
+    pub runtime: String,
+    pub docker_host: Option<String>,
+    pub container_name: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SandboxResourceLimits {
     pub max_cpus: f64,
     pub max_memory_mb: u64,
@@ -5158,8 +5471,62 @@ pub(crate) struct SandboxResourceLimits {
     /// Optional mounted persistent cache volume directory counted alongside `sandbox_dir`
     /// in the periodic disk-usage watchdog so `/cache` cannot bypass `max_disk_mb`.
     pub cache_volume_dir: Option<PathBuf>,
+    pub max_cache_mb: Option<u64>,
+    /// True for `sandbox_dir` (enforce CPU/RAM via Unix process-group watchdog), false for
+    /// `container` (where cgroups enforce CPU/RAM and this watchdog enforces workspace+cache disk).
+    pub enforce_cpu_mem: bool,
+    pub container_cleanup: Option<ContainerCleanupSpec>,
     /// The job these limits belong to; after the job ends, anything it left running is stopped.
     pub job_id: String,
+}
+
+fn cleanup_container_best_effort(spec: &ContainerCleanupSpec) {
+    let mut cmd = if let Some((wsl_distro, wsl_engine, as_root)) =
+        parse_wsl_container_runtime(&spec.runtime)
+    {
+        let wsl_bin =
+            crate::interop::resolve_wsl_exe().unwrap_or_else(|| PathBuf::from("wsl.exe"));
+        let mut c = std::process::Command::new(wsl_bin);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        c.args(["-d", wsl_distro]);
+        if as_root {
+            c.args(["-u", "root"]);
+        }
+        c.args([
+            "--",
+            "env",
+            "-u",
+            "DOCKER_CONTEXT",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ]);
+        if let Some(ref dh) = spec.docker_host {
+            c.arg(format!("DOCKER_HOST={dh}"));
+        }
+        c.arg(wsl_engine);
+        c
+    } else {
+        let bin = resolve_host_binary(&spec.runtime)
+            .unwrap_or_else(|| PathBuf::from(&spec.runtime));
+        let mut c = std::process::Command::new(bin);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        if let Some(ref dh) = spec.docker_host {
+            c.env("DOCKER_HOST", dh);
+        }
+        c
+    };
+    let _ = cmd
+        .args(["rm", "-f", &spec.container_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Parse `ps` cumulative CPU time strings (`SS`, `MM:SS`, `MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`)
@@ -5380,6 +5747,7 @@ async fn spawn_and_watch_command(
     let spawned_at = std::time::SystemTime::now();
     let leftover_sweep = sandbox_limits
         .as_ref()
+        .filter(|l| l.enforce_cpu_mem)
         .map(|l| (l.job_id.clone(), l.sandbox_dir.clone()));
     let stdout_task = child
         .stdout
@@ -5390,12 +5758,20 @@ async fn spawn_and_watch_command(
         .take()
         .map(|s| tokio::spawn(read_bounded_stream(s)));
 
+    let container_cleanup = sandbox_limits
+        .as_ref()
+        .and_then(|l| l.container_cleanup.clone());
+
     // Check if already cancelled before awaiting (bind outside `if let` so watch::Ref drops before `.await`)
     let pre_cancel = cancel_rx.borrow().clone();
     if let Some((status, reason)) = pre_cancel {
         kill_process_group(pid);
         let _ = child.kill().await;
         let _ = child.wait().await;
+        if let Some(ref cc) = container_cleanup {
+            let cc_owned = cc.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_container_best_effort(&cc_owned)).await;
+        }
         let stdout = match stdout_task {
             Some(t) => t.await.unwrap_or_default(),
             None => String::new(),
@@ -5414,44 +5790,88 @@ async fn spawn_and_watch_command(
         };
     }
 
-    // Optional Unix process-group resource watchdog (hard RSS memory enforcement, SIGSTOP/SIGCONT
-    // CPU quota throttling, and sandbox_dir disk quota enforcement for `sandbox_dir` jobs).
+    // Platform-independent disk watchdog + optional Unix process-group RSS/CPU watchdog.
+    // Runs for BOTH `sandbox_dir` (CPU + RAM + disk on Unix; disk on Windows) AND `container`
+    // (enforcing live `/workspace` + `/cache` disk usage against `max_disk_mb` / `max_cache_mb`).
     let (limit_tx, mut limit_rx) = tokio::sync::oneshot::channel::<(String, String)>();
-    #[cfg(unix)]
-    let watchdog_handle = if let (Some(pgid), Some(lim)) = (pid, sandbox_limits) {
+    let watchdog_handle = if let Some(lim) = sandbox_limits {
         Some(tokio::spawn(async move {
             let mem_limit_bytes = lim.max_memory_mb.saturating_mul(1024 * 1024);
             let disk_limit_bytes = lim.max_disk_mb.saturating_mul(1024 * 1024);
+            let cache_limit_bytes = lim
+                .max_cache_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .unwrap_or(0);
+            #[cfg(unix)]
             let mut last_cpu: Option<f64> = None;
+            #[cfg(unix)]
             let mut last_wall = tokio::time::Instant::now();
             let mut tick_count: u64 = 0;
+            let tick_ms = if lim.enforce_cpu_mem { 200 } else { 1000 };
+            let disk_every_n = if lim.enforce_cpu_mem { 8 } else { 1 };
             loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(tick_ms)).await;
                 tick_count = tick_count.saturating_add(1);
-                let Some((rss_bytes, cpu_secs)) = sample_process_group_usage(pgid) else {
-                    break;
-                };
-                if mem_limit_bytes > 0 && rss_bytes > mem_limit_bytes {
-                    let rss_mb = rss_bytes / (1024 * 1024);
-                    let _ = limit_tx.send((
-                        "memory_limit_exceeded".to_string(),
-                        format!(
-                            "compute job exceeded max_memory_mb ({} MiB; observed {} MiB RSS)",
-                            lim.max_memory_mb, rss_mb
-                        ),
-                    ));
-                    return;
+
+                #[cfg(unix)]
+                if lim.enforce_cpu_mem {
+                    if let Some(pgid) = pid {
+                        let Some((rss_bytes, cpu_secs)) = sample_process_group_usage(pgid) else {
+                            break;
+                        };
+                        if mem_limit_bytes > 0 && rss_bytes > mem_limit_bytes {
+                            let rss_mb = rss_bytes / (1024 * 1024);
+                            let _ = limit_tx.send((
+                                "memory_limit_exceeded".to_string(),
+                                format!(
+                                    "compute job exceeded max_memory_mb ({} MiB; observed {} MiB RSS)",
+                                    lim.max_memory_mb, rss_mb
+                                ),
+                            ));
+                            return;
+                        }
+                        let now_wall = tokio::time::Instant::now();
+                        let delta_wall = now_wall.duration_since(last_wall).as_secs_f64();
+                        if let Some(prev_cpu) = last_cpu {
+                            let delta_cpu = (cpu_secs - prev_cpu).max(0.0);
+                            let pause_ms =
+                                compute_cpu_throttle_pause_ms(delta_cpu, delta_wall, lim.max_cpus);
+                            if pause_ms > 0 {
+                                signal_process_group(pgid, libc::SIGSTOP);
+                                tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                                signal_process_group(pgid, libc::SIGCONT);
+                            }
+                        }
+                        last_cpu = Some(cpu_secs);
+                        last_wall = tokio::time::Instant::now();
+                    }
                 }
-                if tick_count % 8 == 0 && disk_limit_bytes > 0 {
-                    let sandbox_bytes = compute_dir_size_bytes(&lim.sandbox_dir);
+                #[cfg(not(unix))]
+                {
+                    let _ = mem_limit_bytes;
+                }
+
+                if tick_count % disk_every_n == 0 {
+                    let sbx_bytes = compute_dir_size_bytes(&lim.sandbox_dir);
                     let cache_bytes = lim
                         .cache_volume_dir
                         .as_deref()
                         .map(compute_dir_size_bytes)
                         .unwrap_or(0);
-                    let dir_bytes = sandbox_bytes.saturating_add(cache_bytes);
-                    if dir_bytes > disk_limit_bytes {
-                        let used_mb = dir_bytes / (1024 * 1024);
+                    if cache_limit_bytes > 0 && cache_bytes > cache_limit_bytes {
+                        let used_mb = cache_bytes / (1024 * 1024);
+                        let cap_mb = lim.max_cache_mb.unwrap_or(lim.max_disk_mb);
+                        let _ = limit_tx.send((
+                            "cache_limit_exceeded".to_string(),
+                            format!(
+                                "compute job build cache exceeded max_cache_mb ({cap_mb} MiB; cache used {used_mb} MiB)"
+                            ),
+                        ));
+                        return;
+                    }
+                    let total_disk_bytes = sbx_bytes.saturating_add(cache_bytes);
+                    if disk_limit_bytes > 0 && total_disk_bytes > disk_limit_bytes {
+                        let used_mb = total_disk_bytes / (1024 * 1024);
                         let _ = limit_tx.send((
                             "disk_limit_exceeded".to_string(),
                             format!(
@@ -5462,29 +5882,9 @@ async fn spawn_and_watch_command(
                         return;
                     }
                 }
-                let now_wall = tokio::time::Instant::now();
-                let delta_wall = now_wall.duration_since(last_wall).as_secs_f64();
-                if let Some(prev_cpu) = last_cpu {
-                    let delta_cpu = (cpu_secs - prev_cpu).max(0.0);
-                    let pause_ms =
-                        compute_cpu_throttle_pause_ms(delta_cpu, delta_wall, lim.max_cpus);
-                    if pause_ms > 0 {
-                        signal_process_group(pgid, libc::SIGSTOP);
-                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
-                        signal_process_group(pgid, libc::SIGCONT);
-                    }
-                }
-                last_cpu = Some(cpu_secs);
-                last_wall = tokio::time::Instant::now();
             }
         }))
     } else {
-        drop(limit_tx);
-        None
-    };
-    #[cfg(not(unix))]
-    let watchdog_handle: Option<tokio::task::JoinHandle<()>> = {
-        let _ = sandbox_limits;
         drop(limit_tx);
         None
     };
@@ -5492,25 +5892,25 @@ async fn spawn_and_watch_command(
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
 
-    let (status, exit_code, kill_reason, error) = tokio::select! {
+    let (status, exit_code, kill_reason, error, needs_container_cleanup) = tokio::select! {
         res = child.wait() => {
             match res {
                 Ok(exit) => {
                     let code = exit.code();
                     if exit.success() {
-                        (ComputeJobStatus::Succeeded, code, None, None)
+                        (ComputeJobStatus::Succeeded, code, None, None, false)
                     } else {
-                        (ComputeJobStatus::Failed, code, None, None)
+                        (ComputeJobStatus::Failed, code, None, None, false)
                     }
                 }
-                Err(e) => (ComputeJobStatus::Failed, None, None, Some(format!("wait failed: {e}"))),
+                Err(e) => (ComputeJobStatus::Failed, None, None, Some(format!("wait failed: {e}")), true),
             }
         }
         Ok((reason, detail)) = &mut limit_rx => {
             kill_process_group(pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            (ComputeJobStatus::Failed, None, Some(reason), Some(detail))
+            (ComputeJobStatus::Failed, None, Some(reason), Some(detail), true)
         }
         _ = &mut sleep => {
             kill_process_group(pid);
@@ -5521,6 +5921,7 @@ async fn spawn_and_watch_command(
                 None,
                 Some(format!("compute job exceeded {}s timeout", timeout.as_secs())),
                 Some(format!("timed out after {}s", timeout.as_secs())),
+                true,
             )
         }
         _ = cancel_rx.changed() => {
@@ -5530,9 +5931,15 @@ async fn spawn_and_watch_command(
             kill_process_group(pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            (st, None, Some(reason), None)
+            (st, None, Some(reason), None, true)
         }
     };
+
+    if needs_container_cleanup {
+        if let Some(cc) = container_cleanup {
+            let _ = tokio::task::spawn_blocking(move || cleanup_container_best_effort(&cc)).await;
+        }
+    }
 
     if let Some(h) = watchdog_handle {
         h.abort();
@@ -5592,7 +5999,20 @@ pub async fn start_compute_job(
     req: ComputeExecRequest,
     operator_bypass: bool,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
-    start_compute_job_inner(state, req, operator_bypass, None, None).await
+    start_compute_job_inner(state, req, operator_bypass, None, None, None).await
+}
+
+/// Start a compute job with an optional cap on how long a synchronous (`wait: true`) caller waits
+/// before receiving the live `ComputeJobRecord` (with `job_id` and `status: "running"`) while the
+/// job continues undisturbed in the background. Used by MCP `operator_fleet_run` so long builds
+/// never hit a 60s MCP tool-call disconnect.
+pub async fn start_compute_job_with_wait_cap(
+    state: &AppState,
+    req: ComputeExecRequest,
+    operator_bypass: bool,
+    max_sync_wait: Option<Duration>,
+) -> Result<ComputeJobRecord, (StatusCode, String)> {
+    start_compute_job_inner(state, req, operator_bypass, None, None, max_sync_wait).await
 }
 
 async fn start_compute_job_inner(
@@ -5601,6 +6021,7 @@ async fn start_compute_job_inner(
     operator_bypass: bool,
     verified_delegated: Option<ComputeDelegatedGrant>,
     remote_caller_host_label: Option<String>,
+    max_sync_wait: Option<Duration>,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
     let infra_id = validate_infra_id(&req.infra_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
@@ -6061,6 +6482,11 @@ async fn start_compute_job_inner(
     };
 
     let initial_limits_enforcement = Some(describe_limits_enforcement(isolation_used, req.priority));
+    if is_local {
+        state
+            .compute
+            .sync_preferred_container_runtime(policy.preferred_container_runtime.as_deref());
+    }
     let initial_isolation_details = if is_local {
         let local_caps = state.compute.probe_local_capabilities();
         let os_sbx_allowed = !os_sandbox_disabled_by_env();
@@ -6101,6 +6527,7 @@ async fn start_compute_job_inner(
         stdout_tail: String::new(),
         stderr_tail: String::new(),
         artifacts_fetched: Vec::new(),
+        artifacts_archive_b64: None,
         error: None,
         kill_reason: None,
         created_at: now,
@@ -6171,7 +6598,7 @@ async fn start_compute_job_inner(
             j.started_at = Some(started);
         });
 
-        let (outcome, fetched) = if is_local {
+        let (outcome, fetched, wire_artifacts_b64) = if is_local {
             run_local_compute_job(
                 &state_bg,
                 &job_id_bg,
@@ -6189,7 +6616,7 @@ async fn start_compute_job_inner(
             )
             .await
         } else if let Some(ref spec) = remote_spec {
-            run_remote_compute_job(
+            let (out, f) = run_remote_compute_job(
                 &state_bg,
                 &job_id_bg,
                 spec,
@@ -6201,7 +6628,8 @@ async fn start_compute_job_inner(
                 Duration::from_secs(timeout_secs),
                 cancel_rx,
             )
-            .await
+            .await;
+            (out, f, None)
         } else {
             (
                 ExecOutcome {
@@ -6213,6 +6641,7 @@ async fn start_compute_job_inner(
                     error: Some("target host disappeared".into()),
                 },
                 Vec::new(),
+                None,
             )
         };
 
@@ -6228,12 +6657,14 @@ async fn start_compute_job_inner(
             j.stdout_tail = outcome.stdout;
             j.stderr_tail = outcome.stderr;
             j.artifacts_fetched = fetched;
+            j.artifacts_archive_b64 = wire_artifacts_b64;
             j.kill_reason = outcome.kill_reason;
             j.error = outcome.error;
             j.finished_at = Some(finished);
             j.duration_ms = Some(duration_ms);
         });
         state_bg.compute.unregister_active(&job_id_bg);
+        state_bg.compute.persist_recent_jobs_to_store(&state_bg);
 
         if let Some(ref rec) = final_rec {
             let _ = state_bg.store.append_event(
@@ -6254,11 +6685,20 @@ async fn start_compute_job_inner(
     });
 
     if req.wait {
-        let _ = handle.await;
-        Ok(state
-            .compute
-            .get_job(&job_id)
-            .unwrap_or(record))
+        if let Some(wait_cap) = max_sync_wait {
+            let _ = tokio::time::timeout(wait_cap, handle).await;
+        } else {
+            let _ = handle.await;
+        }
+        let result = state.compute.get_job(&job_id).unwrap_or(record);
+        // Strip transient wire-only artifact archive from in-memory cache once handed to caller
+        // (remote `/infra/v1/compute/exec` receives it in `result`, coordinator extracts & clears it).
+        if result.artifacts_archive_b64.is_some() {
+            state.compute.update_job(&job_id, |j| {
+                j.artifacts_archive_b64 = None;
+            });
+        }
+        Ok(result)
     } else {
         Ok(record)
     }
@@ -6347,8 +6787,95 @@ fn create_dir_all_no_symlinks(base: &Path, rel_dir: &Path) -> Result<PathBuf, St
     Ok(cur)
 }
 
-/// Security (SRV-R4-C2): Safely copy requested artifacts from `sandbox_dir` to
-/// `<project_ws>/.metrodeck/artifacts/<job_id>/` rejecting symlinks on every component of
+/// Safely expand requested artifact paths (files OR directories) inside `sandbox_dir` into
+/// a bounded list of `(relative_path, canonical_path)` regular files, rejecting symlinks and
+/// any path escaping `sandbox_dir`.
+fn expand_sandbox_artifact_files_safely(
+    sandbox_dir: &Path,
+    canon_sandbox: &Path,
+    validated_artifacts: &[PathBuf],
+) -> Vec<(PathBuf, PathBuf)> {
+    const MAX_ARTIFACT_FILES: usize = 512;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    fn walk_dir_safe(
+        sandbox_dir: &Path,
+        canon_sandbox: &Path,
+        rel_dir: &Path,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+        seen: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) {
+        if depth > 16 || out.len() >= MAX_ARTIFACT_FILES {
+            return;
+        }
+        let abs = sandbox_dir.join(rel_dir);
+        let Ok(rd) = std::fs::read_dir(&abs) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= MAX_ARTIFACT_FILES {
+                break;
+            }
+            let name = entry.file_name();
+            let child_rel = rel_dir.join(&name);
+            if reject_symlinks_on_relative_path(sandbox_dir, &child_rel).is_err() {
+                continue;
+            }
+            let child_abs = sandbox_dir.join(&child_rel);
+            let Ok(lmeta) = std::fs::symlink_metadata(&child_abs) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&child_abs) else {
+                continue;
+            };
+            if !canon.starts_with(canon_sandbox) {
+                continue;
+            }
+            if lmeta.is_dir() {
+                walk_dir_safe(sandbox_dir, canon_sandbox, &child_rel, out, seen, depth + 1);
+            } else if lmeta.is_file() && seen.insert(child_rel.clone()) {
+                out.push((child_rel, canon));
+            }
+        }
+    }
+
+    for rel in validated_artifacts {
+        if out.len() >= MAX_ARTIFACT_FILES {
+            break;
+        }
+        if reject_symlinks_on_relative_path(sandbox_dir, rel).is_err() {
+            continue;
+        }
+        let src = sandbox_dir.join(rel);
+        let Ok(src_lmeta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_lmeta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon_src) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(canon_sandbox) {
+            continue;
+        }
+        if src_lmeta.is_dir() {
+            walk_dir_safe(sandbox_dir, canon_sandbox, rel, &mut out, &mut seen, 0);
+        } else if src_lmeta.is_file() && seen.insert(rel.clone()) {
+            out.push((rel.clone(), canon_src));
+        }
+    }
+
+    out
+}
+
+/// Security (SRV-R4-C2): Safely copy requested artifacts (files or directories) from `sandbox_dir`
+/// to `<project_ws>/.metrodeck/artifacts/<job_id>/` rejecting symlinks on every component of
 /// both `src` and `dst`, asserting canonical containment, opening with `O_NOFOLLOW`, and
 /// enforcing per-file (64 MiB) & total (256 MiB) byte caps.
 fn copy_sandbox_artifacts_safely(
@@ -6372,27 +6899,13 @@ fn copy_sandbox_artifacts_safely(
         return fetched;
     }
 
+    let expanded = expand_sandbox_artifact_files_safely(sandbox_dir, &canon_sandbox, validated_artifacts);
     let mut total_copied: u64 = 0;
-    for rel in validated_artifacts {
+    for (rel, _canon_src) in &expanded {
         if total_copied >= MAX_ARTIFACT_TOTAL_BYTES {
             break;
         }
-        if reject_symlinks_on_relative_path(sandbox_dir, rel).is_err() {
-            continue;
-        }
         let src = sandbox_dir.join(rel);
-        let Ok(src_lmeta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if src_lmeta.file_type().is_symlink() || !src_lmeta.is_file() {
-            continue;
-        }
-        let Ok(canon_src) = std::fs::canonicalize(&src) else {
-            continue;
-        };
-        if !canon_src.starts_with(&canon_sandbox) {
-            continue;
-        }
 
         let mut src_opts = std::fs::OpenOptions::new();
         src_opts.read(true);
@@ -6479,6 +6992,147 @@ fn copy_sandbox_artifacts_safely(
     fetched
 }
 
+/// Pack requested artifacts (files or directories) inside `sandbox_dir` into a bounded base64
+/// gzipped tar archive for returning `fetch_artifacts` from a remote Operator Fleet host back
+/// to the coordinating daemon without ever touching any local host workspace on the remote peer.
+fn pack_sandbox_artifacts_archive_safely(
+    sandbox_dir: &Path,
+    validated_artifacts: &[PathBuf],
+) -> (Vec<String>, Option<String>) {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{Read as _, Write as _};
+
+    let Ok(canon_sandbox) = std::fs::canonicalize(sandbox_dir) else {
+        return (Vec::new(), None);
+    };
+    let expanded =
+        expand_sandbox_artifact_files_safely(sandbox_dir, &canon_sandbox, validated_artifacts);
+    if expanded.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let mut tar_buf = Vec::new();
+    let mut packed_names = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for (rel, _canon) in &expanded {
+        if total_bytes >= MAX_ARTIFACT_TOTAL_BYTES {
+            break;
+        }
+        let src = sandbox_dir.join(rel);
+        let mut src_opts = std::fs::OpenOptions::new();
+        src_opts.read(true);
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")),
+            all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))),
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            src_opts.custom_flags(COMPUTE_O_NOFOLLOW);
+        }
+        let Ok(src_file) = src_opts.open(&src) else {
+            continue;
+        };
+        let Ok(meta) = src_file.metadata() else {
+            continue;
+        };
+        let remaining = MAX_ARTIFACT_TOTAL_BYTES.saturating_sub(total_bytes);
+        let max_this = MAX_ARTIFACT_FILE_BYTES.min(remaining);
+        if !meta.is_file() || meta.len() > max_this {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+        if src_file
+            .take(max_this.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        if (buf.len() as u64) > max_this {
+            continue;
+        }
+        let tar_rel = rel.to_string_lossy().replace('\\', "/");
+        if write_ustar_header(&mut tar_buf, &tar_rel, buf.len() as u64, 0o644).is_ok() {
+            tar_buf.extend_from_slice(&buf);
+            let pad = (512 - (buf.len() % 512)) % 512;
+            if pad > 0 {
+                tar_buf.extend(std::iter::repeat_n(0u8, pad));
+            }
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            packed_names.push(tar_rel);
+        }
+    }
+
+    if packed_names.is_empty() {
+        return (Vec::new(), None);
+    }
+    tar_buf.extend(std::iter::repeat_n(0u8, 1024));
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    if enc.write_all(&tar_buf).is_err() {
+        return (Vec::new(), None);
+    }
+    let Ok(gz) = enc.finish() else {
+        return (Vec::new(), None);
+    };
+    if gz.len() > MAX_ARTIFACT_ARCHIVE_BYTES {
+        return (Vec::new(), None);
+    }
+    (packed_names, Some(BASE64_STD.encode(&gz)))
+}
+
+/// Safely extract a remote job's `artifacts_archive_b64` into `<dest_root>/<rel_prefix>/`
+/// (typically `<project_ws>/.metrodeck/artifacts/<job_id>/`), rejecting symlinks, `..`,
+/// absolute paths, and enforcing size caps.
+fn extract_remote_artifacts_archive_safely(
+    archive_b64: &str,
+    dest_root: &Path,
+    rel_prefix: &Path,
+) -> Vec<String> {
+    let Ok(raw) = BASE64_STD.decode(archive_b64.trim()) else {
+        return Vec::new();
+    };
+    if raw.len() > MAX_ARTIFACT_ARCHIVE_BYTES {
+        return Vec::new();
+    }
+    if std::fs::create_dir_all(dest_root).is_err() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = std::fs::canonicalize(dest_root) else {
+        return Vec::new();
+    };
+    if reject_symlinks_on_relative_path(dest_root, rel_prefix).is_err() {
+        return Vec::new();
+    }
+    let Ok(target_dir) = create_dir_all_no_symlinks(dest_root, rel_prefix) else {
+        return Vec::new();
+    };
+    let Ok(canon_target) = std::fs::canonicalize(&target_dir) else {
+        return Vec::new();
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return Vec::new();
+    }
+
+    let Ok((rel_files, _bytes, _has_git)) =
+        inspect_or_extract_tar_bytes(&raw, Some(&target_dir), MAX_ARTIFACT_TOTAL_BYTES)
+    else {
+        return Vec::new();
+    };
+
+    rel_files
+        .into_iter()
+        .map(|rel| target_dir.join(rel).to_string_lossy().to_string())
+        .collect()
+}
+
 /// Security (SRV-R6-L2): Derive a daemon-owned `0700` root directory under the daemon's data
 /// directory (instead of world-writable `/tmp/mdt-compute*`) for local compute sandboxes and
 /// container `--env-file` directories.
@@ -6555,7 +7209,7 @@ async fn run_local_compute_job(
     timeout: Duration,
     cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
     cache_volume_scope_override: Option<&str>,
-) -> (ExecOutcome, Vec<String>) {
+) -> (ExecOutcome, Vec<String>, Option<String>) {
     let compute_root = local_compute_root_dir(state);
     let jobs_parent = compute_root.join("jobs");
     let sandbox_dir = jobs_parent.join(job_id);
@@ -6573,6 +7227,7 @@ async fn run_local_compute_job(
                 error: Some(format!("failed to create isolated sandbox dir: {e}")),
             },
             Vec::new(),
+            None,
         );
     }
     let _cleanup = EphemeralDirGuard::new(sandbox_dir.clone());
@@ -6592,6 +7247,10 @@ async fn run_local_compute_job(
         compute_root: compute_root.clone(),
         job_id: job_id.to_string(),
     };
+
+    let effective_cache_limit_mb = policy
+        .max_cache_mb
+        .map(|cap| cap.min(effective_disk_mb));
 
     // Optional persistent named cache volume scoped under the daemon's 0700 compute root
     let cache_volume_dir = if let Some(ref vol_name) = req.cache_volume {
@@ -6621,9 +7280,11 @@ async fn run_local_compute_job(
                     error: Some(format!("failed to prepare cache_volume '{vol_name}': {e}")),
                 },
                 Vec::new(),
+                None,
             );
         }
-        let max_bytes = effective_disk_mb.saturating_mul(1024 * 1024);
+        let cache_cap_mb = effective_cache_limit_mb.unwrap_or(effective_disk_mb);
+        let max_bytes = cache_cap_mb.saturating_mul(1024 * 1024);
         let current_bytes = compute_dir_size_bytes(&vol_dir);
         if current_bytes > max_bytes {
             return (
@@ -6634,11 +7295,12 @@ async fn run_local_compute_job(
                     stderr: String::new(),
                     kill_reason: None,
                     error: Some(format!(
-                        "cache_volume '{vol_name}' currently uses {} MiB which exceeds job max_disk_mb ({effective_disk_mb} MiB)",
+                        "cache_volume '{vol_name}' currently uses {} MiB which exceeds cache limit ({cache_cap_mb} MiB); clear the build cache in Machine Policy or raise max_cache_mb",
                         current_bytes / (1024 * 1024)
                     )),
                 },
                 Vec::new(),
+                None,
             );
         }
         Some(vol_dir)
@@ -6668,6 +7330,7 @@ async fn run_local_compute_job(
                         error: Some(format!("failed to unpack workspace archive: {e}")),
                     },
                     Vec::new(),
+                    None,
                 );
             }
         }
@@ -6731,6 +7394,7 @@ async fn run_local_compute_job(
                         )),
                     },
                     Vec::new(),
+                    None,
                 );
             };
             // Security (SRV-R4-M1 & SRV-R6-L2): Pass env vars via an ephemeral 0600 `--env-file`
@@ -6788,9 +7452,19 @@ async fn run_local_compute_job(
                 }
                 c
             };
+            let container_name = format!(
+                "mdt-job-{}",
+                job_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect::<String>()
+            );
             cmd.args([
                 "run",
                 "--rm",
+                "--name",
+                &container_name,
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit=512",
@@ -6870,7 +7544,28 @@ async fn run_local_compute_job(
                 }
             }
             cmd.arg(image).args(["sh", "-lc", &req.command]);
-            spawn_and_watch_command(cmd, timeout, cancel_rx, None, None).await
+            spawn_and_watch_command(
+                cmd,
+                timeout,
+                cancel_rx,
+                None,
+                Some(SandboxResourceLimits {
+                    max_cpus: effective_cpus,
+                    max_memory_mb: effective_memory_mb,
+                    max_disk_mb: effective_disk_mb,
+                    sandbox_dir: sandbox_dir.clone(),
+                    cache_volume_dir: cache_volume_dir.clone(),
+                    max_cache_mb: effective_cache_limit_mb,
+                    enforce_cpu_mem: false,
+                    container_cleanup: Some(ContainerCleanupSpec {
+                        runtime: runtime.to_string(),
+                        docker_host: local_caps.container_docker_host.clone(),
+                        container_name,
+                    }),
+                    job_id: job_id.to_string(),
+                }),
+            )
+            .await
         }
         ComputeIsolationMode::SandboxDir => {
             let os_sbx_allowed = !os_sandbox_disabled_by_env();
@@ -7120,6 +7815,9 @@ async fn run_local_compute_job(
                     max_disk_mb: effective_disk_mb,
                     sandbox_dir: sandbox_dir.clone(),
                     cache_volume_dir: cache_volume_dir.clone(),
+                    max_cache_mb: effective_cache_limit_mb,
+                    enforce_cpu_mem: true,
+                    container_cleanup: None,
                     job_id: job_id.to_string(),
                 }),
             )
@@ -7153,19 +7851,28 @@ async fn run_local_compute_job(
         j.limits_enforcement = Some(final_limits);
     });
 
-    // Safely copy requested artifacts back to the project workspace under `.metrodeck/artifacts/<job_id>/`
-    let fetched = if outcome.status == ComputeJobStatus::Succeeded && !validated_artifacts.is_empty()
+    // Safely collect requested artifacts whenever the job ran to completion (both Succeeded
+    // and Failed, e.g. failing tests leaving logs/reports behind — never on Kill Switch).
+    // Local jobs copy into `<project_ws>/.metrodeck/artifacts/<job_id>/`; remote jobs pack into
+    // `artifacts_archive_b64` so the coordinating daemon extracts them into its own workspace.
+    let (fetched, wire_artifacts_b64) = if matches!(
+        outcome.status,
+        ComputeJobStatus::Succeeded | ComputeJobStatus::Failed
+    ) && !validated_artifacts.is_empty()
     {
         if let Some(ref ws) = project_ws {
-            copy_sandbox_artifacts_safely(&sandbox_dir, ws, job_id, validated_artifacts)
+            (
+                copy_sandbox_artifacts_safely(&sandbox_dir, ws, job_id, validated_artifacts),
+                None,
+            )
         } else {
-            Vec::new()
+            pack_sandbox_artifacts_archive_safely(&sandbox_dir, validated_artifacts)
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
-    (outcome, fetched)
+    (outcome, fetched, wire_artifacts_b64)
 }
 
 /// Security (SRV-R5-H2): Path A -> Path B (Host-Brokered SSH) fallback is permitted ONLY when
@@ -7352,7 +8059,7 @@ async fn run_remote_compute_job(
                     let status_code = resp.status();
                     let parsed_job = crate::net_security::read_bounded_response_bytes(
                         resp,
-                        4 * 1024 * 1024,
+                        80 * 1024 * 1024,
                     )
                     .await
                     .ok()
@@ -7360,6 +8067,29 @@ async fn run_remote_compute_job(
                     .and_then(|val| val.get("job").cloned())
                     .and_then(|job_val| serde_json::from_value::<ComputeJobRecord>(job_val).ok());
                     if let Some(remote_job) = parsed_job {
+                        let fetched_local = if let Some(ref arch_b64) = remote_job.artifacts_archive_b64 {
+                            if let Some(ws) = resolve_effective_workspace_dir(
+                                state,
+                                req.requester_entity_id.as_deref(),
+                                req.project_id.as_deref(),
+                            ) {
+                                let rel_prefix = PathBuf::from(".metrodeck")
+                                    .join("artifacts")
+                                    .join(job_id);
+                                extract_remote_artifacts_archive_safely(arch_b64, &ws, &rel_prefix)
+                            } else {
+                                let fallback_root = local_compute_root_dir(state);
+                                let _ = ensure_private_dir_0700(&fallback_root);
+                                let rel_prefix = PathBuf::from("artifacts").join(job_id);
+                                extract_remote_artifacts_archive_safely(
+                                    arch_b64,
+                                    &fallback_root,
+                                    &rel_prefix,
+                                )
+                            }
+                        } else {
+                            remote_job.artifacts_fetched
+                        };
                         state.compute.update_job(job_id, |j| {
                             j.isolation_used = remote_job.isolation_used;
                             j.priority = remote_job.priority;
@@ -7394,7 +8124,7 @@ async fn run_remote_compute_job(
                                 kill_reason: remote_job.kill_reason,
                                 error: remote_job.error,
                             },
-                            remote_job.artifacts_fetched,
+                            fetched_local,
                         );
                     }
                     return (
@@ -7756,12 +8486,12 @@ pub async fn api_start_compute_job(
     }
 }
 
-/// `GET /api/v1/compute/jobs/{id}` — Inspect a single compute job.
+/// `GET /api/v1/compute/jobs/{id}` — Inspect a single compute job (hydrating persisted history if needed).
 pub async fn api_get_compute_job(
     State(state): State<AppState>,
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.compute.get_job(&job_id) {
+    match state.compute.get_job_and_mark_fetched(&state, &job_id) {
         Some(job) => Ok(Json(json!({ "ok": true, "job": job }))),
         None => Err((
             StatusCode::NOT_FOUND,
@@ -7817,6 +8547,9 @@ pub async fn api_compute_audit(State(state): State<AppState>) -> Json<Value> {
 /// `GET /api/v1/local-infra/compute-policy` — Inspect local host compute mode, kill switch & capabilities.
 pub async fn api_get_local_compute_policy(State(state): State<AppState>) -> Json<Value> {
     let cfg = get_local_infra_config(&state);
+    state.compute.sync_preferred_container_runtime(
+        cfg.compute_policy.preferred_container_runtime.as_deref(),
+    );
     let caps = state.compute.probe_local_capabilities();
     let active_jobs = state.compute.active_count_for_infra("local-pc");
     let (accepting, reason) = cfg.compute_policy.availability();
@@ -7944,6 +8677,30 @@ pub async fn api_update_infra_compute_policy(
         }),
     );
 
+    // Best-effort propagate updated compute policy (e.g. preferred_container_runtime, max_cache_mb,
+    // allow_container_network) to the remote MetroDeck station so it takes effect immediately.
+    let mut remote_synced = false;
+    let base = resolve_active_infra_base_url(&state, &saved).await;
+    if !base.is_empty() {
+        if crate::extensions::validate_outbound_http_url(&base, &[]).is_ok() {
+            if let Ok(client) =
+                crate::net_security::build_lan_http_client(Duration::from_secs(5), false)
+            {
+                let mut http_req = client
+                    .put(format!("{base}/infra/v1/compute/policy"))
+                    .json(&req);
+                if let Some(tok) =
+                    resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, false).await
+                {
+                    http_req = http_req.bearer_auth(tok);
+                }
+                if let Ok(resp) = http_req.send().await {
+                    remote_synced = resp.status().is_success();
+                }
+            }
+        }
+    }
+
     Ok(Json(json!({
         "ok": true,
         "infra": saved,
@@ -7951,7 +8708,375 @@ pub async fn api_update_infra_compute_policy(
         "accepting_jobs": accepting,
         "availability_reason": reason,
         "jobs_terminated": terminated,
+        "remote_synced": remote_synced,
         "seq": seq,
+    })))
+}
+
+// =============================================================================
+// Persistent Per-Project Build Caches (List & Clear — Local + Remote Proxy)
+// =============================================================================
+
+fn count_dir_files_and_bytes(dir: &Path) -> (u64, u64) {
+    let mut files: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited: usize = 0;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > 100_000 {
+                return (files, bytes);
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
+pub fn list_local_compute_caches(state: &AppState) -> Vec<ComputeCacheEntry> {
+    let volumes_root = local_compute_root_dir(state).join("volumes");
+    let Ok(scopes) = std::fs::read_dir(&volumes_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for scope_entry in scopes.flatten() {
+        let scope_path = scope_entry.path();
+        if !scope_path.is_dir() {
+            continue;
+        }
+        let scope_name = scope_entry.file_name().to_string_lossy().to_string();
+        let Ok(vols) = std::fs::read_dir(&scope_path) else {
+            continue;
+        };
+        for vol_entry in vols.flatten() {
+            let vol_path = vol_entry.path();
+            if !vol_path.is_dir() {
+                continue;
+            }
+            let vol_name = vol_entry.file_name().to_string_lossy().to_string();
+            let (file_count, size_bytes) = count_dir_files_and_bytes(&vol_path);
+            let modified_at = vol_entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from);
+            out.push(ComputeCacheEntry {
+                scope: scope_name.clone(),
+                name: vol_name,
+                size_bytes,
+                size_mb: size_bytes / (1024 * 1024),
+                file_count,
+                modified_at,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then(a.name.cmp(&b.name)));
+    out
+}
+
+pub fn clear_local_compute_caches(
+    state: &AppState,
+    req: &ClearComputeCacheRequest,
+) -> Result<(usize, u64), String> {
+    let volumes_root = local_compute_root_dir(state).join("volumes");
+    if !volumes_root.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut cleared_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    if req.clear_all {
+        if let Ok(scopes) = std::fs::read_dir(&volumes_root) {
+            for scope_entry in scopes.flatten() {
+                let sp = scope_entry.path();
+                if sp.is_dir() {
+                    if let Ok(vols) = std::fs::read_dir(&sp) {
+                        for vol_entry in vols.flatten() {
+                            let vp = vol_entry.path();
+                            if vp.is_dir() {
+                                freed_bytes = freed_bytes.saturating_add(compute_dir_size_bytes(&vp));
+                                if std::fs::remove_dir_all(&vp).is_ok() {
+                                    cleared_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_dir(&sp);
+                }
+            }
+        }
+        return Ok((cleared_count, freed_bytes));
+    }
+
+    let scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "scope is required unless clear_all is true".to_string())?;
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "name is required unless clear_all is true".to_string())?;
+    let clean_scope = sanitize_volume_scope(Some(scope));
+    if clean_scope != scope {
+        return Err("invalid cache scope".into());
+    }
+    validate_cache_volume_name(name)?;
+
+    let target = volumes_root.join(&clean_scope).join(name);
+    if target.is_dir() {
+        let canon_root = std::fs::canonicalize(&volumes_root)
+            .map_err(|e| format!("volumes root canonicalize failed: {e}"))?;
+        let canon_target = std::fs::canonicalize(&target)
+            .map_err(|e| format!("cache dir canonicalize failed: {e}"))?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return Err("cache path escaped volumes root".into());
+        }
+        freed_bytes = compute_dir_size_bytes(&canon_target);
+        std::fs::remove_dir_all(&canon_target)
+            .map_err(|e| format!("failed to remove build cache '{name}': {e}"))?;
+        cleared_count = 1;
+    }
+    Ok((cleared_count, freed_bytes))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComputeCachesQuery {
+    #[serde(default)]
+    pub infra_id: Option<String>,
+}
+
+/// `GET /api/v1/compute/caches?infra_id=...` — List persistent per-project build caches on a host.
+pub async fn api_list_compute_caches(
+    State(state): State<AppState>,
+    Query(q): Query<ComputeCachesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let target_id = q
+        .infra_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-pc");
+    if target_id == "local-pc" {
+        let caches = list_local_compute_caches(&state);
+        let cfg = get_local_infra_config(&state);
+        return Ok(Json(json!({
+            "ok": true,
+            "infra_id": "local-pc",
+            "max_cache_mb": cfg.compute_policy.max_cache_mb,
+            "caches": caches,
+        })));
+    }
+    let spec = state.store.get_managed_infra(target_id).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("managed infra '{target_id}' not found") })),
+        )
+    })?;
+    let base = resolve_active_infra_base_url(&state, &spec).await;
+    if base.is_empty() {
+        return Ok(Json(json!({
+            "ok": true,
+            "infra_id": target_id,
+            "max_cache_mb": spec.compute_policy.max_cache_mb,
+            "caches": Vec::<ComputeCacheEntry>::new(),
+        })));
+    }
+    crate::extensions::validate_outbound_http_url(&base, &[]).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(6), false)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    let mut req = client.get(format!("{base}/infra/v1/compute/caches"));
+    if let Some(tok) =
+        resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, &base, false).await
+    {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let bytes = crate::net_security::read_bounded_response_bytes(resp, 512 * 1024)
+                .await
+                .unwrap_or_default();
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            Ok(Json(json!({
+                "ok": true,
+                "infra_id": target_id,
+                "max_cache_mb": val.get("max_cache_mb").cloned().unwrap_or_else(|| json!(spec.compute_policy.max_cache_mb)),
+                "caches": val.get("caches").cloned().unwrap_or_else(|| json!([])),
+            })))
+        }
+        _ => Ok(Json(json!({
+            "ok": true,
+            "infra_id": target_id,
+            "max_cache_mb": spec.compute_policy.max_cache_mb,
+            "caches": Vec::<ComputeCacheEntry>::new(),
+        }))),
+    }
+}
+
+/// `POST /api/v1/compute/caches/clear` — Clear one or all persistent build caches on a host.
+pub async fn api_clear_compute_caches(
+    State(state): State<AppState>,
+    Json(req): Json<ClearComputeCacheRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let target_id = req
+        .infra_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-pc")
+        .to_string();
+    if target_id == "local-pc" {
+        let (cleared, freed_bytes) = clear_local_compute_caches(&state, &req).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "infra_id": "local-pc",
+            "cleared_count": cleared,
+            "freed_bytes": freed_bytes,
+            "freed_mb": freed_bytes / (1024 * 1024),
+        })));
+    }
+    let spec = state.store.get_managed_infra(&target_id).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("managed infra '{target_id}' not found") })),
+        )
+    })?;
+    let base = resolve_active_infra_base_url(&state, &spec).await;
+    if base.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("no active endpoint for host '{target_id}'") })),
+        ));
+    }
+    crate::extensions::validate_outbound_http_url(&base, &[]).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(10), false)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    let mut forwarded = req.clone();
+    forwarded.infra_id = Some("local-pc".into());
+    let mut http_req = client
+        .post(format!("{base}/infra/v1/compute/caches/clear"))
+        .json(&forwarded);
+    if let Some(tok) =
+        resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, &base, false).await
+    {
+        http_req = http_req.bearer_auth(tok);
+    }
+    let resp = http_req.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("remote cache clear failed: {e}") })),
+        )
+    })?;
+    let status = resp.status();
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 128 * 1024)
+        .await
+        .unwrap_or_default();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "ok": status.is_success() }));
+    if !status.is_success() {
+        return Err((status, Json(body)));
+    }
+    Ok(Json(body))
+}
+
+/// `GET /infra/v1/compute/caches` — Remote station endpoint listing persistent build caches.
+pub async fn infra_v1_compute_caches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let caches = list_local_compute_caches(&state);
+    let cfg = get_local_infra_config(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "infra_id": "local-pc",
+        "max_cache_mb": cfg.compute_policy.max_cache_mb,
+        "caches": caches,
+    })))
+}
+
+/// `POST /infra/v1/compute/caches/clear` — Remote station endpoint clearing persistent build caches.
+pub async fn infra_v1_compute_clear_caches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClearComputeCacheRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let (cleared, freed_bytes) = clear_local_compute_caches(&state, &req).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "infra_id": "local-pc",
+        "cleared_count": cleared,
+        "freed_bytes": freed_bytes,
+        "freed_mb": freed_bytes / (1024 * 1024),
+    })))
+}
+
+/// `PUT /infra/v1/compute/policy` — Authenticated peer endpoint to update this station's compute policy.
+pub async fn infra_v1_compute_update_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateComputePolicyRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let (policy, terminated) = update_local_compute_policy(&state, &req).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let (accepting, reason) = policy.availability();
+    Ok(Json(json!({
+        "ok": true,
+        "infra_id": "local-pc",
+        "policy": policy,
+        "accepting_jobs": accepting,
+        "availability_reason": reason,
+        "jobs_terminated": terminated,
     })))
 }
 
@@ -7985,6 +9110,9 @@ pub async fn infra_v1_compute_capabilities(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _tenant = check_local_infra_auth(&state, &headers).await?;
     let cfg = get_local_infra_config(&state);
+    state.compute.sync_preferred_container_runtime(
+        cfg.compute_policy.preferred_container_runtime.as_deref(),
+    );
     let caps = state.compute.probe_local_capabilities();
     let (accepting, reason) = cfg.compute_policy.availability();
     Ok(Json(json!({
@@ -8000,9 +9128,10 @@ pub async fn infra_v1_compute_capabilities(
 }
 
 /// Security (SRV-R6-H3): Unconditionally bind remote `/infra/v1/compute/exec` requests to the
-/// authenticated peer tenant and strip local project/workspace/artifact references so a remote
-/// peer cannot spoof a local agent identity, exfiltrate another project's workspace, or write
-/// artifacts into local projects. Inline `workspace_patch` and validated `cache_volume` continue to work.
+/// authenticated peer tenant and strip local project/workspace references so a remote peer cannot
+/// spoof a local agent identity or read/write another local project on this host. Validated
+/// relative `fetch_artifacts` paths are preserved and packed back as an in-memory archive from
+/// the ephemeral `sandbox_dir` (never touching any local workspace on this host).
 fn sanitize_remote_compute_exec_request(req: &mut ComputeExecRequest, tenant: &str) {
     req.infra_id = "local-pc".into();
     req.access_tier = ComputeAccessTier::IsolatedBuild;
@@ -8012,7 +9141,13 @@ fn sanitize_remote_compute_exec_request(req: &mut ComputeExecRequest, tenant: &s
     req.sync_dry_run = false;
     req.sync_commit = None;
     req.sync_archive_path = None;
-    req.fetch_artifacts.clear();
+    req.fetch_artifacts = req
+        .fetch_artifacts
+        .iter()
+        .filter_map(|p| validate_artifact_path(p).ok())
+        .map(|pb| pb.to_string_lossy().replace('\\', "/"))
+        .take(32)
+        .collect();
     req.delegated_grant = None;
 }
 
@@ -8091,7 +9226,9 @@ pub async fn infra_v1_compute_exec(
     // (never blind operator_bypass).
     sanitize_remote_compute_exec_request(&mut req, &tenant);
     let host_label = local_host_display_name(&state);
-    match start_compute_job_inner(&state, req, false, verified_delegated, Some(host_label)).await {
+    match start_compute_job_inner(&state, req, false, verified_delegated, Some(host_label), None)
+        .await
+    {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
         Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
     }
@@ -9917,7 +11054,11 @@ mod tests {
             container_image: None,
             timeout_secs: Some(30),
             env: BTreeMap::new(),
-            fetch_artifacts: vec!["target/release/bin".into()],
+            fetch_artifacts: vec![
+                "target/release/bin".into(),
+                "../etc/passwd".into(),
+                "/etc/shadow".into(),
+            ],
             project_id: Some("secret-project".into()),
             requester_entity_id: Some("spoofed-local-admin-agent".into()),
             workspace_patch: Some("diff --git a/x b/x\n".into()),
@@ -9942,7 +11083,9 @@ mod tests {
         );
         assert!(req.project_id.is_none());
         assert_eq!(req.sync_workspace, ComputeWorkspaceSyncMode::None);
-        assert!(req.fetch_artifacts.is_empty());
+        // Valid relative artifact paths are preserved (packed in-memory from sandbox_dir),
+        // while traversal and absolute paths are unconditionally stripped.
+        assert_eq!(req.fetch_artifacts, vec!["target/release/bin".to_string()]);
         assert_eq!(
             req.workspace_patch.as_deref(),
             Some("diff --git a/x b/x\n"),
@@ -10610,6 +11753,9 @@ mod tests {
                 max_disk_mb: 1024,
                 sandbox_dir: tmp.clone(),
                 cache_volume_dir: None,
+                max_cache_mb: None,
+                enforce_cpu_mem: true,
+                container_cleanup: None,
                 job_id: "cjob_mem".into(),
             }),
         )
@@ -11164,6 +12310,9 @@ mod tests {
                 max_disk_mb: 1,
                 sandbox_dir: sbx.clone(),
                 cache_volume_dir: Some(cache.clone()),
+                max_cache_mb: None,
+                enforce_cpu_mem: true,
+                container_cleanup: None,
                 job_id: "cjob_cache_disk".into(),
             }),
         )
@@ -11318,5 +12467,161 @@ mod tests {
             format_container_host_path_for_runtime(win_path, "wsl-docker-root:Ubuntu"),
             "/mnt/c/Users/alice/.metrodeck/compute/sandboxes/job1"
         );
+    }
+
+    #[test]
+    fn ore_feedback_seatbelt_ps_limits_preferred_runtime_artifacts_and_caches() {
+        // 1. macOS Seatbelt profile allows `/bin/ps` for same-sandbox processes ONLY
+        let sbpl = build_macos_seatbelt_profile(
+            Path::new("/tmp/sbx"),
+            None,
+            Some(Path::new("/Users/alice")),
+            &[],
+        );
+        assert!(sbpl.contains("(deny process-info*)"));
+        assert!(sbpl.contains("(allow process-info-listpids (target same-sandbox))"));
+        assert!(sbpl.contains("(allow process-info-pidinfo (target same-sandbox))"));
+        assert!(sbpl.contains("(allow process-info-rusage (target same-sandbox))"));
+        assert!(sbpl.contains("(allow sysctl-read)"));
+        assert!(!sbpl.contains("(allow process-info*)"));
+
+        // 2. Container disk limits report honest active enforcement
+        let lim = describe_limits_enforcement(ComputeIsolationMode::Container, ComputeJobPriority::Low);
+        assert_eq!(lim.disk, "enforced");
+        assert!(lim.disk_enforced);
+        assert_eq!(
+            lim.disk_enforcement_scope.as_deref(),
+            Some("workspace_cache_and_tmpfs")
+        );
+
+        // 3. 50 MiB upload archive cap
+        assert_eq!(MAX_WORKSPACE_ARCHIVE_BYTES, 50 * 1024 * 1024);
+
+        // 4. Preferred container runtime validation
+        assert_eq!(validate_preferred_container_runtime("auto"), None);
+        assert_eq!(
+            validate_preferred_container_runtime("wsl_docker").as_deref(),
+            Some("wsl_docker")
+        );
+        assert_eq!(
+            validate_preferred_container_runtime("docker_desktop").as_deref(),
+            Some("docker_desktop")
+        );
+        assert_eq!(
+            validate_preferred_container_runtime("wsl-docker:Ubuntu-24.04").as_deref(),
+            Some("wsl-docker:Ubuntu-24.04")
+        );
+        assert_eq!(validate_preferred_container_runtime("wsl-docker:../bad"), None);
+
+        // 5. Remote artifact pack + extract round-trips files AND directories safely
+        let tmp = std::env::temp_dir().join(format!("mdt-ore-art-{}", Uuid::now_v7().simple()));
+        let sbx = tmp.join("sbx");
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(sbx.join("reports/sub")).unwrap();
+        std::fs::write(sbx.join("summary.txt"), b"ok-summary").unwrap();
+        std::fs::write(sbx.join("reports/sub/test.log"), b"log-body").unwrap();
+        let requested = vec![PathBuf::from("summary.txt"), PathBuf::from("reports")];
+        let (names, arch_b64) = pack_sandbox_artifacts_archive_safely(&sbx, &requested);
+        assert_eq!(names.len(), 2);
+        let b64 = arch_b64.expect("packed archive must be present");
+        let extracted = extract_remote_artifacts_archive_safely(
+            &b64,
+            &dst,
+            Path::new(".metrodeck/artifacts/cjob_test"),
+        );
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join(".metrodeck/artifacts/cjob_test/summary.txt")).unwrap(),
+            "ok-summary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join(".metrodeck/artifacts/cjob_test/reports/sub/test.log"))
+                .unwrap(),
+            "log-body"
+        );
+
+        // 6. Persistent per-project build caches list + clear
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let vol = local_compute_root_dir(&state)
+            .join("volumes")
+            .join("proj_ore")
+            .join("cargo-target");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(vol.join("artifact.rlib"), vec![0u8; 4096]).unwrap();
+
+        let listed = list_local_compute_caches(&state);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].scope, "proj_ore");
+        assert_eq!(listed[0].name, "cargo-target");
+        assert_eq!(listed[0].file_count, 1);
+        assert_eq!(listed[0].size_bytes, 4096);
+
+        let (cleared, freed) = clear_local_compute_caches(
+            &state,
+            &ClearComputeCacheRequest {
+                infra_id: Some("local-pc".into()),
+                scope: Some("proj_ore".into()),
+                name: Some("cargo-target".into()),
+                clear_all: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(freed, 4096);
+        assert!(list_local_compute_caches(&state).is_empty());
+
+        // 7. Durable job hydration across restart via SQLite
+        let now = Utc::now();
+        let job_rec = ComputeJobRecord {
+            job_id: "cjob_persist_1".into(),
+            infra_id: "local-pc".into(),
+            infra_name: "Local".into(),
+            project_id: Some("proj_ore".into()),
+            requester_entity_id: Some("ore-2".into()),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation_used: ComputeIsolationMode::SandboxDir,
+            command: "cargo test".into(),
+            workdir: None,
+            status: ComputeJobStatus::Succeeded,
+            exit_code: Some(0),
+            stdout_tail: "all tests passed".into(),
+            stderr_tail: String::new(),
+            artifacts_fetched: vec!["summary.txt".into()],
+            artifacts_archive_b64: None,
+            error: None,
+            kill_reason: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            duration_ms: Some(1234),
+            effective_cpus: Some(4.0),
+            effective_memory_mb: Some(16384),
+            effective_disk_mb: Some(65536),
+            priority: ComputeJobPriority::Low,
+            cache_volume: Some("cargo-target".into()),
+            limits_enforcement: None,
+            isolation_details: None,
+            sync_manifest: None,
+            container_runtime: None,
+            host_version: Some("0.3.29".into()),
+        };
+        state.compute.insert_job(job_rec);
+        state.compute.persist_recent_jobs_to_store(&state);
+
+        // Fresh ComputeManager sharing the same store hydrates the completed job cleanly!
+        let fresh_mgr = ComputeManager::new();
+        let hydrated = fresh_mgr
+            .get_job_and_mark_fetched(&state, "cjob_persist_1")
+            .expect("persisted job must hydrate across daemon restart");
+        assert_eq!(hydrated.exit_code, Some(0));
+        assert_eq!(hydrated.stdout_tail, "all tests passed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
