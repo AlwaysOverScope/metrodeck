@@ -417,19 +417,24 @@ class DurableStorage {
             event: JSON.parse(JSON.stringify(ev)),
           });
         }
-        // Keep each server's cached events independently bounded to 250 so switching between
-        // a high-seq homelab and a low-seq local daemon never prunes the new server's events!
+        // Keep each server's cached events independently bounded to 250 without reading/sorting
+        // the entire store on every flush when already at or under the cap.
         const idx = store.index('by_server');
-        const rowsReq = idx.getAll(IDBKeyRange.only(scope));
-        rowsReq.onsuccess = () => {
-          const rows = (rowsReq.result as Array<{ key: string; seq: number }>) ?? [];
-          if (rows.length > 250) {
-            rows.sort((a, b) => a.seq - b.seq);
-            const excess = rows.length - 250;
-            for (let i = 0; i < excess; i++) {
-              store.delete(rows[i].key);
+        const range = IDBKeyRange.only(scope);
+        const countReq = idx.count(range);
+        countReq.onsuccess = () => {
+          if ((countReq.result ?? 0) <= 250) return;
+          const rowsReq = idx.getAll(range);
+          rowsReq.onsuccess = () => {
+            const rows = (rowsReq.result as Array<{ key: string; seq: number }>) ?? [];
+            if (rows.length > 250) {
+              rows.sort((a, b) => a.seq - b.seq);
+              const excess = rows.length - 250;
+              for (let i = 0; i < excess; i++) {
+                store.delete(rows[i].key);
+              }
             }
-          }
+          };
         };
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();

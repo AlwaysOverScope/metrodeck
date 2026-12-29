@@ -449,13 +449,26 @@ fn cli_reported_tunnels_from(
 
 /// Mesh tunnels reported by the products' own CLIs; used where interfaces can't be listed
 /// (Windows) or as a fallback. The routing check still applies to these.
-fn cli_reported_tunnels() -> Vec<MeshTunnel> {
-    let ts = crate::infra_registry::detect_tailscale_summary();
-    let nb = crate::infra_registry::detect_netbird_summary();
+///
+/// When `force_fresh` is true (used during cache refreshes and empty-mesh recovery), runs the
+/// synchronous CLI probe directly instead of the SWR wrapper so an expired `net_routes` snapshot
+/// can never re-stamp a stale `active: false` result for another full TTL window.
+fn cli_reported_tunnels_inner(force_fresh: bool) -> Vec<MeshTunnel> {
+    let (ts, nb) = if force_fresh {
+        (
+            crate::infra_registry::refresh_tailscale_summary_sync(),
+            crate::infra_registry::refresh_netbird_summary_sync(),
+        )
+    } else {
+        (
+            crate::infra_registry::detect_tailscale_summary(),
+            crate::infra_registry::detect_netbird_summary(),
+        )
+    };
     cli_reported_tunnels_from(&ts, &nb)
 }
 
-fn detect_tunnels() -> Vec<MeshTunnel> {
+fn detect_tunnels_inner(force_fresh_cli: bool) -> Vec<MeshTunnel> {
     let installed = installed_products();
     let interfaces = list_interfaces();
     let mut tunnels: Vec<MeshTunnel> =
@@ -479,7 +492,7 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
         let ts_iface_down = interfaces
             .iter()
             .any(|i| i.name.to_ascii_lowercase().starts_with("tailscale") && !i.up);
-        for t in cli_reported_tunnels() {
+        for t in cli_reported_tunnels_inner(force_fresh_cli) {
             if ts_iface_down && t.product == MeshProduct::Tailscale {
                 continue;
             }
@@ -491,9 +504,24 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
     tunnels
 }
 
+fn detect_tunnels() -> Vec<MeshTunnel> {
+    detect_tunnels_inner(false)
+}
+
 const SNAPSHOT_TTL: Duration = Duration::from_secs(45);
+/// Short negative TTL when no mesh VPN tunnel was detected so waking from sleep or reconnecting
+/// Tailscale recovers in seconds instead of locking out OIDC peers for 45–90 seconds.
+const EMPTY_SNAPSHOT_TTL: Duration = Duration::from_secs(3);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(20);
 const DNS_CACHE_MAX_ENTRIES: usize = 64;
+
+fn snapshot_ttl_for(tunnels: &[MeshTunnel]) -> Duration {
+    if tunnels.is_empty() {
+        EMPTY_SNAPSHOT_TTL
+    } else {
+        SNAPSHOT_TTL
+    }
+}
 
 struct MeshSnapshot {
     at: Instant,
@@ -529,7 +557,7 @@ impl Drop for SnapshotRefreshGuard {
 
 fn refresh_mesh_snapshot_sync() -> Arc<Vec<MeshTunnel>> {
     let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = Arc::new(detect_tunnels());
+    let fresh = Arc::new(detect_tunnels_inner(true));
     if let Ok(mut guard) = snapshot_cache().lock() {
         *guard = Some(MeshSnapshot {
             at: Instant::now(),
@@ -570,14 +598,15 @@ fn cache_hostname_dns(host: String, port: u16, addrs: Vec<SocketAddr>, now: Inst
     }
 }
 
-/// Mesh tunnels connected on this machine (cached for 45 seconds, single-flight on cold start,
-/// and non-blocking background refresh on stale hit).
+/// Mesh tunnels connected on this machine (cached for 45 seconds when active, 3 seconds when
+/// empty, single-flight on cold start, and non-blocking background refresh on stale hit).
 pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     let cache = snapshot_cache();
     let mut spawn_bg = false;
     let cached_tunnels = if let Ok(mut guard) = cache.lock() {
         if let Some(ref mut snap) = *guard {
-            if snap.at.elapsed() < SNAPSHOT_TTL {
+            let ttl = snapshot_ttl_for(&snap.tunnels);
+            if snap.at.elapsed() < ttl {
                 return snap.tunnels.clone();
             }
             if !snap.refreshing {
@@ -614,7 +643,7 @@ pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = cache.lock() {
         if let Some(ref snap) = *guard {
-            if snap.at.elapsed() < SNAPSHOT_TTL {
+            if snap.at.elapsed() < snapshot_ttl_for(&snap.tunnels) {
                 return snap.tunnels.clone();
             }
         }
@@ -630,7 +659,9 @@ pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     fresh
 }
 
-/// Drops the cached snapshot and verified DNS cache, e.g. after waking from sleep or a network change.
+/// Drops the cached snapshot, verified DNS cache, and pooled pinned HTTP clients, e.g. after
+/// waking from sleep or a network/VPN change so stale keepalive sockets and negative mesh entries
+/// are never reused.
 pub fn invalidate() {
     if let Ok(mut guard) = snapshot_cache().lock() {
         *guard = None;
@@ -638,6 +669,32 @@ pub fn invalidate() {
     if let Ok(mut guard) = hostname_dns_cache().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = pinned_client_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Rate-limited on-demand mesh refresh used when `assess(url)` is about to fail closed on a
+/// mesh-looking host (`100.64.0.0/10`, `*.ts.net`, `*.netbird.*`) while the cached tunnel list
+/// is empty — recovers within ~2s of Tailscale coming back after sleep without blocking hot paths.
+async fn maybe_refresh_empty_meshes_on_demand() -> Option<Arc<Vec<MeshTunnel>>> {
+    let should_refresh = match snapshot_cache().lock() {
+        Ok(guard) => match &*guard {
+            Some(snap) => snap.tunnels.is_empty() && snap.at.elapsed() >= Duration::from_secs(2),
+            None => true,
+        },
+        Err(_) => false,
+    };
+    if !should_refresh {
+        return None;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(refresh_mesh_snapshot_sync),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
 }
 
 /// The source address the OS would use to reach `dest`. No packets are sent: connecting a UDP
@@ -849,12 +906,26 @@ fn verify_resolved_mesh_addrs(
 /// it resolves to is carried by a connected mesh (or Tailscale dual-stack ULA IPv6 alongside
 /// verified IPv4 mesh addresses); only the verified IPv4 addresses are pinned for the connection.
 pub async fn assess(url: &str) -> RouteAssessment {
-    let tunnels = connected_meshes();
-    let base = assess_sync_with(url, &tunnels, &egress_source);
+    let mut tunnels = connected_meshes();
+    let mut base = assess_sync_with(url, &tunnels, &egress_source);
     if base.credential_safe || base.kind == RouteKind::Invalid {
         return base;
     }
     let Some(p) = parse(url) else { return base };
+    // If we are about to reject a mesh-looking URL while the cached tunnel snapshot is empty
+    // (e.g. right after waking from sleep while Tailscale reconnected), run one rate-limited
+    // synchronous tunnel refresh before failing closed.
+    if tunnels.is_empty() && looks_like_mesh_host(&p.host) {
+        if let Some(refreshed) = maybe_refresh_empty_meshes_on_demand().await {
+            if !refreshed.is_empty() {
+                tunnels = refreshed;
+                base = assess_sync_with(url, &tunnels, &egress_source);
+                if base.credential_safe || base.kind == RouteKind::Invalid {
+                    return base;
+                }
+            }
+        }
+    }
     if p.host.parse::<IpAddr>().is_ok() {
         return base;
     }
@@ -1044,7 +1115,9 @@ pub fn pinned_client(transport: &CredentialTransport, timeout: Duration) -> Opti
             }
             let built = reqwest::Client::builder()
                 .timeout(timeout)
-                .connect_timeout(Duration::from_secs(2))
+                .connect_timeout(Duration::from_secs(4))
+                .pool_idle_timeout(Duration::from_secs(20))
+                .tcp_keepalive(Duration::from_secs(15))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(Arc::new(PinnedResolver {

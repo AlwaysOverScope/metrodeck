@@ -167,6 +167,7 @@ export class DurableSyncEngine {
   private pendingSseEventsToPersist: ServerEvent[] = [];
   private ssePersistTimer: ReturnType<typeof setTimeout> | null = null;
   private sseMetaDirty = false;
+  private desktopHideSuspendTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private cb: SyncEngineCallbacks) {
     this.api = new AeApiClient(() => ({
@@ -454,18 +455,36 @@ export class DurableSyncEngine {
   private handleVisibilityChange = () => {
     if (typeof document === 'undefined') return;
     if (document.visibilityState === 'visible') {
+      if (this.desktopHideSuspendTimer) {
+        clearTimeout(this.desktopHideSuspendTimer);
+        this.desktopHideSuspendTimer = null;
+      }
       if (this.started && !this.livenessTimer) {
         this.startLivenessWatchdog();
       }
       this.handleResume(this.needsReconnectOnVisible);
     } else {
-      // Suspend SSE stream, idle watchdog, liveness timer, and reconnect timers while
-      // backgrounded/minimized so mobile radios and CPUs enter deep sleep with zero periodic wakeups.
-      this.stopSse();
-      this.flushSsePersistenceNow();
-      this.clearTimers();
-      this.stopLivenessWatchdog();
-      this.needsReconnectOnVisible = true;
+      const isMobileUa =
+        typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+      const suspendNow = () => {
+        this.desktopHideSuspendTimer = null;
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') return;
+        this.stopSse();
+        this.flushSsePersistenceNow();
+        this.clearTimers();
+        this.stopLivenessWatchdog();
+        this.needsReconnectOnVisible = true;
+      };
+      if (isMobileUa) {
+        // Suspend immediately on mobile so cellular/Wi-Fi radios enter deep sleep.
+        suspendNow();
+      } else {
+        // On desktop, give quick alt-tabs a 45s grace period before tearing down live SSE so
+        // tabbing away for a few seconds never triggers a reconnect cycle or banner flash.
+        this.flushSsePersistenceNow();
+        if (this.desktopHideSuspendTimer) clearTimeout(this.desktopHideSuspendTimer);
+        this.desktopHideSuspendTimer = setTimeout(suspendNow, 45_000);
+      }
     }
   };
 
@@ -1104,6 +1123,38 @@ export class DurableSyncEngine {
       for (const item of demoted) {
         await durableStorage.upsertOutboxEntry(item).catch(() => {});
       }
+      const sseRecentlyAlive =
+        !isAuth &&
+        Boolean(this.sseAbort) &&
+        Date.now() - this.lastSseActivityAt < 25_000;
+      if (sseRecentlyAlive) {
+        // Live SSE is still flowing (likely a brief remote disk/SQLite stall on `/api/v1/sync`):
+        // keep SSE alive instead of tearing it down and flashing the global disconnect banner,
+        // and quietly retry syncing any pending outbox commands in 3s.
+        this.emitSnapshot();
+        this.syncing = false;
+        this.syncStartedAt = 0;
+        this.syncAbort = null;
+        if (this.started && !this.isOfflineNow()) {
+          if (this.fastRetryTimer) clearTimeout(this.fastRetryTimer);
+          this.fastRetryTimer = setTimeout(() => {
+            this.fastRetryTimer = null;
+            if (
+              this.started &&
+              !this.isOfflineNow() &&
+              filterDeliverableOutboxEntries(
+                this.outbox,
+                this.activeServerKey,
+                this.cb.getManagedInfras?.()
+              ).length > 0
+            ) {
+              void this.syncNow();
+            }
+          }, 3_000);
+        }
+        return false;
+      }
+
       this.stopSse();
       this.emitSnapshot();
       this.syncing = false;
@@ -1304,8 +1355,8 @@ export class DurableSyncEngine {
       headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
     }
 
-    // Handshake guard: 6s on loopback (fast local failure) vs 25s on remote/WAN
-    const handshakeTimeoutMs = isLocalhostUrl(baseUrl) ? 6_000 : 25_000;
+    // Handshake guard: 12s on loopback (survives brief SQLite/SSD contention) vs 25s on remote/WAN
+    const handshakeTimeoutMs = isLocalhostUrl(baseUrl) ? 12_000 : 25_000;
     this.sseConnectTimer = setTimeout(() => {
       this.sseConnectTimer = null;
       if (this.sseAbort === controller) {
@@ -1328,10 +1379,10 @@ export class DurableSyncEngine {
       }
     }, handshakeTimeoutMs);
 
-    // Watchdog: abort half-open zombie sockets after 28s of silence so subway blackholes surface quickly
+    // Watchdog: abort half-open zombie sockets after 40s of silence (>3x 12s server keepalive)
     this.sseIdleTimer = setInterval(() => {
       if (this.sseAbort !== controller || this.isDocumentHidden()) return;
-      if (Date.now() - this.lastSseActivityAt > 28_000) {
+      if (Date.now() - this.lastSseActivityAt > 40_000) {
         this.stopSse();
         if (this.started && !this.isOfflineNow()) {
           void this.syncNow();
@@ -1397,6 +1448,8 @@ export class DurableSyncEngine {
           const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() ?? '';
 
+          const parsedBatch: ServerEvent[] = [];
+          let batchSnapshotDirty = false;
           for (const frame of frames) {
             const lines = frame.split(/\r?\n/);
             const dataLines: string[] = [];
@@ -1418,15 +1471,26 @@ export class DurableSyncEngine {
                   }
                   this.lastSyncedAt = new Date().toISOString();
                   metaUpdated = true;
+                  batchSnapshotDirty = true;
                 }
-                // Batch IndexedDB writes (350ms) so high-frequency SSE bursts never stall Android main thread
-                this.scheduleSsePersistence(ev, metaUpdated);
-                this.emitSnapshot();
-                this.cb.onEvents([ev], true);
+                // Skip IndexedDB persistence for ephemeral live push pings (`seq === 0` or
+                // `agent.transcript_updated`) so high-frequency streaming never thrashes storage.
+                const isEphemeralPing =
+                  ev.seq <= 0 || ev.event_type === 'agent.transcript_updated';
+                if (!isEphemeralPing || metaUpdated) {
+                  this.scheduleSsePersistence(ev, metaUpdated);
+                }
+                parsedBatch.push(ev);
               }
             } catch {
               // Keepalive or non-JSON comment
             }
+          }
+          if (parsedBatch.length > 0) {
+            if (batchSnapshotDirty) {
+              this.emitSnapshot();
+            }
+            this.cb.onEvents(parsedBatch, true);
           }
         }
 
