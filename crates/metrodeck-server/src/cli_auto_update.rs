@@ -1,12 +1,14 @@
 //! Keeps the Claude Code CLI that sessions launch up to date.
 //!
 //! Claude Code's own updater only runs inside an interactive session, and is off entirely when
-//! `autoUpdates` is false in `~/.claude.json`. On a host that only runs agents for MetroDeck, that
-//! leaves the CLI pinned to whatever version was installed first. Model aliases (`opus`,
-//! `sonnet`) are resolved by the CLI, so an old CLI silently keeps sessions on an older model.
+//! `autoUpdates` is false in `~/.claude.json` or `DISABLE_AUTOUPDATER=1` is set. On a host that
+//! only runs agents for MetroDeck (and has not opted out), that leaves the CLI pinned to whatever
+//! version was installed first. Model aliases (`opus`, `sonnet`) are resolved by the CLI, so an
+//! old CLI silently keeps sessions on an older model.
 //!
 //! The daemon therefore runs `claude update` itself: a few minutes after start, then every few
-//! hours. Set `METRODECK_DISABLE_CLI_AUTO_UPDATE=1` to turn this off.
+//! hours — while respecting `METRODECK_DISABLE_CLI_AUTO_UPDATE=1`, `DISABLE_AUTOUPDATER=1`, and
+//! `"autoUpdates": false` in `~/.claude.json`.
 //!
 //! A running session keeps the binary it was started with, so after every check the daemon also
 //! looks for Claude sessions hosted here whose CLI is older than the installed one and restarts
@@ -31,6 +33,7 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DISABLE_ENV: &str = "METRODECK_DISABLE_CLI_AUTO_UPDATE";
+const CLAUDE_DISABLE_AUTOUPDATER_ENV: &str = "DISABLE_AUTOUPDATER";
 const DISABLE_RESTART_ENV: &str = "METRODECK_DISABLE_CLI_AUTO_RESTART";
 /// How often sessions that were busy when found stale are looked at again.
 const RESTART_RECHECK_INTERVAL: Duration = Duration::from_secs(45);
@@ -47,7 +50,10 @@ pub(crate) enum UpdateOutcome {
 }
 
 pub fn spawn_agent_cli_auto_updater(state: AppState) {
-    if state.config.client_only || env_flag_set(DISABLE_ENV) {
+    if state.config.client_only
+        || env_flag_set(DISABLE_ENV)
+        || env_flag_set(CLAUDE_DISABLE_AUTOUPDATER_ENV)
+    {
         tracing::info!("Claude Code auto-update disabled");
         return;
     }
@@ -90,20 +96,75 @@ fn env_value_is_true(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+fn claude_json_auto_updates_disabled_at(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("autoUpdates").and_then(|v| v.as_bool()) == Some(false)
+}
+
+fn claude_json_disables_auto_updates() -> bool {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    home.is_some_and(|h| claude_json_auto_updates_disabled_at(&h.join(".claude.json")))
+}
+
+fn is_sensitive_updater_env_var(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    const BLOCKED_PREFIXES: &[&str] = &["METRODECK_", "AE_", "VAULT_", "AWS_"];
+    const BLOCKED_EXACT: &[&str] = &[
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ];
+    BLOCKED_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || BLOCKED_EXACT.iter().any(|k| upper == *k)
+}
+
+fn scrubbed_updater_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter(|(k, _)| {
+            k.to_str()
+                .map(|s| !is_sensitive_updater_env_var(s))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 async fn update_claude_cli_once() -> Option<UpdateOutcome> {
+    if env_flag_set(DISABLE_ENV)
+        || env_flag_set(CLAUDE_DISABLE_AUTOUPDATER_ENV)
+        || claude_json_disables_auto_updates()
+    {
+        tracing::debug!("Claude Code auto-update opted out via env or ~/.claude.json");
+        return None;
+    }
     let Some(bin) = crate::integrations::resolve_binary_in_path("claude", None) else {
         tracing::debug!("Claude Code not installed; skipping CLI auto-update");
         return None;
     };
     let mut cmd = Command::new(&bin);
     cmd.arg("update")
+        .env_clear()
+        .envs(scrubbed_updater_env(std::env::vars_os()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(path) = path_with_dir_first(&bin) {
+    if let Some(path) = path_with_dir_last(&bin) {
         // Without its own folder on PATH the CLI prints a "not in your PATH" warning and some
-        // installs look up helpers by name.
+        // installs look up helpers by name; append rather than prepend so user-writable dirs
+        // cannot shadow system binaries.
         cmd.env("PATH", path);
     }
     let out = match tokio::time::timeout(UPDATE_TIMEOUT, cmd.output()).await {
@@ -143,11 +204,13 @@ async fn update_claude_cli_once() -> Option<UpdateOutcome> {
     Some(outcome)
 }
 
-fn path_with_dir_first(bin: &Path) -> Option<std::ffi::OsString> {
+fn path_with_dir_last(bin: &Path) -> Option<std::ffi::OsString> {
     let dir = bin.parent()?;
-    let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
-    if let Some(cur) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&cur));
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|cur| std::env::split_paths(&cur).collect())
+        .unwrap_or_default();
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.to_path_buf());
     }
     std::env::join_paths(dirs).ok()
 }
@@ -708,5 +771,52 @@ mod tests {
         assert_eq!(installed_version(bin, Some(&same)), Some("2.1.300".into()));
         assert_eq!(installed_version(bin, Some(&UpdateOutcome::Unknown)), None);
         assert_eq!(installed_version(bin, None), None);
+    }
+
+    #[test]
+    fn honors_claude_json_auto_updates_false_and_scrubs_env_and_appends_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-cli-upd-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join(".claude.json");
+        std::fs::write(&cfg, r#"{"autoUpdates": false}"#).unwrap();
+        assert!(claude_json_auto_updates_disabled_at(&cfg));
+        std::fs::write(&cfg, r#"{"autoUpdates": true}"#).unwrap();
+        assert!(!claude_json_auto_updates_disabled_at(&cfg));
+        std::fs::write(&cfg, r#"{}"#).unwrap();
+        assert!(!claude_json_auto_updates_disabled_at(&cfg));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let sample: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("HOME".into(), "/home/dev".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("METRODECK_AUTH_TOKEN".into(), "secret".into()),
+            ("AE_SECRET".into(), "secret".into()),
+            ("VAULT_TOKEN".into(), "secret".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+            ("GITHUB_TOKEN".into(), "ghp_123".into()),
+            ("GH_TOKEN".into(), "ghp_456".into()),
+            ("GITLAB_TOKEN".into(), "glpat_123".into()),
+            ("OPENAI_API_KEY".into(), "sk-1".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant".into()),
+            ("GEMINI_API_KEY".into(), "gm-1".into()),
+            ("GOOGLE_API_KEY".into(), "gg-1".into()),
+        ];
+        let scrubbed = scrubbed_updater_env(sample);
+        let keys: Vec<String> = scrubbed
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(keys, vec!["HOME".to_string(), "LANG".to_string()]);
+
+        let custom_dir = PathBuf::from("/custom/user/local/bin");
+        let joined = path_with_dir_last(&custom_dir.join("claude")).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts.last(), Some(&custom_dir));
+        if parts.len() > 1 {
+            assert_ne!(parts.first(), Some(&custom_dir));
+        }
     }
 }

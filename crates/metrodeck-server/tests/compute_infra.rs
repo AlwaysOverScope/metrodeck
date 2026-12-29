@@ -733,27 +733,40 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     )
     .await;
     assert_eq!(st_cfg, StatusCode::OK);
-    let (st_en, _) = json_request(
+    let (st_en, en_body) = json_request(
         &app_b,
         Method::POST,
         "/api/v1/local-infra",
         Some(json!({
             "enabled": true,
-            "auth_mode": "disabled"
+            "auth_mode": "pairing_token"
         })),
     )
     .await;
-    assert_eq!(st_en, StatusCode::OK);
+    assert_eq!(st_en, StatusCode::OK, "enable local-infra failed: {en_body}");
+    let pairing_token = en_body["pairing_token"]
+        .as_str()
+        .expect("pairing_token returned when enabling pairing_token auth_mode")
+        .to_string();
 
     // Read Machine B's own hostname via /infra/v1/compute/capabilities
-    let (st_caps, caps_body) = json_request(
-        &app_b,
-        Method::GET,
-        "/infra/v1/compute/capabilities",
-        None,
-    )
-    .await;
-    assert_eq!(st_caps, StatusCode::OK);
+    let caps_resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/infra/v1/compute/capabilities")
+                .header("authorization", format!("Bearer {pairing_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps_resp.status(), StatusCode::OK);
+    let caps_bytes = axum::body::to_bytes(caps_resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let caps_body: Value = serde_json::from_slice(&caps_bytes).unwrap();
     let host_b_name = caps_body["capabilities"]["hostname"]
         .as_str()
         .unwrap_or("target-b")
@@ -814,11 +827,11 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             endpoint: format!("http://{addr_b}"),
             endpoints: vec![],
             connectivity: InfraConnectivityMode::Tailscale,
-            auth_mode: InfraAuthMode::Disabled,
+            auth_mode: InfraAuthMode::PairingToken,
             oidc: None,
             allocation_mode: SessionAllocationMode::SharedHost,
             drivers: vec!["local".into()],
-            has_credentials: false,
+            has_credentials: true,
             health: HealthState::Healthy,
             version: None,
             last_seen_at: Some(now),
@@ -837,6 +850,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             updated_at: now,
         })
         .unwrap();
+    metrodeck_server::infra_registry::save_infra_token(&state_a, target_infra_id, &pairing_token)
+        .expect("save pairing token for Machine B on Machine A");
 
     let app_a = build_router(state_a.clone());
 
@@ -879,6 +894,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     let http = reqwest::Client::new();
     let direct_no_grant = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
             "command": "echo no-grant",
@@ -1125,28 +1141,71 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(err_other_session.0, StatusCode::FORBIDDEN);
 
     // 4. Direct verification checks against B for all tamper/replay/scope attacks
-    let mut valid_grant = ComputeDelegatedGrant {
-        rule_id: approved_rule_id.clone(),
-        approval_id: Some(approval_id.to_string()),
-        requester_entity_id: "ore-2-44ddd920".into(),
-        project_id: Some("ore-de252e01".into()),
-        target_infra_id: target_infra_id.into(),
-        target_host: host_b_name.clone(),
+    let make_bound_req = |cmd: &str| ComputeExecRequest {
+        infra_id: "local-pc".into(),
+        command: cmd.into(),
         access_tier: ComputeAccessTier::IsolatedBuild,
-        capability: format!("compute.exec.isolated.{target_infra_id}"),
-        approved_isolation: None,
-        issued_at: Utc::now(),
-        expires_at: Utc::now() + chrono::Duration::seconds(3600),
-        signature: String::new(),
+        isolation: ComputeIsolationMode::Auto,
+        sync_workspace: ComputeWorkspaceSyncMode::None,
+        workdir: None,
+        container_image: None,
+        timeout_secs: None,
+        env: BTreeMap::new(),
+        fetch_artifacts: vec![],
+        project_id: None,
+        requester_entity_id: Some("ore-2-44ddd920".into()),
+        workspace_patch: None,
+        wait: true,
+        max_cpus: None,
+        max_memory_mb: None,
+        max_disk_mb: None,
+        priority: metrodeck_protocol::ComputeJobPriority::Normal,
+        cache_volume: None,
+        sync_dry_run: false,
+        sync_commit: None,
+        sync_archive_path: None,
+        workspace_archive_b64: None,
+        delegated_grant: None,
     };
-    metrodeck_server::compute::sign_delegated_compute_grant(&mut valid_grant, None);
+    let make_valid_grant = |cmd: &str| {
+        let req_for_bind = make_bound_req(cmd);
+        let binding =
+            metrodeck_server::compute::compute_exec_request_binding_sha256(&req_for_bind, None);
+        let mut g = ComputeDelegatedGrant {
+            rule_id: approved_rule_id.clone(),
+            approval_id: Some(approval_id.to_string()),
+            requester_entity_id: "ore-2-44ddd920".into(),
+            project_id: Some("ore-de252e01".into()),
+            target_infra_id: target_infra_id.into(),
+            target_host: host_b_name.clone(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            capability: format!("compute.exec.isolated.{target_infra_id}"),
+            approved_isolation: None,
+            issued_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::seconds(3600),
+            jti: None,
+            proof_expires_at: None,
+            request_binding_sha256: Some(binding),
+            signature: String::new(),
+        };
+        metrodeck_server::compute::sign_delegated_compute_grant(&mut g, Some(&pairing_token))
+            .unwrap();
+        g
+    };
+    let valid_grant = make_valid_grant("echo base");
 
     // 4a. Expired proof -> 403
-    let mut expired_grant = valid_grant.clone();
+    let mut expired_grant = make_valid_grant("echo exp");
     expired_grant.expires_at = Utc::now() - chrono::Duration::seconds(10);
-    metrodeck_server::compute::sign_delegated_compute_grant(&mut expired_grant, None);
+    expired_grant.proof_expires_at = None;
+    metrodeck_server::compute::sign_delegated_compute_grant(
+        &mut expired_grant,
+        Some(&pairing_token),
+    )
+    .unwrap();
     let r_exp = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
             "command": "echo exp",
@@ -1164,9 +1223,10 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     // 4b. Wrong session -> 403
     let r_sess = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
-            "command": "echo wrong-session",
+            "command": "echo base",
             "access_tier": "isolated_build",
             "isolation": "auto",
             "requester_entity_id": "other-session",
@@ -1179,13 +1239,18 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(r_sess.status(), StatusCode::FORBIDDEN);
 
     // 4c. Wrong host -> 403
-    let mut wrong_host_grant = valid_grant.clone();
+    let mut wrong_host_grant = make_valid_grant("echo wrong-host");
     wrong_host_grant.target_infra_id = "host-alices-mbp-01a267f3".into();
     wrong_host_grant.target_host = "Alices-MBP-Other".into();
     wrong_host_grant.capability = "compute.exec.isolated.host-alices-mbp-01a267f3".into();
-    metrodeck_server::compute::sign_delegated_compute_grant(&mut wrong_host_grant, None);
+    metrodeck_server::compute::sign_delegated_compute_grant(
+        &mut wrong_host_grant,
+        Some(&pairing_token),
+    )
+    .unwrap();
     let r_host = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
             "command": "echo wrong-host",
@@ -1203,9 +1268,10 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     // 4d. Higher tier than approved (`direct_ssh`) -> 403
     let r_tier = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
-            "command": "echo ssh-escalate",
+            "command": "echo base",
             "access_tier": "direct_ssh",
             "isolation": "direct_ssh",
             "requester_entity_id": "ore-2-44ddd920",
@@ -1218,10 +1284,11 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(r_tier.status(), StatusCode::FORBIDDEN);
 
     // 4e. Altered/tampered proof (mutated expiry after signing) -> 403
-    let mut tampered_grant = valid_grant.clone();
+    let mut tampered_grant = make_valid_grant("echo tampered");
     tampered_grant.expires_at = Utc::now() + chrono::Duration::seconds(7200);
     let r_tamp = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
             "command": "echo tampered",
@@ -1236,6 +1303,59 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         .unwrap();
     assert_eq!(r_tamp.status(), StatusCode::FORBIDDEN);
 
+    // 4f. Captured valid proof mutated to run a different command -> 403 (CMP-R8-C2 request binding)
+    let r_mut_cmd = http
+        .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
+        .json(&json!({
+            "infra_id": "local-pc",
+            "command": "echo MUTATED-EVIL-COMMAND",
+            "access_tier": "isolated_build",
+            "isolation": "auto",
+            "requester_entity_id": "ore-2-44ddd920",
+            "delegated_grant": valid_grant,
+            "wait": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mut_cmd.status(), StatusCode::FORBIDDEN);
+
+    // 4g. Valid proof succeeds once, then replaying the exact same JTI is rejected 403!
+    let replayable_grant = make_valid_grant("echo replay-once");
+    let r_once = http
+        .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
+        .json(&json!({
+            "infra_id": "local-pc",
+            "command": "echo replay-once",
+            "access_tier": "isolated_build",
+            "isolation": "auto",
+            "requester_entity_id": "ore-2-44ddd920",
+            "delegated_grant": replayable_grant,
+            "wait": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_once.status(), StatusCode::OK);
+    let r_replay = http
+        .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
+        .json(&json!({
+            "infra_id": "local-pc",
+            "command": "echo replay-once",
+            "access_tier": "isolated_build",
+            "isolation": "auto",
+            "requester_entity_id": "ore-2-44ddd920",
+            "delegated_grant": replayable_grant,
+            "wait": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_replay.status(), StatusCode::FORBIDDEN);
+
     // 5. B paused or kill switch engaged -> refused 503 despite valid approval!
     let app_b_ctrl = build_router(state_b.clone());
     let (ks_st, _) = json_request(
@@ -1248,9 +1368,10 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(ks_st, StatusCode::OK);
     let r_paused = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
-            "command": "echo while-paused",
+            "command": "echo base",
             "access_tier": "isolated_build",
             "isolation": "auto",
             "requester_entity_id": "ore-2-44ddd920",
@@ -1273,9 +1394,10 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(ks_off, StatusCode::OK);
     let r_post_ks = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
-            "command": "echo post-ks-replay",
+            "command": "echo base",
             "access_tier": "isolated_build",
             "isolation": "auto",
             "requester_entity_id": "ore-2-44ddd920",
@@ -1288,9 +1410,14 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(r_post_ks.status(), StatusCode::FORBIDDEN);
 
     // 6. Revoking permission rule on A stops further jobs on A AND revokes fresh proof on B!
-    let mut fresh_grant = valid_grant.clone();
+    let mut fresh_grant = make_valid_grant("echo revoked");
     fresh_grant.issued_at = Utc::now() + chrono::Duration::seconds(1);
-    metrodeck_server::compute::sign_delegated_compute_grant(&mut fresh_grant, None);
+    fresh_grant.proof_expires_at = None;
+    metrodeck_server::compute::sign_delegated_compute_grant(
+        &mut fresh_grant,
+        Some(&pairing_token),
+    )
+    .unwrap();
 
     let (del_st, _) = json_request(
         &app_a,
@@ -1304,6 +1431,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     // Direct replay of fresh_grant for the deleted rule_id is now rejected 403 on B!
     let r_revoked = http
         .post(format!("http://{addr_b}/infra/v1/compute/exec"))
+        .bearer_auth(&pairing_token)
         .json(&json!({
             "infra_id": "local-pc",
             "command": "echo revoked",
@@ -2154,4 +2282,262 @@ async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() 
     assert_eq!(restored[0].id, "inflight_test_1");
     assert_eq!(restored[0].sender_entity_id.as_deref(), Some("ore-7-sender"));
     assert_eq!(restored[0].prompt, msg);
+}
+
+#[tokio::test]
+async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cache_volumes_isolate_projects() {
+    let tmp = std::env::temp_dir().join(format!(
+        "mdt-r8-wave2-integ-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let dir_a = tmp.join("a");
+    let dir_b = tmp.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let state_a = AppState::new(
+        AppConfig {
+            credentials_dir: dir_a.join("creds"),
+            workspaces_dir: dir_a.join("ws"),
+            db_path: dir_a.join("a.db"),
+            ..AppConfig::default()
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let state_b = AppState::new(
+        AppConfig {
+            credentials_dir: dir_b.join("creds"),
+            workspaces_dir: dir_b.join("ws"),
+            db_path: dir_b.join("b.db"),
+            ..AppConfig::default()
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let app_a = build_router(state_a.clone());
+    let app_b = build_router(state_b.clone());
+
+    // 1. CAP-R8-H4 / CMP-R8-M2: Unapproved agent calling operator_fleet_run(sync_dry_run=true)
+    //    MUST be denied 403 BEFORE preview_workspace_sync runs!
+    let (st_dry, dry_res) = json_request(
+        &app_a,
+        Method::POST,
+        "/mcp?agent_id=unauth-agent",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_fleet_run",
+                "arguments": {
+                    "infra_id": "local-pc",
+                    "command": "echo hi",
+                    "sync_dry_run": true,
+                    "sync_archive_path": "/etc/passwd"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+    let dry_payload: Value =
+        serde_json::from_str(dry_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dry_payload["ok"], json!(false));
+    assert_eq!(dry_payload["status_code"], json!(403));
+
+    // 2. CAP-R8-H4: Unapproved agent calling operator_fleet_container_engine(action="status")
+    //    MUST be denied 403 when catalog_requires_approval=true!
+    let (st_ce, ce_res) = json_request(
+        &app_a,
+        Method::POST,
+        "/mcp?agent_id=unauth-agent",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_fleet_container_engine",
+                "arguments": {
+                    "infra_id": "local-pc",
+                    "action": "status"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_ce, StatusCode::OK);
+    let ce_payload: Value =
+        serde_json::from_str(ce_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ce_payload["ok"], json!(false));
+    assert_eq!(ce_payload["status_code"], json!(403));
+
+    // 3. CMP-R8-H4: Cross-project remote cache volumes on B must NEVER collide between Project A and Project B!
+    let (st_en, en_body) = json_request(
+        &app_b,
+        Method::POST,
+        "/api/v1/local-infra",
+        Some(json!({
+            "enabled": true,
+            "auth_mode": "pairing_token"
+        })),
+    )
+    .await;
+    assert_eq!(st_en, StatusCode::OK);
+    let pairing_token = en_body["pairing_token"].as_str().unwrap().to_string();
+
+    let caps_resp = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/infra/v1/compute/capabilities")
+                .header("authorization", format!("Bearer {pairing_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let caps_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(caps_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let host_b_name = caps_body["capabilities"]["hostname"]
+        .as_str()
+        .unwrap_or("target-b")
+        .to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener.local_addr().unwrap();
+    let srv_b = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_b).await;
+    });
+
+    let now = Utc::now();
+    state_a
+        .store
+        .upsert_managed_infra(ManagedInfraSpec {
+            id: "host-cache-iso".into(),
+            name: host_b_name,
+            mode: ManagedInfraMode::HostNode,
+            endpoint: format!("http://{addr_b}"),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::PairingToken,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: true,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy::default(),
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    metrodeck_server::infra_registry::save_infra_token(&state_a, "host-cache-iso", &pairing_token)
+        .unwrap();
+
+    for (rule_id, agent_id) in [("rule_proj_a", "agt-proj-a"), ("rule_proj_b", "agt-proj-b")] {
+        state_a
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: rule_id.into(),
+                subject: format!("entity:{agent_id}"),
+                capability: "compute.exec.isolated.host-cache-iso".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "test cross-project isolation".into(),
+            })
+            .unwrap();
+    }
+
+    // Project A writes a secret into cache_volume="shared-name"
+    let job_a = metrodeck_server::compute::start_compute_job(
+        &state_a,
+        ComputeExecRequest {
+            infra_id: "host-cache-iso".into(),
+            command: "echo PROJ_A_SECRET > \"$METRODECK_CACHE_DIR/secret.txt\"".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Auto,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some("proj-alpha".into()),
+            requester_entity_id: Some("agt-proj-a".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: Some("shared-name".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("Project A job should succeed");
+    assert_eq!(job_a.status, ComputeJobStatus::Succeeded);
+
+    // Project B mounts cache_volume="shared-name" -> MUST NOT see Project A's file!
+    let job_b = metrodeck_server::compute::start_compute_job(
+        &state_a,
+        ComputeExecRequest {
+            infra_id: "host-cache-iso".into(),
+            command: "if [ -e \"$METRODECK_CACHE_DIR/secret.txt\" ]; then echo LEAKED; else echo ISOLATED; fi".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Auto,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some("proj-beta".into()),
+            requester_entity_id: Some("agt-proj-b".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: Some("shared-name".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("Project B job should succeed");
+    assert_eq!(job_b.status, ComputeJobStatus::Succeeded);
+    assert!(
+        job_b.stdout_tail.contains("ISOLATED") && !job_b.stdout_tail.contains("LEAKED"),
+        "Project B must NEVER see Project A's cache volume files: {:?}",
+        job_b.stdout_tail
+    );
+
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

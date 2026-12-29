@@ -46,7 +46,7 @@ use crate::infra_registry::{
     check_local_infra_auth, classify_endpoint_transport, collect_local_compute_telemetry,
     effective_infra_auth_mode, fetch_remote_infra_telemetry_for_spec, get_local_infra_config,
     get_resolved_infra_endpoint, maybe_persist_infra_telemetry_snapshot,
-    resolve_active_infra_base_url, resolve_infra_auth_token_fresh,
+    resolve_active_infra_base_url,
     resolve_infra_auth_token_fresh_for_endpoint, shell_single_quote, validate_ssh_target,
     LOCAL_INFRA_SETTING_KEY,
 };
@@ -69,7 +69,9 @@ const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
 const DEFAULT_JOB_MEMORY_MB: u64 = 16_384;
 const DEFAULT_JOB_DISK_MB: u64 = 65_536;
 const MAX_DELEGATED_GRANT_TTL_SECS: i64 = 7 * 86_400;
-const DELEGATED_GRANT_HMAC_DOMAIN: &str = "metrodeck-compute-delegated-grant-v1:";
+const MAX_DELEGATED_PROOF_WINDOW_SECS: i64 = 300;
+const MAX_DELEGATED_GRANT_REPLAY_CACHE: usize = 4096;
+const DELEGATED_GRANT_HMAC_DOMAIN: &str = "metrodeck-compute-delegated-grant-v2:";
 const COMPUTE_REVOKED_GRANTS_SETTING_KEY: &str = "compute_revoked_delegated_grants";
 
 /// Drop guard that securely deletes an ephemeral `0600` SSH key file once a brokered command ends.
@@ -148,6 +150,7 @@ pub struct ComputeManager {
     telemetry_history: Arc<Mutex<HashMap<String, VecDeque<TelemetryHistoryPoint>>>>,
     revoked_delegated_grants: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     delegated_grants_revoked_before: Arc<Mutex<Option<DateTime<Utc>>>>,
+    seen_delegated_jtis: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     /// Set while the daemon waits to restart: no new job starts, running ones finish.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Each running local job's share of its machine's combined budget, by job id.
@@ -229,8 +232,9 @@ impl ComputeManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for (k, exp) in saved.revoked_rule_ids {
-                if exp > now {
-                    map.entry(k).or_insert(exp);
+                let clean = k.trim();
+                if !clean.is_empty() && exp > now {
+                    map.entry(clean.to_string()).or_insert(exp);
                 }
             }
             drop(map);
@@ -312,6 +316,10 @@ impl ComputeManager {
         rule_id: &str,
         issued_at: DateTime<Utc>,
     ) -> bool {
+        let clean_rule_id = rule_id.trim();
+        if clean_rule_id.is_empty() {
+            return true;
+        }
         self.load_revoked_state_from_store(state);
         if let Some(wm) = *self
             .delegated_grants_revoked_before
@@ -327,7 +335,40 @@ impl ComputeManager {
             .revoked_delegated_grants
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.get(rule_id).is_some_and(|exp| *exp > now)
+        map.get(clean_rule_id).is_some_and(|exp| *exp > now)
+    }
+
+    /// Atomically check whether `jti` has already been seen and record it until `proof_expires_at`.
+    /// Returns `true` if `jti` is fresh (first use), or `false` if this is a replay.
+    pub fn check_and_record_delegated_jti(
+        &self,
+        jti: &str,
+        proof_expires_at: DateTime<Utc>,
+    ) -> bool {
+        let clean = jti.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let now = Utc::now();
+        let mut map = self
+            .seen_delegated_jtis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        if map.contains_key(clean) {
+            return false;
+        }
+        if map.len() >= MAX_DELEGATED_GRANT_REPLAY_CACHE {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(clean.to_string(), proof_expires_at);
+        true
     }
 
     /// Record a live resource utilization sample into the per-machine rolling ring buffer.
@@ -1018,52 +1059,435 @@ fn compute_dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn delegated_grant_signing_key(auth_token: Option<&str>) -> ring::hmac::Key {
-    let secret = format!(
-        "{DELEGATED_GRANT_HMAC_DOMAIN}{}",
-        auth_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("disabled")
-    );
-    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes())
-}
-
-fn delegated_grant_canonical_payload(grant: &ComputeDelegatedGrant) -> String {
-    let mut base = format!(
-        "v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        grant.rule_id.trim(),
-        grant.approval_id.as_deref().unwrap_or("").trim(),
-        grant.requester_entity_id.trim(),
-        grant.project_id.as_deref().unwrap_or("").trim(),
-        grant.target_infra_id.trim(),
-        grant.target_host.trim(),
-        grant.access_tier.as_str(),
-        grant.capability.trim(),
-        grant.issued_at.to_rfc3339(),
-        grant.expires_at.to_rfc3339(),
-    );
-    // Keep v1 signature byte-identical when `approved_isolation` is None (backwards compatible
-    // with v0.3.24 peers), while binding explicit isolation approvals cryptographically when set.
-    if let Some(iso) = grant.approved_isolation {
-        base.push_str("\napproved_isolation:");
-        base.push_str(match iso {
-            ComputeIsolationMode::Auto => "auto",
-            ComputeIsolationMode::Vm => "vm",
-            ComputeIsolationMode::Container => "container",
-            ComputeIsolationMode::SandboxDir => "sandbox_dir",
-            ComputeIsolationMode::DirectSsh => "direct_ssh",
-        });
+/// Build a hardened HTTP client for a remote Operator Fleet station endpoint (`base`),
+/// enforcing DNS-pinned OIDC transport (fail-closed) when `auth_mode == Oidc`, and
+/// `build_lan_http_client` (`Policy::none()`, `SsrfBlockingResolver`, `no_proxy()`) otherwise.
+async fn build_verified_compute_http_client(
+    spec: &ManagedInfraSpec,
+    base: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    if crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
+        return Err(format!(
+            "blocked outbound compute URL for '{}' by SSRF guard",
+            spec.name
+        ));
     }
-    base
+    if effective_infra_auth_mode(spec) == InfraAuthMode::Oidc {
+        let Some(tr) = crate::peer_federation::resolve_secure_oidc_peer_transport(base).await
+        else {
+            tracing::warn!(
+                infra_id = %spec.id,
+                endpoint = %base,
+                "Refusing OIDC compute request over insecure/unverified transport"
+            );
+            return Err(format!(
+                "refusing OIDC compute request to '{}' over insecure/unverified transport",
+                spec.name
+            ));
+        };
+        match &tr {
+            crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback => {
+                crate::net_security::build_lan_http_client(timeout, false)
+            }
+            crate::peer_federation::ValidatedOidcTransport::PinnedMesh { .. } => {
+                crate::peer_federation::build_pinned_oidc_client(&tr, timeout).ok_or_else(|| {
+                    format!(
+                        "failed to build pinned OIDC mesh HTTP client for '{}'",
+                        spec.name
+                    )
+                })
+            }
+        }
+    } else {
+        crate::net_security::build_lan_http_client(timeout, false)
+    }
 }
 
-/// Sign a `ComputeDelegatedGrant` in-place using the peer auth bearer token shared with the target host.
-pub fn sign_delegated_compute_grant(grant: &mut ComputeDelegatedGrant, auth_token: Option<&str>) {
-    let payload = delegated_grant_canonical_payload(grant);
-    let key = delegated_grant_signing_key(auth_token);
+fn generate_delegated_grant_jti() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 16];
+    if rng.fill(&mut bytes).is_err() {
+        let fallback = uuid::Uuid::new_v4();
+        bytes.copy_from_slice(fallback.as_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn isolation_mode_wire_str(mode: ComputeIsolationMode) -> &'static str {
+    match mode {
+        ComputeIsolationMode::Auto => "auto",
+        ComputeIsolationMode::Vm => "vm",
+        ComputeIsolationMode::Container => "container",
+        ComputeIsolationMode::SandboxDir => "sandbox_dir",
+        ComputeIsolationMode::DirectSsh => "direct_ssh",
+    }
+}
+
+fn push_binding_lp(buf: &mut String, name: &str, val: &str) {
+    use std::fmt::Write;
+    let _ = write!(buf, "{name}={}:{val};", val.len());
+}
+
+/// Compute a canonical SHA-256 request binding hash for a dispatched `ComputeExecRequest`.
+/// Binds `command`, `container_image`, `isolation`, `approved_isolation`, `max_cpus`,
+/// `max_memory_mb`, `max_disk_mb`, and `cache_volume` so a captured delegated grant can never
+/// be mutated to run a different command, image, resource envelope, or `SandboxDir` downgrade.
+pub fn compute_exec_request_binding_sha256(
+    req: &ComputeExecRequest,
+    approved_isolation: Option<ComputeIsolationMode>,
+) -> String {
+    let mut canonical = String::from("bind-v1;kind=exec;");
+    push_binding_lp(&mut canonical, "command", &req.command);
+    push_binding_lp(
+        &mut canonical,
+        "container_image",
+        req.container_image.as_deref().unwrap_or(""),
+    );
+    push_binding_lp(&mut canonical, "isolation", isolation_mode_wire_str(req.isolation));
+    push_binding_lp(
+        &mut canonical,
+        "approved_isolation",
+        approved_isolation.map(isolation_mode_wire_str).unwrap_or(""),
+    );
+    let cpus_s = req
+        .max_cpus
+        .map(|v| {
+            if v.is_finite() {
+                format!("{v:.6}")
+            } else {
+                "invalid".to_string()
+            }
+        })
+        .unwrap_or_default();
+    push_binding_lp(&mut canonical, "max_cpus", &cpus_s);
+    let mem_s = req.max_memory_mb.map(|v| v.to_string()).unwrap_or_default();
+    push_binding_lp(&mut canonical, "max_memory_mb", &mem_s);
+    let disk_s = req.max_disk_mb.map(|v| v.to_string()).unwrap_or_default();
+    push_binding_lp(&mut canonical, "max_disk_mb", &disk_s);
+    push_binding_lp(
+        &mut canonical,
+        "cache_volume",
+        req.cache_volume.as_deref().unwrap_or(""),
+    );
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+    hex_encode_lower(digest.as_ref())
+}
+
+/// Compute a canonical SHA-256 request binding hash for a dispatched `ContainerEngineRequest`.
+/// Binds `action`, normalized `profile`, `cpus`, `memory_gb`, and `disk_gb` so a captured grant
+/// for `start`/`setup` can never be mutated into `teardown` or a different profile/sizing.
+pub fn compute_container_engine_binding_sha256(req: &ContainerEngineRequest) -> String {
+    let mut canonical = String::from("bind-v1;kind=container_engine;");
+    push_binding_lp(&mut canonical, "action", req.action.as_str());
+    let profile_norm = req
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("metrodeck")
+        .to_ascii_lowercase();
+    push_binding_lp(&mut canonical, "profile", &profile_norm);
+    let cpus_s = req.cpus.map(|v| v.to_string()).unwrap_or_default();
+    push_binding_lp(&mut canonical, "cpus", &cpus_s);
+    let mem_s = req.memory_gb.map(|v| v.to_string()).unwrap_or_default();
+    push_binding_lp(&mut canonical, "memory_gb", &mem_s);
+    let disk_s = req.disk_gb.map(|v| v.to_string()).unwrap_or_default();
+    push_binding_lp(&mut canonical, "disk_gb", &disk_s);
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+    hex_encode_lower(digest.as_ref())
+}
+
+fn delegated_grant_signing_key(auth_token: Option<&str>) -> Result<ring::hmac::Key, String> {
+    let token = auth_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "delegated compute grant signing/verification requires an authenticated peer bearer token (auth_mode=disabled is not permitted)".to_string()
+        })?;
+    let mut secret = Vec::with_capacity(DELEGATED_GRANT_HMAC_DOMAIN.len() + token.len());
+    secret.extend_from_slice(DELEGATED_GRANT_HMAC_DOMAIN.as_bytes());
+    secret.extend_from_slice(token.as_bytes());
+    Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret))
+}
+
+fn validate_delegated_grant_str_field(name: &str, val: &str) -> Result<(), String> {
+    if val != val.trim() {
+        return Err(format!(
+            "delegated grant field '{name}' contains disallowed leading or trailing whitespace"
+        ));
+    }
+    if val
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+    {
+        return Err(format!(
+            "delegated grant field '{name}' contains disallowed control/newline characters"
+        ));
+    }
+    Ok(())
+}
+
+fn push_grant_lp_field(out: &mut String, name: &str, val: &str) -> Result<(), String> {
+    validate_delegated_grant_str_field(name, val)?;
+    use std::fmt::Write;
+    let _ = write!(out, "{name}={}:{val};", val.len());
+    Ok(())
+}
+
+fn delegated_grant_canonical_payload(grant: &ComputeDelegatedGrant) -> Result<String, String> {
+    let mut out = String::from("v=2;");
+    push_grant_lp_field(&mut out, "rule_id", &grant.rule_id)?;
+    push_grant_lp_field(
+        &mut out,
+        "approval_id",
+        grant.approval_id.as_deref().unwrap_or(""),
+    )?;
+    push_grant_lp_field(&mut out, "requester_entity_id", &grant.requester_entity_id)?;
+    push_grant_lp_field(
+        &mut out,
+        "project_id",
+        grant.project_id.as_deref().unwrap_or(""),
+    )?;
+    push_grant_lp_field(&mut out, "target_infra_id", &grant.target_infra_id)?;
+    push_grant_lp_field(&mut out, "target_host", &grant.target_host)?;
+    push_grant_lp_field(&mut out, "access_tier", grant.access_tier.as_str())?;
+    push_grant_lp_field(&mut out, "capability", &grant.capability)?;
+    push_grant_lp_field(
+        &mut out,
+        "approved_isolation",
+        grant
+            .approved_isolation
+            .map(isolation_mode_wire_str)
+            .unwrap_or(""),
+    )?;
+    push_grant_lp_field(&mut out, "issued_at", &grant.issued_at.to_rfc3339())?;
+    push_grant_lp_field(&mut out, "expires_at", &grant.expires_at.to_rfc3339())?;
+    let jti = grant.jti.as_deref().unwrap_or("");
+    push_grant_lp_field(&mut out, "jti", jti)?;
+    let proof_exp_s = grant
+        .proof_expires_at
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default();
+    push_grant_lp_field(&mut out, "proof_expires_at", &proof_exp_s)?;
+    let binding = grant.request_binding_sha256.as_deref().unwrap_or("");
+    push_grant_lp_field(&mut out, "request_binding_sha256", binding)?;
+    Ok(out)
+}
+
+/// Sign a `ComputeDelegatedGrant` in-place using the authenticated peer bearer token shared with
+/// the target host. Fails closed if `auth_token` is absent/empty or any field contains control
+/// characters or leading/trailing whitespace. Auto-populates `jti` and short-lived `proof_expires_at`
+/// if not already set.
+pub fn sign_delegated_compute_grant(
+    grant: &mut ComputeDelegatedGrant,
+    auth_token: Option<&str>,
+) -> Result<(), String> {
+    if grant
+        .jti
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        grant.jti = Some(generate_delegated_grant_jti());
+    }
+    if grant.proof_expires_at.is_none() {
+        let short_exp = grant.issued_at + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS);
+        grant.proof_expires_at = Some(short_exp.min(grant.expires_at));
+    }
+    let key = delegated_grant_signing_key(auth_token)?;
+    let payload = delegated_grant_canonical_payload(grant)?;
     let sig = ring::hmac::sign(&key, payload.as_bytes());
     grant.signature = URL_SAFE_NO_PAD.encode(sig.as_ref());
+    Ok(())
+}
+
+fn extract_verified_jwt_email(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _hdr = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    if claims.get("email_verified").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn verify_delegated_grant_caller_trust(
+    state: &AppState,
+    effective_auth_mode: InfraAuthMode,
+    authenticated_tenant: Option<&str>,
+    provided_bearer_token: &str,
+) -> Result<(), String> {
+    let tenant = authenticated_tenant
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "delegated compute grant requires a verified peer identity".to_string())?;
+    if tenant.eq_ignore_ascii_case("shared") {
+        return Err(
+            "delegated compute grant cannot be accepted for an unauthenticated/shared peer"
+                .to_string(),
+        );
+    }
+
+    match effective_auth_mode {
+        InfraAuthMode::Disabled => Err(
+            "delegated compute grants are forbidden when auth_mode=disabled".to_string(),
+        ),
+        InfraAuthMode::PairingToken => {
+            if tenant != "owner" {
+                return Err(format!(
+                    "delegated compute grant in pairing_token mode requires owner identity, got '{tenant}'"
+                ));
+            }
+            if !state.config.headless {
+                let Some(expected) = crate::infra_registry::load_local_infra_pairing_token(state)
+                else {
+                    return Err(
+                        "delegated compute grant refused: local pairing token is not configured"
+                            .to_string(),
+                    );
+                };
+                if !crate::auth::constant_time_eq(
+                    provided_bearer_token.as_bytes(),
+                    expected.as_bytes(),
+                ) {
+                    return Err(
+                        "delegated compute grant bearer token does not match local pairing token"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        InfraAuthMode::Oidc => {
+            if state.config.headless && tenant == "owner" {
+                return Ok(());
+            }
+            let cfg = get_local_infra_config(state);
+            let verified_email = extract_verified_jwt_email(provided_bearer_token);
+            let mut owner_subs: Vec<String> = Vec::new();
+            let mut owner_emails: Vec<String> = Vec::new();
+            if let Some(ref oidc) = cfg.oidc {
+                if !oidc.admin_subjects.is_empty() || !oidc.admin_emails.is_empty() {
+                    owner_subs.extend(
+                        oidc.admin_subjects
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    );
+                    owner_emails.extend(
+                        oidc.admin_emails
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    );
+                } else {
+                    owner_subs.extend(
+                        state
+                            .config
+                            .oidc_allowed_subs
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    );
+                    owner_emails.extend(
+                        state
+                            .config
+                            .oidc_allowed_emails
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    );
+                    let prof = crate::account_sync::get_or_init_profile(state);
+                    for acct in prof.linked_accounts {
+                        if !acct.subject.trim().is_empty() {
+                            owner_subs.push(acct.subject);
+                        }
+                        if let Some(em) = acct.email.filter(|s| !s.trim().is_empty()) {
+                            owner_emails.push(em);
+                        }
+                    }
+                    if let Some(em) = prof.primary_email.filter(|s| !s.trim().is_empty()) {
+                        owner_emails.push(em);
+                    }
+                    if owner_subs.is_empty() && owner_emails.is_empty() {
+                        owner_subs.extend(
+                            oidc.allowed_subjects
+                                .iter()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty()),
+                        );
+                        owner_emails.extend(
+                            oidc.allowed_emails
+                                .iter()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty()),
+                        );
+                    }
+                }
+            } else {
+                owner_subs.extend(
+                    state
+                        .config
+                        .oidc_allowed_subs
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+                owner_emails.extend(
+                    state
+                        .config
+                        .oidc_allowed_emails
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            if owner_subs.is_empty() && owner_emails.is_empty() {
+                return Err(
+                    "delegated compute grant refused: no OIDC owner/operator identity is configured on this host"
+                        .to_string(),
+                );
+            }
+            let sub_is_owner = owner_subs.iter().any(|s| s == tenant);
+            let email_is_owner = verified_email
+                .as_deref()
+                .is_some_and(|em| owner_emails.iter().any(|a| a.eq_ignore_ascii_case(em)));
+            if !sub_is_owner && !email_is_owner {
+                return Err(format!(
+                    "delegated compute grant refused: OIDC peer '{tenant}' is not an authorized owner/operator"
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn extract_approval_id_from_reason(reason: &str) -> Option<String> {
@@ -1150,15 +1574,72 @@ fn delegated_grant_matches_local_host(
     }
 }
 
-/// Strictly verify a signed `ComputeDelegatedGrant` arriving on `/infra/v1/compute/exec`.
+/// Strictly verify a signed `ComputeDelegatedGrant` arriving on `/infra/v1/compute/exec`
+/// or `/infra/v1/compute/container-engine`.
 pub fn verify_delegated_compute_grant(
     state: &AppState,
     grant: &ComputeDelegatedGrant,
     requested_tier: ComputeAccessTier,
     incoming_requester: Option<&str>,
     provided_bearer_token: Option<&str>,
+    expected_request_binding: Option<&str>,
+    authenticated_tenant: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
     let host_label = local_host_display_name(state);
+
+    // 1. Fail closed whenever local peer authentication is Disabled or bearer token is absent.
+    let cfg = get_local_infra_config(state);
+    let effective_auth_mode = if state.config.headless {
+        state.config.auth_mode
+    } else {
+        cfg.auth_mode
+    };
+    if effective_auth_mode == InfraAuthMode::Disabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required on host '{host_label}': delegated compute grants require authenticated peer transport (PairingToken or OIDC); auth_mode=disabled is not permitted"
+            ),
+        ));
+    }
+    let clean_tok = provided_bearer_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required on host '{host_label}': authenticated peer bearer token required to verify delegated compute grant"
+                ),
+            )
+        })?;
+    verify_delegated_grant_caller_trust(
+        state,
+        effective_auth_mode,
+        authenticated_tenant,
+        clean_tok,
+    )
+    .map_err(|msg| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("permission_required on host '{host_label}': {msg}"),
+        )
+    })?;
+
+    // 2. Reject any leading/trailing whitespace or control/newline characters in ALL grant fields
+    //    (prevents revocation bypasses like `" rule_id "` and delimiter injection).
+    validate_delegated_grant_str_field("signature", &grant.signature).map_err(|msg| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("permission_required on host '{host_label}': {msg}"),
+        )
+    })?;
+    let payload = delegated_grant_canonical_payload(grant).map_err(|msg| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("permission_required on host '{host_label}': {msg}"),
+        )
+    })?;
 
     let allowed_delegated_tier = matches!(
         requested_tier,
@@ -1175,7 +1656,7 @@ pub fn verify_delegated_compute_grant(
         ));
     }
 
-    if grant.rule_id.trim().is_empty() {
+    if grant.rule_id.is_empty() {
         return Err((
             StatusCode::FORBIDDEN,
             format!("permission_required on host '{host_label}': delegated grant missing rule_id"),
@@ -1193,7 +1674,7 @@ pub fn verify_delegated_compute_grant(
                 ),
             )
         })?;
-    if req_entity != grant.requester_entity_id.trim() {
+    if req_entity != grant.requester_entity_id {
         return Err((
             StatusCode::FORBIDDEN,
             format!(
@@ -1235,6 +1716,76 @@ pub fn verify_delegated_compute_grant(
         ));
     }
 
+    // 3. Enforce short-lived proof window (<= 300s from issued_at) and non-empty CSPRNG jti.
+    let jti = grant
+        .jti
+        .as_deref()
+        .filter(|s| {
+            (16..=128).contains(&s.len())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required on host '{host_label}': delegated compute grant missing valid anti-replay jti"
+                ),
+            )
+        })?;
+    let proof_exp = grant.proof_expires_at.ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required on host '{host_label}': delegated compute grant missing proof_expires_at"
+            ),
+        )
+    })?;
+    if proof_exp <= now {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required on host '{host_label}': delegated compute grant proof window has expired"
+            ),
+        ));
+    }
+    let proof_window = proof_exp.signed_duration_since(grant.issued_at).num_seconds();
+    if proof_window <= 0
+        || proof_window > MAX_DELEGATED_PROOF_WINDOW_SECS
+        || proof_exp > grant.expires_at
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required on host '{host_label}': delegated compute grant proof_expires_at exceeds maximum 300s proof window"
+            ),
+        ));
+    }
+
+    // 4. Verify cryptographic request binding against exact dispatched parameters.
+    let bound_hash = grant
+        .request_binding_sha256
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required on host '{host_label}': delegated compute grant missing valid request_binding_sha256"
+                ),
+            )
+        })?;
+    if let Some(expected) = expected_request_binding {
+        if !crate::auth::constant_time_eq(bound_hash.as_bytes(), expected.as_bytes()) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required on host '{host_label}': delegated compute grant request binding mismatch (dispatched request parameters were altered)"
+                ),
+            ));
+        }
+    }
+
     if state
         .compute
         .is_delegated_grant_revoked(state, &grant.rule_id, grant.issued_at)
@@ -1248,26 +1799,8 @@ pub fn verify_delegated_compute_grant(
         ));
     }
 
-    let cfg = get_local_infra_config(state);
-    let auth_required = if state.config.headless {
-        state.config.auth_mode != InfraAuthMode::Disabled
-    } else {
-        cfg.auth_mode != InfraAuthMode::Disabled
-    };
-    let clean_tok = provided_bearer_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if auth_required && clean_tok.is_none() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "permission_required on host '{host_label}': authenticated peer bearer token required to verify delegated compute grant"
-            ),
-        ));
-    }
-
     let sig_bytes = URL_SAFE_NO_PAD
-        .decode(grant.signature.trim())
+        .decode(&grant.signature)
         .map_err(|_| {
             (
                 StatusCode::FORBIDDEN,
@@ -1276,8 +1809,12 @@ pub fn verify_delegated_compute_grant(
                 ),
             )
         })?;
-    let payload = delegated_grant_canonical_payload(grant);
-    let key = delegated_grant_signing_key(clean_tok);
+    let key = delegated_grant_signing_key(Some(clean_tok)).map_err(|msg| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("permission_required on host '{host_label}': {msg}"),
+        )
+    })?;
     ring::hmac::verify(&key, payload.as_bytes(), &sig_bytes).map_err(|_| {
         (
             StatusCode::FORBIDDEN,
@@ -1286,6 +1823,19 @@ pub fn verify_delegated_compute_grant(
             ),
         )
     })?;
+
+    // 5. Only record the single-use `jti` AFTER full cryptographic & scope verification succeeds.
+    if !state
+        .compute
+        .check_and_record_delegated_jti(jti, proof_exp)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required on host '{host_label}': delegated compute grant replay detected (jti already consumed)"
+            ),
+        ));
+    }
 
     Ok(())
 }
@@ -1310,10 +1860,11 @@ pub async fn notify_remote_delegated_grant_revoked(state: &AppState, rule: &Perm
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| spec.endpoint.clone());
     let base = active_ep.trim().trim_end_matches('/');
-    if base.is_empty() || crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
+    if base.is_empty() {
         return;
     }
-    let Ok(http) = crate::net_security::build_lan_http_client(Duration::from_secs(3), false) else {
+    let Ok(http) = build_verified_compute_http_client(&spec, base, Duration::from_secs(3)).await
+    else {
         return;
     };
     let body = json!({
@@ -1323,7 +1874,9 @@ pub async fn notify_remote_delegated_grant_revoked(state: &AppState, rule: &Perm
     let mut r = http
         .post(format!("{base}/infra/v1/compute/grants/revoke"))
         .json(&body);
-    if let Some(tok) = resolve_infra_auth_token_fresh(state, &spec, false).await {
+    if let Some(tok) =
+        resolve_infra_auth_token_fresh_for_endpoint(state, &spec, base, false).await
+    {
         r = r.bearer_auth(tok);
     }
     let _ = r.send().await;
@@ -1331,9 +1884,10 @@ pub async fn notify_remote_delegated_grant_revoked(state: &AppState, rule: &Perm
 
 /// Evaluate least-privilege compute authorization via `PolicyProver`.
 ///
-/// Extra hardening for `ComputeAccessTier::DirectSsh`:
+/// Extra hardening for `ComputeAccessTier::DirectSsh` and `ComputeAccessTier::ContainerEngineSetup`:
 /// - Generic `"*"` capability wildcard rules are stripped before evaluation so a broad
-///   tool allow rule can NEVER accidentally grant direct SSH access to a machine.
+///   tool allow rule can NEVER accidentally grant direct SSH or container engine host lifecycle
+///   control on a machine.
 pub fn check_compute_authorization(
     state: &AppState,
     requester_entity_id: Option<&str>,
@@ -1347,6 +1901,16 @@ pub fn check_compute_authorization(
         rules.retain(|r| {
             r.effect == PolicyEffect::Deny
                 || r.capability.trim().to_ascii_lowercase().starts_with("compute.ssh.")
+        });
+    } else if tier == ComputeAccessTier::ContainerEngineSetup {
+        // Container engine lifecycle management MUST have an explicit
+        // compute.container_engine.manage.* allow rule — never generic wildcard "*".
+        rules.retain(|r| {
+            r.effect == PolicyEffect::Deny
+                || r.capability
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("compute.container_engine.manage.")
         });
     }
 
@@ -2048,7 +2612,7 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         && which_exists("bwrap")
         && run_short_probe_command(
             "bwrap",
-            &["--ro-bind", "/", "/", "--", "true"],
+            &["--unshare-pid", "--proc", "/proc", "--ro-bind", "/", "/", "--", "true"],
             Duration::from_millis(1500),
         );
     let lockai_available = which_exists("lock-ai");
@@ -2189,9 +2753,9 @@ pub(crate) fn describe_isolation_details(
                     run_as,
                     enforces: vec![
                         "ephemeral 0700 workspace directory (removed on exit)".into(),
-                        "macOS Seatbelt (sandbox-exec) denying reads/writes to ~/Desktop, ~/Documents, ~/Downloads, ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.config/gh, ~/Library/Keychains, ~/Library/Cookies (with HOMEBREW_NO_SANDBOX=1 to avoid nested sandbox_apply failures)".into(),
+                        "macOS Seatbelt (sandbox-exec) denying all filesystem writes outside sandbox_dir (and optional cache_volume_dir / job tmp subdir / /dev/null / /dev/tty) and blocking reads/writes to MetroDeck state, credentials, other jobs, and sensitive owner files/directories (with HOMEBREW_NO_SANDBOX=1 to avoid nested sandbox_apply failures)".into(),
                         "scrubbed environment variables (host secrets/tokens stripped)".into(),
-                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + directory disk quota, and nice priority scheduling".into(),
+                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + sandbox/cache directory disk quota, and nice priority scheduling".into(),
                         "wall-clock timeout and process-group kill switch".into(),
                     ],
                     does_not_isolate: vec![
@@ -2206,10 +2770,10 @@ pub(crate) fn describe_isolation_details(
                     run_as,
                     enforces: vec![
                         "ephemeral 0700 workspace directory (removed on exit)".into(),
-                        "Linux bubblewrap (bwrap) mount namespace hiding host $HOME behind empty tmpfs with read-only system dirs".into(),
+                        "Linux bubblewrap (bwrap) mount + PID namespace (--unshare-pid --die-with-parent, plus --unshare-ipc/--unshare-uts where supported) always masking host $HOME and daemon data/credentials/env dirs behind empty tmpfs with read-only system dirs and private /proc".into(),
                         "scrubbed environment variables (host secrets/tokens stripped)".into(),
-                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + directory disk quota, and nice priority scheduling".into(),
-                        "wall-clock timeout and process-group kill switch".into(),
+                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + sandbox/cache directory disk quota, and nice priority scheduling".into(),
+                        "wall-clock timeout and PID-namespace + process-group kill switch".into(),
                     ],
                     does_not_isolate: vec![
                         "runs under daemon OS UID in user/mount namespace".into(),
@@ -2287,9 +2851,10 @@ pub(crate) fn describe_limits_enforcement(
                         "default".into()
                     },
                     notes: vec![
-                        "Memory is enforced via a 250ms process-group RSS watchdog that terminates the job process group if total RSS exceeds max_memory_mb.".into(),
+                        "Memory is enforced via a 200ms process-group (plus Linux descendant tree) RSS watchdog that terminates the job if total RSS exceeds max_memory_mb.".into(),
                         "CPU is enforced via process-group SIGSTOP/SIGCONT duty-cycle throttling against max_cpus, paired with cooperative CARGO_BUILD_JOBS/RAYON_NUM_THREADS/CMAKE_BUILD_PARALLEL_LEVEL/OMP_NUM_THREADS hints.".into(),
-                        "Disk is enforced via RLIMIT_FSIZE per-file caps plus a sandbox_dir total-size watchdog against max_disk_mb (default 64 GiB).".into(),
+                        "Disk is enforced via RLIMIT_FSIZE per-file caps plus a combined sandbox_dir + cache_volume_dir total-size watchdog against max_disk_mb (default 64 GiB).".into(),
+                        "Process termination enforces PID-namespace reaping when Linux bwrap (--unshare-pid --die-with-parent) is active, plus process-group SIGKILL and /proc descendant & job-tag sweeps so setsid/daemonized children cannot outlive the job.".into(),
                     ],
                 }
             }
@@ -2575,16 +3140,18 @@ pub async fn set_host_kill_switch(
     // Best-effort remote notification so a remote MetroDeck station engages its own local Kill Switch too.
     let mut remote_notified = None;
     if let Some(ref infra) = remote_infra {
-        let base = infra.endpoint.trim().trim_end_matches('/');
-        if !base.is_empty()
-            && crate::extensions::validate_outbound_http_url(base, &[]).is_ok()
-        {
-            let client = crate::net_security::build_lan_http_client(Duration::from_secs(4), false);
-            if let Ok(http) = client {
+        let resolved_ep = resolve_active_infra_base_url(state, infra).await;
+        let base = resolved_ep.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            if let Ok(http) =
+                build_verified_compute_http_client(infra, base, Duration::from_secs(4)).await
+            {
                 let mut r = http
                     .post(format!("{base}/infra/v1/compute/kill-switch"))
                     .json(req);
-                if let Some(tok) = resolve_infra_auth_token_fresh(state, infra, false).await {
+                if let Some(tok) =
+                    resolve_infra_auth_token_fresh_for_endpoint(state, infra, base, false).await
+                {
                     r = r.bearer_auth(tok);
                 }
                 remote_notified = Some(
@@ -2715,7 +3282,7 @@ fn score_catalog_entry(
 async fn fetch_remote_capabilities(
     state: &AppState,
     infra: &ManagedInfraSpec,
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
 ) -> Option<ComputeCapabilities> {
     if let Some(cached) = state.compute.cached_remote_capabilities(&infra.id) {
         return Some(cached);
@@ -2725,11 +3292,11 @@ async fn fetch_remote_capabilities(
     if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
         return None;
     }
-    // Security (SRV-R6-H1): Pre-validate target URL before reqwest so literal metadata IPs
-    // (169.254.169.254, [fd00:ec2::254], 100.100.100.200, etc.) are blocked before TCP dial.
-    if crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
-        return None;
-    }
+    // Security (SRV-R6-H1 & CMP-R8-H2): Pre-validate target URL and enforce DNS-pinned OIDC
+    // transport before dialing so metadata IPs and unpinned/plaintext OIDC endpoints fail closed.
+    let http = build_verified_compute_http_client(infra, base, Duration::from_secs(3))
+        .await
+        .ok()?;
     let send_once = |tok: Option<String>| {
         let mut req = http.get(format!("{base}/infra/v1/compute/capabilities"));
         if let Some(t) = tok {
@@ -2756,7 +3323,10 @@ async fn fetch_remote_capabilities(
     if !resp.status().is_success() {
         return None;
     }
-    let body = resp.json::<Value>().await.ok()?;
+    let raw_bytes = crate::net_security::read_bounded_response_bytes(resp, 512 * 1024)
+        .await
+        .ok()?;
+    let body: Value = serde_json::from_slice(&raw_bytes).ok()?;
     let caps = if let Some(caps_val) = body.get("capabilities") {
         serde_json::from_value::<ComputeCapabilities>(caps_val.clone()).ok()
     } else {
@@ -3711,12 +4281,53 @@ pub(crate) async fn prepare_workspace_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Security (CMP-R8-M2): Always return a single uniform error message for any rejected
+        // path (whether missing, outside allowed roots, or symlink/non-regular) to eliminate
+        // host file-existence oracles.
+        const UNIFORM_SYNC_PATH_ERR: &str =
+            "sync_archive_path is not accessible within the authorized workspace or session uploads directory";
+
         let ws = resolve_effective_workspace_dir(
             state,
             req.requester_entity_id.as_deref(),
             req.project_id.as_deref(),
         );
-        let uploads_dir = crate::routes::api::uploads_root_dir(state);
+        let uploads_root = crate::routes::api::uploads_root_dir(state);
+        // Security (CMP-R8-M2): Scope uploads/ allowlist strictly to this requester's own
+        // upload directory (and agents belonging to `req.project_id`), NEVER global `uploads/`.
+        let mut allowed_upload_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(aid) = req
+            .requester_entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe_aid = crate::routes::api::sanitize_path_segment(aid);
+            if !safe_aid.is_empty() {
+                allowed_upload_dirs.push(uploads_root.join(safe_aid));
+            }
+        }
+        if let Some(pid) = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(sessions) = state.store.list_agent_sessions() {
+                for s in sessions {
+                    if s.project_id.as_deref() == Some(pid) {
+                        let safe_sid = crate::routes::api::sanitize_path_segment(&s.entity_id);
+                        if !safe_sid.is_empty() {
+                            let dir = uploads_root.join(safe_sid);
+                            if !allowed_upload_dirs.contains(&dir) {
+                                allowed_upload_dirs.push(dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let candidate = {
             let p = PathBuf::from(raw_arch);
             if p.is_absolute() {
@@ -3728,7 +4339,7 @@ pub(crate) async fn prepare_workspace_sync(
             }
         };
         let canon = std::fs::canonicalize(&candidate)
-            .map_err(|e| format!("sync_archive_path '{}' not found: {e}", raw_arch))?;
+            .map_err(|_| UNIFORM_SYNC_PATH_ERR.to_string())?;
         let mut allowed = false;
         if let Some(ref ws_dir) = ws {
             if let Ok(cws) = std::fs::canonicalize(ws_dir) {
@@ -3738,22 +4349,22 @@ pub(crate) async fn prepare_workspace_sync(
             }
         }
         if !allowed {
-            if let Ok(cup) = std::fs::canonicalize(&uploads_dir) {
-                if canon.starts_with(&cup) {
-                    allowed = true;
+            for up_dir in &allowed_upload_dirs {
+                if let Ok(cup) = std::fs::canonicalize(up_dir) {
+                    if canon.starts_with(&cup) {
+                        allowed = true;
+                        break;
+                    }
                 }
             }
         }
         if !allowed {
-            return Err(format!(
-                "sync_archive_path '{}' must reside inside the session/project workspace or MetroDeck uploads directory",
-                raw_arch
-            ));
+            return Err(UNIFORM_SYNC_PATH_ERR.to_string());
         }
         let meta = std::fs::symlink_metadata(&canon)
-            .map_err(|e| format!("failed to stat sync_archive_path: {e}"))?;
+            .map_err(|_| UNIFORM_SYNC_PATH_ERR.to_string())?;
         if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err("sync_archive_path must be a regular file".into());
+            return Err(UNIFORM_SYNC_PATH_ERR.to_string());
         }
         if meta.len() > MAX_WORKSPACE_ARCHIVE_BYTES as u64 {
             return Err(format!(
@@ -4071,6 +4682,83 @@ pub(crate) async fn prepare_workspace_sync(
     }
 }
 
+/// Enforce Operator Fleet authorization, target host policy, and kill switch BEFORE running
+/// `preview_workspace_sync` on behalf of an agent (e.g. `operator_fleet_run(sync_dry_run=true)`).
+pub fn authorize_workspace_sync_preview(
+    state: &AppState,
+    req: &ComputeExecRequest,
+) -> Result<(), (StatusCode, String)> {
+    let infra_id = validate_infra_id(&req.infra_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .to_string();
+    let (infra_name, policy) = if infra_id == "local-pc" {
+        let cfg = get_local_infra_config(state);
+        ("Local Host (This Machine)".to_string(), cfg.compute_policy)
+    } else {
+        let spec = state.store.get_managed_infra(&infra_id).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("compute host '{infra_id}' not found"),
+            )
+        })?;
+        (spec.name, spec.compute_policy)
+    };
+    let (accepting, avail_reason) = policy.availability();
+    if !accepting {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("host_paused_or_cut_off: '{infra_name}' is not accepting compute jobs ({avail_reason})"),
+        ));
+    }
+    match req.access_tier {
+        ComputeAccessTier::IsolatedBuild => {
+            if !policy.allow_isolated_builds {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "host '{infra_name}' does not permit isolated build offloading (allow_isolated_builds=false)"
+                    ),
+                ));
+            }
+        }
+        ComputeAccessTier::DirectSsh => {
+            if !policy.allow_direct_ssh {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "host '{infra_name}' has Direct SSH elevation disabled (allow_direct_ssh=false)"
+                    ),
+                ));
+            }
+        }
+        ComputeAccessTier::Catalog | ComputeAccessTier::ContainerEngineSetup => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "access_tier for compute execution must be 'isolated_build' or 'direct_ssh'".into(),
+            ));
+        }
+    }
+    let dec = check_compute_authorization(
+        state,
+        req.requester_entity_id.as_deref(),
+        req.project_id.as_deref(),
+        req.access_tier,
+        Some(&infra_id),
+    );
+    if dec.effect != PolicyEffect::Allow {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
+                dec.reason,
+                req.access_tier.as_str(),
+                infra_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Preview exactly what files/bytes would be sent for a workspace sync without executing any job.
 pub async fn preview_workspace_sync(
     state: &AppState,
@@ -4120,8 +4808,9 @@ fn escape_sbpl_string(raw: &str) -> String {
     out
 }
 
-/// Home-relative folders a job must never read or write: the owner's documents and the places
-/// command-line tools keep sign-ins and keys.
+/// Home-relative folders a job must never read or write: the owner's documents, shell/launcher
+/// persistence directories, and places command-line tools keep sign-ins and keys.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SANDBOX_SECRET_HOME_DIRS: &[&str] = &[
     "Desktop",
     "Documents",
@@ -4135,44 +4824,53 @@ const SANDBOX_SECRET_HOME_DIRS: &[&str] = &[
     ".claude",
     ".codex",
     ".gemini",
+    ".local/bin",
     ".password-store",
     ".config/gh",
     ".config/glab-cli",
     ".config/gcloud",
+    "Library/Application Support",
+    "Library/LaunchAgents",
     "Library/Keychains",
     "Library/Cookies",
     "Library/Mail",
     "Library/Messages",
 ];
 
-/// Home-relative files a job must never read or write, for the same reason.
+/// Home-relative files a job must never read or write (credentials & shell startup profiles).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SANDBOX_SECRET_HOME_FILES: &[&str] = &[
     ".claude.json",
     ".netrc",
     ".git-credentials",
     ".npmrc",
     ".pypirc",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
     ".cargo/credentials",
     ".cargo/credentials.toml",
 ];
 
-/// Home-relative folders macOS developer tools write caches into; a job may write there even
-/// though the rest of the owner's home is read-only to it.
-const SANDBOX_WRITABLE_HOME_DIRS: &[&str] = &["Library/Caches", "Library/Developer"];
-
 /// The daemon's own folders a job must not see: its database, credentials, agents' workspaces,
-/// and the compute area that holds every other job's folder. A folder that is (or holds) the
-/// owner's home or the whole disk is left out: hiding it would hide the job's toolchains too.
+/// and the compute area (plus `compute_root/env`) that holds other jobs' folders & env files.
+/// A folder that is (or holds) the owner's home or the whole disk is left out: hiding it would
+/// hide the job's toolchains too.
 pub(crate) fn sandbox_hidden_daemon_dirs(
     state: &AppState,
     real_home: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let compute_root = local_compute_root_dir(state);
     let candidates = [
         state.config.db_path.parent().map(Path::to_path_buf),
         Some(state.config.credentials_dir.clone()),
         Some(state.config.workspaces_dir.clone()),
-        Some(local_compute_root_dir(state)),
+        Some(compute_root.clone()),
+        Some(compute_root.join("env")),
     ];
     for dir in candidates.into_iter().flatten() {
         if !dir.is_absolute() || dir.parent().is_none() {
@@ -4188,19 +4886,24 @@ pub(crate) fn sandbox_hidden_daemon_dirs(
     dirs
 }
 
-/// Build a macOS Seatbelt (`sandbox-exec`) profile for `sandbox_dir`. Everything stays readable
-/// for toolchains (`/opt/homebrew`, `/usr`, `/System`, `/Library/Developer`), except the owner's
-/// secrets and documents and the daemon's own folders (`hidden_dirs`), which other jobs' folders
-/// live in. The owner's home is read-only apart from developer caches, so a job cannot plant
-/// anything there (shell start-up files, launch agents). The job's own folder and cache volume
-/// are allowed last, and later rules win.
+/// Build a hardened macOS Seatbelt (`sandbox-exec`) profile for `sandbox_dir`.
+/// Denies ALL filesystem writes globally by default, re-allowing writes ONLY to `sandbox_dir`,
+/// optional `cache_volume_dir`, a job-scoped `/private/tmp/<job>` subdir, and standard device
+/// sinks (`/dev/null`, `/dev/tty`, `/dev/zero`). System toolchains (`/usr`, `/System`,
+/// `/Library/Frameworks`, `/opt/homebrew`, `/usr/local`) stay readable so compilers/builds work,
+/// while MetroDeck state/credentials/other jobs (`hidden_dirs`) and sensitive owner directories
+/// and files are explicitly denied for both reads and writes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn build_macos_seatbelt_profile(
     sandbox_dir: &Path,
     cache_volume_dir: Option<&Path>,
     real_home: Option<&Path>,
     hidden_dirs: &[PathBuf],
 ) -> String {
-    let mut sbpl = String::from("(version 1)\n(allow default)\n");
+    let mut sbpl = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    sbpl.push_str(
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/zero\"))\n",
+    );
     let esc = |p: &Path| escape_sbpl_string(&p.to_string_lossy());
     // Seatbelt matches the real path a program opens, so a rule written through a symlink
     // (macOS's /var and /tmp are links into /private) would never match anything.
@@ -4213,13 +4916,6 @@ pub(crate) fn build_macos_seatbelt_profile(
     let cache_volume_dir = cache_volume_dir.map(real);
     let cache_volume_dir = cache_volume_dir.as_deref();
     if let Some(home) = real_home {
-        sbpl.push_str(&format!("(deny file-write* (subpath \"{}\"))\n", esc(home)));
-        for rel in SANDBOX_WRITABLE_HOME_DIRS {
-            sbpl.push_str(&format!(
-                "(allow file-write* (subpath \"{}\"))\n",
-                esc(&home.join(rel))
-            ));
-        }
         for rel in SANDBOX_SECRET_HOME_DIRS {
             sbpl.push_str(&format!(
                 "(deny file-read* file-write* (subpath \"{}\"))\n",
@@ -4243,6 +4939,24 @@ pub(crate) fn build_macos_seatbelt_profile(
         "(allow file-read* file-write* (subpath \"{}\"))\n",
         esc(sandbox_dir)
     ));
+    if let Some(job_leaf) = sandbox_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+    {
+        sbpl.push_str(&format!(
+            "(allow file-read* file-write* (subpath \"{}\"))\n",
+            esc(Path::new("/private/tmp").join(job_leaf).as_path())
+        ));
+        sbpl.push_str(&format!(
+            "(allow file-read* file-write* (subpath \"{}\"))\n",
+            esc(Path::new("/tmp").join(job_leaf).as_path())
+        ));
+    }
     if let Some(cache) = cache_volume_dir {
         sbpl.push_str(&format!(
             "(allow file-read* file-write* (subpath \"{}\"))\n",
@@ -4253,46 +4967,34 @@ pub(crate) fn build_macos_seatbelt_profile(
 }
 
 /// `bwrap` arguments that hide what a Linux job must not see, given `--ro-bind / /` already:
-/// the daemon's own folders (holding other jobs' folders) and, when the owner's home stays
-/// visible because the sandbox lives inside it, their secrets. Must come before the job's own
-/// `--bind` mounts, which bwrap then re-creates inside the empty folders.
+/// ALWAYS masks `$HOME` behind an empty `--tmpfs` FIRST (even when `sandbox_dir` lives inside
+/// `$HOME` — `sandbox_dir` and `cache_volume_dir` are subsequently mounted back in with
+/// `--dir`/`--bind`), and explicitly masks daemon data/credentials/compute-env folders (`hidden_dirs`)
+/// with `--tmpfs`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn bwrap_hide_args(
-    sandbox_dir: &Path,
+    _sandbox_dir: &Path,
     real_home: Option<&Path>,
     hidden_dirs: &[PathBuf],
     exists: impl Fn(&Path) -> Option<bool>,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
-    let tmpfs = |args: &mut Vec<std::ffi::OsString>, p: &Path| {
-        args.push("--tmpfs".into());
-        args.push(p.as_os_str().to_os_string());
+    let mut mounted: Vec<PathBuf> = Vec::new();
+    let mut push_tmpfs = |p: &Path| {
+        if !mounted.iter().any(|m| m == p) {
+            args.push("--tmpfs".into());
+            args.push(p.as_os_str().to_os_string());
+            mounted.push(p.to_path_buf());
+        }
     };
     if let Some(home) = real_home {
         if exists(home) == Some(true) {
-            if !sandbox_dir.starts_with(home) {
-                tmpfs(&mut args, home);
-            } else {
-                for rel in SANDBOX_SECRET_HOME_DIRS {
-                    let p = home.join(rel);
-                    if exists(&p) == Some(true) {
-                        tmpfs(&mut args, &p);
-                    }
-                }
-                for rel in SANDBOX_SECRET_HOME_FILES {
-                    let p = home.join(rel);
-                    if exists(&p) == Some(false) {
-                        args.push("--ro-bind".into());
-                        args.push("/dev/null".into());
-                        args.push(p.into_os_string());
-                    }
-                }
-            }
+            push_tmpfs(home);
         }
     }
     for dir in hidden_dirs {
         if exists(dir) == Some(true) {
-            tmpfs(&mut args, dir);
+            push_tmpfs(dir);
         }
     }
     args
@@ -4321,16 +5023,62 @@ async fn export_project_git_patch(ws_dir: &Path) -> Result<String, String> {
 // Child Process Execution with Process-Group Kill Switch
 // =============================================================================
 
+#[cfg(target_os = "linux")]
+fn collect_linux_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = raw.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = raw[rparen + 1..].split_whitespace().collect();
+        if let Some(ppid) = fields.get(1).and_then(|v| v.parse::<u32>().ok()) {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+    let own = std::process::id();
+    let mut out = Vec::new();
+    let mut queue = VecDeque::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_by_ppid.get(&cur) {
+            for &kid in kids {
+                if kid > 1 && kid != own && seen.insert(kid) {
+                    out.push(kid);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid {
         if p <= 1 || p == std::process::id() {
             return;
         }
-        // On Linux, verify via /proc/<pid>/stat that the child is truly its own process-group
-        // leader (pgid == pid) and distinct from our daemon's process group before signaling -pgid.
+        // On Linux, also sweep all `/proc` descendants (including children that called `setsid()`
+        // to escape the original process group) alongside signaling `-pgid`.
         #[cfg(target_os = "linux")]
-        {
+        let descendants = collect_linux_descendant_pids(p);
+        #[cfg(target_os = "linux")]
+        let should_signal_pgid = {
             let pgid_of = |target_pid: u32| -> Option<u32> {
                 let raw = std::fs::read_to_string(format!("/proc/{target_pid}/stat")).ok()?;
                 let rparen = raw.rfind(')')?;
@@ -4340,21 +5088,31 @@ fn kill_process_group(pid: Option<u32>) {
             };
             let own_pgid = pgid_of(std::process::id());
             let target_pgid = pgid_of(p);
-            if target_pgid != Some(p) || target_pgid == own_pgid {
-                return;
+            target_pgid == Some(p) && target_pgid != own_pgid
+        };
+        #[cfg(not(target_os = "linux"))]
+        let should_signal_pgid = true;
+
+        if should_signal_pgid {
+            // Always resume any SIGSTOP-throttled processes right before SIGKILL so no child lingers stopped.
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "CONT", "--", &format!("-{p}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{p}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(target_os = "linux")]
+        for dpid in descendants {
+            unsafe {
+                let _ = libc::kill(dpid as libc::pid_t, libc::SIGCONT);
+                let _ = libc::kill(dpid as libc::pid_t, libc::SIGKILL);
             }
         }
-        // Always resume any SIGSTOP-throttled processes right before SIGKILL so no child lingers stopped.
-        let _ = std::process::Command::new("kill")
-            .args(["-s", "CONT", "--", &format!("-{p}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = std::process::Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{p}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
     #[cfg(windows)]
     if let Some(p) = pid {
@@ -4397,6 +5155,9 @@ pub(crate) struct SandboxResourceLimits {
     pub max_memory_mb: u64,
     pub max_disk_mb: u64,
     pub sandbox_dir: PathBuf,
+    /// Optional mounted persistent cache volume directory counted alongside `sandbox_dir`
+    /// in the periodic disk-usage watchdog so `/cache` cannot bypass `max_disk_mb`.
+    pub cache_volume_dir: Option<PathBuf>,
     /// The job these limits belong to; after the job ends, anything it left running is stopped.
     pub job_id: String,
 }
@@ -4460,6 +5221,8 @@ fn sample_process_group_usage(pgid: u32) -> Option<(u64, f64)> {
     {
         let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let descendants: std::collections::HashSet<u32> =
+            collect_linux_descendant_pids(pgid).into_iter().collect();
         let mut total_rss_bytes: u64 = 0;
         let mut total_cpu_secs: f64 = 0.0;
         let mut found = false;
@@ -4469,9 +5232,9 @@ fn sample_process_group_usage(pgid: u32) -> Option<(u64, f64)> {
             let Some(pid_str) = fname.to_str() else {
                 continue;
             };
-            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            let Some(entry_pid) = pid_str.parse::<u32>().ok() else {
                 continue;
-            }
+            };
             let stat_path = entry.path().join("stat");
             let Ok(raw) = std::fs::read_to_string(&stat_path) else {
                 continue;
@@ -4482,7 +5245,7 @@ fn sample_process_group_usage(pgid: u32) -> Option<(u64, f64)> {
             let fields: Vec<&str> = raw[rparen + 1..].split_whitespace().collect();
             // After `)`: 0=state, 1=ppid, 2=pgrp, ..., 11=utime, 12=stime, ..., 21=rss (pages)
             let pgrp = fields.get(2).and_then(|v| v.parse::<u32>().ok());
-            if pgrp != Some(pgid) {
+            if pgrp != Some(pgid) && !descendants.contains(&entry_pid) {
                 continue;
             }
             found = true;
@@ -4680,13 +5443,19 @@ async fn spawn_and_watch_command(
                     return;
                 }
                 if tick_count % 8 == 0 && disk_limit_bytes > 0 {
-                    let dir_bytes = compute_dir_size_bytes(&lim.sandbox_dir);
+                    let sandbox_bytes = compute_dir_size_bytes(&lim.sandbox_dir);
+                    let cache_bytes = lim
+                        .cache_volume_dir
+                        .as_deref()
+                        .map(compute_dir_size_bytes)
+                        .unwrap_or(0);
+                    let dir_bytes = sandbox_bytes.saturating_add(cache_bytes);
                     if dir_bytes > disk_limit_bytes {
                         let used_mb = dir_bytes / (1024 * 1024);
                         let _ = limit_tx.send((
                             "disk_limit_exceeded".to_string(),
                             format!(
-                                "compute job exceeded max_disk_mb ({} MiB; sandbox_dir used {} MiB)",
+                                "compute job exceeded max_disk_mb ({} MiB; sandbox_dir + cache_volume used {} MiB)",
                                 lim.max_disk_mb, used_mb
                             ),
                         ));
@@ -5251,9 +6020,42 @@ async fn start_compute_job_inner(
                 },
                 issued_at: now,
                 expires_at,
+                jti: None,
+                proof_expires_at: None,
+                request_binding_sha256: None,
                 signature: String::new(),
             }
         })
+    } else {
+        None
+    };
+
+    // Security (CMP-R8-H4): Scope remote cache volumes by a verified composite namespace
+    // SHA-256 prefix of (tenant, grant.project_id, grant.requester_entity_id) when a delegated
+    // grant is present, or per-job isolation when an unbound remote peer runs without a grant,
+    // so Project A and Project B never collide in `volumes/infra-peer_owner/<vol>`.
+    let cache_volume_scope_override: Option<String> = if remote_caller_host_label.is_some() {
+        let tenant = req.requester_entity_id.as_deref().unwrap_or("infra-peer");
+        if let Some(ref grant) = verified_delegated {
+            let mut canonical = String::from("vol-scope-v1;");
+            push_binding_lp(&mut canonical, "tenant", tenant);
+            push_binding_lp(
+                &mut canonical,
+                "project_id",
+                grant.project_id.as_deref().unwrap_or(""),
+            );
+            push_binding_lp(&mut canonical, "requester", &grant.requester_entity_id);
+            let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+            let hex = hex_encode_lower(digest.as_ref());
+            Some(format!("rem_{}", &hex[..24]))
+        } else {
+            let mut canonical = String::from("vol-scope-unbound-v1;");
+            push_binding_lp(&mut canonical, "tenant", tenant);
+            push_binding_lp(&mut canonical, "job_id", &job_id);
+            let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+            let hex = hex_encode_lower(digest.as_ref());
+            Some(format!("rem_job_{}", &hex[..24]))
+        }
     } else {
         None
     };
@@ -5383,6 +6185,7 @@ async fn start_compute_job_inner(
                 effective_disk_mb,
                 Duration::from_secs(timeout_secs),
                 cancel_rx,
+                cache_volume_scope_override.as_deref(),
             )
             .await
         } else if let Some(ref spec) = remote_spec {
@@ -5751,6 +6554,7 @@ async fn run_local_compute_job(
     effective_disk_mb: u64,
     timeout: Duration,
     cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
+    cache_volume_scope_override: Option<&str>,
 ) -> (ExecOutcome, Vec<String>) {
     let compute_root = local_compute_root_dir(state);
     let jobs_parent = compute_root.join("jobs");
@@ -5791,11 +6595,15 @@ async fn run_local_compute_job(
 
     // Optional persistent named cache volume scoped under the daemon's 0700 compute root
     let cache_volume_dir = if let Some(ref vol_name) = req.cache_volume {
-        let scope = sanitize_volume_scope(
-            req.project_id
-                .as_deref()
-                .or(req.requester_entity_id.as_deref()),
-        );
+        let scope = if let Some(override_scope) = cache_volume_scope_override {
+            sanitize_volume_scope(Some(override_scope))
+        } else {
+            sanitize_volume_scope(
+                req.project_id
+                    .as_deref()
+                    .or(req.requester_entity_id.as_deref()),
+            )
+        };
         let volumes_parent = compute_root.join("volumes");
         let scope_dir = volumes_parent.join(&scope);
         let vol_dir = scope_dir.join(vol_name);
@@ -6107,10 +6915,29 @@ async fn run_local_compute_job(
             let mut cmd = if os_sbx_allowed && local_caps.bwrap_available {
                 used_bwrap = true;
                 let mut c = Command::new("bwrap");
-                c.args(["--die-with-parent", "--ro-bind", "/", "/"]);
-                // Hide the owner's home (or only their secrets, when the sandbox lives inside it)
-                // and the daemon's own folders behind empty tmpfs mounts; then bind sandbox_dir and
-                // the cache volume back in, read-write.
+                c.args(["--die-with-parent", "--unshare-pid"]);
+                if run_short_probe_command(
+                    "bwrap",
+                    &[
+                        "--unshare-pid",
+                        "--unshare-ipc",
+                        "--unshare-uts",
+                        "--proc",
+                        "/proc",
+                        "--ro-bind",
+                        "/",
+                        "/",
+                        "--",
+                        "true",
+                    ],
+                    Duration::from_millis(800),
+                ) {
+                    c.args(["--unshare-ipc", "--unshare-uts"]);
+                }
+                c.args(["--ro-bind", "/", "/"]);
+                // ALWAYS mount `--tmpfs $HOME` FIRST (even when sandbox_dir lives inside $HOME)
+                // and explicitly mask daemon data, credentials, and compute_root/env dirs behind
+                // empty tmpfs mounts; then mount `--dir`/`--bind` for sandbox_dir and cache_volume_dir.
                 c.args(bwrap_hide_args(
                     &sandbox_dir,
                     real_home.as_deref(),
@@ -6118,8 +6945,14 @@ async fn run_local_compute_job(
                     |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
                 ));
                 c.args(["--dev", "/dev", "--proc", "/proc"]);
+                if let Some(parent) = sandbox_dir.parent() {
+                    c.arg("--dir").arg(parent);
+                }
                 c.arg("--bind").arg(&sandbox_dir).arg(&sandbox_dir);
                 if let Some(ref vol_dir) = cache_volume_dir {
+                    if let Some(vparent) = vol_dir.parent() {
+                        c.arg("--dir").arg(vparent);
+                    }
                     c.arg("--bind").arg(vol_dir).arg(vol_dir);
                 }
                 c.arg("--chdir").arg(&sandbox_dir);
@@ -6286,6 +7119,7 @@ async fn run_local_compute_job(
                     max_memory_mb: effective_memory_mb,
                     max_disk_mb: effective_disk_mb,
                     sandbox_dir: sandbox_dir.clone(),
+                    cache_volume_dir: cache_volume_dir.clone(),
                     job_id: job_id.to_string(),
                 }),
             )
@@ -6409,10 +7243,13 @@ async fn run_remote_compute_job(
                 }
             }
 
-            let client = match crate::net_security::build_lan_http_client(
+            let client = match build_verified_compute_http_client(
+                spec,
+                base,
                 timeout + Duration::from_secs(15),
-                false,
-            ) {
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     return (
@@ -6429,11 +7266,40 @@ async fn run_remote_compute_job(
                 }
             };
 
-            let mut bearer_tok = resolve_infra_auth_token_fresh(state, spec, false).await;
+            let mut bearer_tok =
+                resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, false).await;
             let mut http_outcome = None;
             for attempt in 0..2 {
+                let approved_iso = forwarded
+                    .delegated_grant
+                    .as_ref()
+                    .and_then(|g| g.approved_isolation);
+                let req_binding =
+                    compute_exec_request_binding_sha256(&forwarded, approved_iso);
                 if let Some(ref mut grant) = forwarded.delegated_grant {
-                    sign_delegated_compute_grant(grant, bearer_tok.as_deref());
+                    let sign_now = Utc::now();
+                    grant.issued_at = sign_now;
+                    grant.jti = Some(generate_delegated_grant_jti());
+                    grant.proof_expires_at = Some(
+                        (sign_now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS))
+                            .min(grant.expires_at),
+                    );
+                    grant.request_binding_sha256 = Some(req_binding);
+                    if let Err(sign_err) =
+                        sign_delegated_compute_grant(grant, bearer_tok.as_deref())
+                    {
+                        return (
+                            ExecOutcome {
+                                status: ComputeJobStatus::Failed,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                kill_reason: None,
+                                error: Some(sign_err),
+                            },
+                            Vec::new(),
+                        );
+                    }
                 }
                 let mut http_req = client
                     .post(format!("{base}/infra/v1/compute/exec"))
@@ -6449,10 +7315,12 @@ async fn run_remote_compute_job(
                     _ = cancel_rx.changed() => None,
                 };
                 if attempt == 0
-                    && spec.auth_mode == InfraAuthMode::Oidc
+                    && effective_infra_auth_mode(spec) == InfraAuthMode::Oidc
                     && matches!(attempt_out, Some(Ok(ref r)) if r.status() == StatusCode::UNAUTHORIZED)
                 {
-                    if let Some(fresh) = resolve_infra_auth_token_fresh(state, spec, true).await {
+                    if let Some(fresh) =
+                        resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, true).await
+                    {
                         if bearer_tok.as_deref() != Some(fresh.as_str()) {
                             bearer_tok = Some(fresh);
                             continue;
@@ -7201,12 +8069,16 @@ pub async fn infra_v1_compute_exec(
     }
 
     let verified_delegated = if let Some(grant) = incoming_grant {
+        let expected_binding =
+            compute_exec_request_binding_sha256(&req, grant.approved_isolation);
         verify_delegated_compute_grant(
             &state,
             &grant,
             incoming_tier,
             incoming_requester.as_deref(),
             provided_bearer.as_deref(),
+            Some(expected_binding.as_str()),
+            Some(tenant.as_str()),
         )
         .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))?;
         Some(grant)
@@ -7312,6 +8184,18 @@ fn validate_container_profile(raw: Option<&str>) -> Result<String, String> {
     {
         return Err(
             "profile must be 1..=32 lowercase chars [a-z0-9_-] starting with an alphanumeric"
+                .into(),
+        );
+    }
+    // Security (CMP-R8-H3): Strictly allow only MetroDeck-owned profile names (`metrodeck` or
+    // `metrodeck-<suffix>`) so stop/teardown can never touch an operator's personal `default` VM.
+    let is_metrodeck_owned = profile == "metrodeck"
+        || profile
+            .strip_prefix("metrodeck-")
+            .is_some_and(|suffix| !suffix.is_empty());
+    if !is_metrodeck_owned {
+        return Err(
+            "profile must be 'metrodeck' or 'metrodeck-<name>' (operator-owned profiles such as 'default' cannot be managed or torn down)"
                 .into(),
         );
     }
@@ -7926,6 +8810,57 @@ async fn manage_container_engine_inner(
                 ),
             ));
         }
+    } else if !operator_bypass {
+        // Security (CAP-R8-H4): Non-operator `status` queries must respect the Kill Switch,
+        // `catalog_visible`, and `catalog_requires_approval` (requiring `Catalog` or
+        // `ContainerEngineSetup` authorization).
+        if policy.kill_switch_engaged || policy.compute_mode == HostComputeMode::Paused {
+            let (_, avail_reason) = policy.availability();
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "host_paused_or_cut_off: '{infra_name}' is cut off/paused ({avail_reason})"
+                ),
+            ));
+        }
+        if !policy.catalog_visible {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required: host '{infra_name}' is not visible in the agent catalog"
+                ),
+            ));
+        }
+        let strict_mode = remote_spec.as_ref().is_some_and(|s| s.strict_mode);
+        if policy.catalog_requires_approval || strict_mode {
+            let cat_dec = check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::Catalog,
+                Some(&infra_id),
+            );
+            let ce_dec = check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::ContainerEngineSetup,
+                Some(&infra_id),
+            );
+            let explicit_deny = (cat_dec.effect == PolicyEffect::Deny
+                && cat_dec.matched_rule_id.is_some())
+                || (ce_dec.effect == PolicyEffect::Deny && ce_dec.matched_rule_id.is_some());
+            let allowed = !explicit_deny
+                && (cat_dec.effect == PolicyEffect::Allow || ce_dec.effect == PolicyEffect::Allow);
+            if !allowed {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "permission_required: inspecting container engine status on '{infra_id}' requires 'catalog' or 'container_engine_setup' access — call operator_fleet_request_access(access_tier='catalog', infra_id='{infra_id}', reason='...') first"
+                    ),
+                ));
+            }
+        }
     }
 
     let mut matched_rule_for_delegation: Option<PermissionRule> = None;
@@ -8012,74 +8947,111 @@ async fn manage_container_engine_inner(
             format!("host '{}' has no reachable MetroDeck daemon endpoint", spec.name),
         ));
     }
-    if let Err(e) = crate::extensions::validate_outbound_http_url(&base, &[]) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!("blocked outbound container-engine URL for '{}': {e}", spec.name),
-        ));
-    }
-    let auth_token =
+    // Security (CMP-R8-H2): Use SSRF-hardened, redirect-disabled, DNS-pinned OIDC client.
+    let http = build_verified_compute_http_client(&spec, &base, Duration::from_secs(660))
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    let mut auth_token =
         resolve_infra_auth_token_fresh_for_endpoint(state, &spec, &base, false).await;
     let mut outbound = req.clone();
     outbound.infra_id = "local-pc".into();
-    outbound.delegated_grant = if is_mutating {
-        if let (Some(rule), Some(requester)) = (
-            matched_rule_for_delegation,
-            req.requester_entity_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            let now = Utc::now();
-            let target_host = state
-                .compute
-                .cached_remote_capabilities(&spec.id)
-                .map(|c| c.hostname)
-                .unwrap_or_else(|| spec.name.clone());
-            let mut grant = ComputeDelegatedGrant {
-                rule_id: rule.id,
-                approval_id: None,
-                requester_entity_id: requester.to_string(),
-                project_id: req.project_id.clone(),
-                target_infra_id: spec.id.clone(),
-                target_host,
-                access_tier: ComputeAccessTier::ContainerEngineSetup,
-                capability: ComputeAccessTier::ContainerEngineSetup.capability_for(Some(&spec.id)),
-                approved_isolation: None,
-                issued_at: now,
-                expires_at: rule
+
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        outbound.delegated_grant = if is_mutating {
+            if let (Some(ref rule), Some(requester)) = (
+                matched_rule_for_delegation.as_ref(),
+                req.requester_entity_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let now = Utc::now();
+                let target_host = state
+                    .compute
+                    .cached_remote_capabilities(&spec.id)
+                    .map(|c| c.hostname)
+                    .unwrap_or_else(|| spec.name.clone());
+                let rule_exp = rule
                     .expires_at
-                    .unwrap_or_else(|| now + chrono::Duration::seconds(1800)),
-                signature: String::new(),
-            };
-            sign_delegated_compute_grant(&mut grant, auth_token.as_deref());
-            Some(grant)
+                    .unwrap_or_else(|| now + chrono::Duration::seconds(1800));
+                let mut grant = ComputeDelegatedGrant {
+                    rule_id: rule.id.clone(),
+                    approval_id: None,
+                    requester_entity_id: requester.to_string(),
+                    project_id: req.project_id.clone(),
+                    target_infra_id: spec.id.clone(),
+                    target_host,
+                    access_tier: ComputeAccessTier::ContainerEngineSetup,
+                    capability: ComputeAccessTier::ContainerEngineSetup
+                        .capability_for(Some(&spec.id)),
+                    approved_isolation: None,
+                    issued_at: now,
+                    expires_at: rule_exp,
+                    jti: Some(generate_delegated_grant_jti()),
+                    proof_expires_at: Some(
+                        (now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS))
+                            .min(rule_exp),
+                    ),
+                    request_binding_sha256: Some(compute_container_engine_binding_sha256(&outbound)),
+                    signature: String::new(),
+                };
+                sign_delegated_compute_grant(&mut grant, auth_token.as_deref())
+                    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+                Some(grant)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(660))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("http client error: {e}")))?;
-    let mut http_req = http
-        .post(format!("{base}/infra/v1/compute/container-engine"))
-        .json(&outbound);
-    if let Some(tok) = auth_token.as_deref() {
-        http_req = http_req.bearer_auth(tok);
+        let mut http_req = http
+            .post(format!("{base}/infra/v1/compute/container-engine"))
+            .json(&outbound);
+        if let Some(tok) = auth_token.as_deref() {
+            http_req = http_req.bearer_auth(tok);
+        }
+        let resp = http_req.send().await.map_err(|e| {
+            let clean = crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("remote /infra/v1/compute/container-engine transport error: {clean}"),
+            )
+        })?;
+        if attempt == 0
+            && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+            && resp.status() == StatusCode::UNAUTHORIZED
+        {
+            if let Some(fresh) =
+                resolve_infra_auth_token_fresh_for_endpoint(state, &spec, &base, true).await
+            {
+                if auth_token.as_deref() != Some(fresh.as_str()) {
+                    auth_token = Some(fresh);
+                    continue;
+                }
+            }
+        }
+        resp_opt = Some(resp);
+        break;
     }
-    let resp = http_req.send().await.map_err(|e| {
-        let clean = crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
+
+    let resp = resp_opt.ok_or_else(|| {
         (
             StatusCode::BAD_GATEWAY,
-            format!("remote /infra/v1/compute/container-engine transport error: {clean}"),
+            format!("no response from '{}' container-engine endpoint", spec.name),
         )
     })?;
     let status_code = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_bytes = crate::net_security::read_bounded_response_bytes(resp, 2 * 1024 * 1024)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("remote container-engine response error from '{}': {e}", spec.name),
+            )
+        })?;
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
     if !status_code.is_success() {
         let err_msg = serde_json::from_str::<Value>(&body_text)
             .ok()
@@ -8113,9 +9085,31 @@ async fn manage_container_engine_inner(
 /// MetroDeck's container engine on this host or a remote Operator Fleet host.
 pub async fn api_manage_container_engine(
     State(state): State<AppState>,
+    verified_op: Option<axum::Extension<crate::auth::VerifiedOperatorAuth>>,
     Json(req): Json<ContainerEngineRequest>,
 ) -> Result<Json<ContainerEngineResponse>, (StatusCode, Json<Value>)> {
-    manage_container_engine(&state, req, true)
+    let is_agent = req
+        .requester_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let auth_enabled = state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled;
+    if auth_enabled && verified_op.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified operator authentication is required on /api/v1/compute/container-engine when daemon auth is enabled"
+            })),
+        ));
+    }
+    let operator_bypass = if auth_enabled {
+        verified_op.is_some() && !is_agent
+    } else {
+        !is_agent
+    };
+    manage_container_engine(&state, req, operator_bypass)
         .await
         .map(Json)
         .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))
@@ -8129,8 +9123,22 @@ pub async fn infra_v1_compute_container_engine(
     headers: HeaderMap,
     Json(mut req): Json<ContainerEngineRequest>,
 ) -> Result<Json<ContainerEngineResponse>, (StatusCode, Json<Value>)> {
-    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let tenant = check_local_infra_auth(&state, &headers).await?;
     let host_label = local_host_display_name(&state);
+
+    let local_cfg = get_local_infra_config(&state);
+    if local_cfg.compute_policy.kill_switch_engaged {
+        let (_, avail_reason) = local_cfg.compute_policy.availability();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "host_paused_or_cut_off: '{host_label}' has emergency kill switch engaged ({avail_reason})"
+                )
+            })),
+        ));
+    }
 
     let provided_bearer = headers
         .get("authorization")
@@ -8143,7 +9151,6 @@ pub async fn infra_v1_compute_container_engine(
     let incoming_requester = req.requester_entity_id.clone();
     let incoming_grant = req.delegated_grant.take();
     let verified_delegated = if req.action != ContainerEngineAction::Status {
-        let local_cfg = get_local_infra_config(&state);
         let (accepting, avail_reason) = local_cfg.compute_policy.availability();
         if !accepting {
             return Err((
@@ -8157,12 +9164,15 @@ pub async fn infra_v1_compute_container_engine(
             ));
         }
         if let Some(grant) = incoming_grant {
+            let expected_binding = compute_container_engine_binding_sha256(&req);
             verify_delegated_compute_grant(
                 &state,
                 &grant,
                 ComputeAccessTier::ContainerEngineSetup,
                 incoming_requester.as_deref(),
                 provided_bearer.as_deref(),
+                Some(expected_binding.as_str()),
+                Some(tenant.as_str()),
             )
             .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))?;
             Some(grant)
@@ -8173,7 +9183,11 @@ pub async fn infra_v1_compute_container_engine(
         None
     };
 
+    // Security (CMP-R8-H3): Unconditionally sanitize incoming identity fields so a remote peer
+    // cannot spoof a local agent entity ID or project_id (mirroring `sanitize_remote_compute_exec_request`).
     req.infra_id = "local-pc".into();
+    req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
+    req.project_id = None;
     req.delegated_grant = None;
     let is_read_only = req.action == ContainerEngineAction::Status;
     manage_container_engine_inner(&state, req, is_read_only, verified_delegated, Some(host_label))
@@ -9218,51 +10232,59 @@ mod tests {
             hide_data < allow_job,
             "the job's own folder must be re-allowed after the data folder is hidden"
         );
-        let home_read_only = pos("(deny file-write* (subpath \"/Users/devuser\"))");
-        assert!(
-            home_read_only < pos("(allow file-write* (subpath \"/Users/devuser/Library/Caches\"))")
-        );
+        let deny_all_writes = pos("(deny file-write*)");
+        assert!(deny_all_writes < allow_job);
+        pos("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/zero\"))");
         pos("(deny file-read* file-write* (subpath \"/Users/devuser/.claude\"))");
         pos("(deny file-read* file-write* (literal \"/Users/devuser/.claude.json\"))");
+        pos("(deny file-read* file-write* (subpath \"/Users/devuser/Library/Application Support\"))");
+        pos("(deny file-read* file-write* (subpath \"/Users/devuser/Library/LaunchAgents\"))");
+        pos("(deny file-read* file-write* (subpath \"/Users/devuser/.local/bin\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.zshrc\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.bashrc\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.profile\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.netrc\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.git-credentials\"))");
+        pos("(deny file-read* file-write* (literal \"/Users/devuser/.npmrc\"))");
 
-        // Linux: the data folder becomes an empty tmpfs (the job's folder is bound back in after),
-        // and with the sandbox inside home, only the secrets that exist are covered.
+        // Linux (CMP-R8-H1): ALWAYS mounts `--tmpfs $HOME` FIRST (even when sandbox_dir lives
+        // inside $HOME), followed by explicit `--tmpfs` on daemon/credentials/env dirs.
         let home = Path::new("/home/devuser");
         let ldata = home.join(".local/share/metrodeck");
+        let lenv = ldata.join("compute-sandboxes/env");
         let ljob = ldata.join("compute-sandboxes/jobs/cjob_1");
         let present = |p: &Path| -> Option<bool> {
             match p.to_str()? {
-                "/home/devuser" | "/home/devuser/.ssh" | "/home/devuser/.local/share/metrodeck" => {
-                    Some(true)
-                }
-                "/home/devuser/.netrc" => Some(false),
+                "/home/devuser"
+                | "/home/devuser/.local/share/metrodeck"
+                | "/home/devuser/.local/share/metrodeck/compute-sandboxes/env" => Some(true),
                 _ => None,
             }
         };
-        let args: Vec<String> = bwrap_hide_args(&ljob, Some(home), &[ldata.clone()], present)
-            .into_iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args: Vec<String> =
+            bwrap_hide_args(&ljob, Some(home), &[ldata.clone(), lenv.clone()], present)
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
         assert_eq!(
             args,
             vec![
                 "--tmpfs",
-                "/home/devuser/.ssh",
-                "--ro-bind",
-                "/dev/null",
-                "/home/devuser/.netrc",
+                "/home/devuser",
                 "--tmpfs",
                 "/home/devuser/.local/share/metrodeck",
+                "--tmpfs",
+                "/home/devuser/.local/share/metrodeck/compute-sandboxes/env",
             ]
         );
-        // A sandbox outside home hides all of home.
+        // A sandbox outside home also hides all of home first.
         let outside = bwrap_hide_args(Path::new("/srv/jobs/cjob_1"), Some(home), &[], present);
         assert_eq!(
             outside,
             vec![std::ffi::OsString::from("--tmpfs"), "/home/devuser".into()]
         );
 
-        // The daemon's folders are hidden, but never home itself or the whole disk.
+        // The daemon's folders (including compute_root/env) are hidden, but never home itself or `/`.
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let state = AppState::new(
             crate::state::AppConfig {
@@ -9275,6 +10297,9 @@ mod tests {
         );
         let hidden = sandbox_hidden_daemon_dirs(&state, Some(home));
         assert!(hidden.contains(&PathBuf::from("/home/devuser/.local/share/metrodeck")));
+        assert!(hidden.contains(&PathBuf::from(
+            "/home/devuser/.local/share/metrodeck/compute-sandboxes/env"
+        )));
         assert!(!hidden.contains(&PathBuf::from("/home/devuser")));
         assert!(!hidden.contains(&PathBuf::from("/")));
     }
@@ -9547,9 +10572,16 @@ mod tests {
         assert_eq!(DEFAULT_JOB_MEMORY_MB, 16_384);
         assert_eq!(DEFAULT_JOB_DISK_MB, 65_536);
 
-        // Profile validation prevents flag injection & traversal
+        // Profile validation restricts to MetroDeck-owned profiles (`metrodeck` / `metrodeck-*`)
+        // and prevents flag injection, traversal, or teardown of operator's `default` VM.
         assert_eq!(validate_container_profile(None).unwrap(), "metrodeck");
-        assert_eq!(validate_container_profile(Some("My-Build_1")).unwrap(), "my-build_1");
+        assert_eq!(
+            validate_container_profile(Some("MetroDeck-Build_1")).unwrap(),
+            "metrodeck-build_1"
+        );
+        assert!(validate_container_profile(Some("default")).is_err());
+        assert!(validate_container_profile(Some("My-Build_1")).is_err());
+        assert!(validate_container_profile(Some("metrodeck-")).is_err());
         assert!(validate_container_profile(Some("--privileged")).is_err());
         assert!(validate_container_profile(Some("../escape")).is_err());
     }
@@ -9577,6 +10609,7 @@ mod tests {
                 max_memory_mb: 32,
                 max_disk_mb: 1024,
                 sandbox_dir: tmp.clone(),
+                cache_volume_dir: None,
                 job_id: "cjob_mem".into(),
             }),
         )
@@ -9605,10 +10638,70 @@ mod tests {
 
     #[tokio::test]
     async fn container_engine_management_requires_approval_and_blocks_tier_escalation() {
+        let tmp = std::env::temp_dir().join(format!("mdt-ce-test-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
         let store = metrodeck_store::Store::open_in_memory().unwrap();
-        let state = AppState::new(crate::state::AppConfig::default(), store);
+        let state = AppState::new(cfg, store);
 
-        // 1. Read-only `status` works without mutating approval
+        // 1a. Unapproved agent `status` fails closed (403) when catalog_requires_approval=true (CAP-R8-H4)
+        let (st_code, _) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Status,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                requester_entity_id: Some("agt-ce-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("unapproved agent status must be denied when catalog_requires_approval=true");
+        assert_eq!(st_code, StatusCode::FORBIDDEN);
+
+        // 1b. Operator `status` works directly without permission rules
+        let op_res = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Status,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                requester_entity_id: None,
+                project_id: None,
+                delegated_grant: None,
+            },
+            true,
+        )
+        .await
+        .expect("operator container engine status should succeed");
+        assert!(op_res.ok);
+        assert_eq!(op_res.profile, "metrodeck");
+
+        // 1c. Agent with `compute.catalog` permission can read `status`, but CANNOT run `setup`
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_cat_ce1".into(),
+                subject: "entity:agt-ce-1".into(),
+                capability: "compute.catalog".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "test catalog".into(),
+            })
+            .unwrap();
         let st_res = manage_container_engine(
             &state,
             ContainerEngineRequest {
@@ -9625,11 +10718,23 @@ mod tests {
             false,
         )
         .await
-        .expect("read-only container engine status should succeed");
+        .expect("catalog-authorized container engine status should succeed");
         assert!(st_res.ok);
         assert_eq!(st_res.profile, "metrodeck");
 
         // 2. Mutating `setup` fails closed (403) without `container_engine_setup` approval
+        //    even if a generic `*` wildcard rule exists (CMP-R8-H3)!
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_wildcard_all".into(),
+                subject: "*".into(),
+                capability: "*".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "wildcard must not grant container_engine_setup".into(),
+            })
+            .unwrap();
         let (code, err) = manage_container_engine(
             &state,
             ContainerEngineRequest {
@@ -9646,12 +10751,37 @@ mod tests {
             false,
         )
         .await
-        .expect_err("unapproved container engine setup must be denied");
+        .expect_err("unapproved container engine setup must be denied even with '*' wildcard");
         assert_eq!(code, StatusCode::FORBIDDEN);
         assert!(
             err.contains("container_engine_setup"),
             "error should guide caller to request container_engine_setup: {err}"
         );
+
+        // Configure PairingToken mode on local infra so delegated grants can be verified (CMP-R8-C2)
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = InfraAuthMode::PairingToken;
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+        let tok_path = crate::infra_registry::local_infra_token_path(&state);
+        std::fs::create_dir_all(tok_path.parent().unwrap()).unwrap();
+        std::fs::write(&tok_path, "secret-peer-tok").unwrap();
+
+        let sample_ce_req = ContainerEngineRequest {
+            infra_id: "local-pc".into(),
+            action: ContainerEngineAction::Start,
+            cpus: Some(4),
+            memory_gb: Some(8),
+            disk_gb: Some(60),
+            profile: Some("metrodeck".into()),
+            requester_entity_id: Some("agt-ce-1".into()),
+            project_id: None,
+            delegated_grant: None,
+        };
+        let binding = compute_container_engine_binding_sha256(&sample_ce_req);
 
         // 3. An `IsolatedBuild` delegated grant MUST NOT verify for `ContainerEngineSetup`
         let now = Utc::now();
@@ -9667,20 +10797,26 @@ mod tests {
             approved_isolation: None,
             issued_at: now,
             expires_at: now + chrono::Duration::seconds(3600),
+            jti: None,
+            proof_expires_at: None,
+            request_binding_sha256: Some(binding.clone()),
             signature: String::new(),
         };
-        sign_delegated_compute_grant(&mut iso_grant, Some("secret-peer-tok"));
+        sign_delegated_compute_grant(&mut iso_grant, Some("secret-peer-tok")).unwrap();
         let esc_err = verify_delegated_compute_grant(
             &state,
             &iso_grant,
             ComputeAccessTier::ContainerEngineSetup,
             Some("agt-ce-1"),
             Some("secret-peer-tok"),
+            Some(&binding),
+            Some("owner"),
         )
         .expect_err("IsolatedBuild grant must never escalate to ContainerEngineSetup");
         assert_eq!(esc_err.0, StatusCode::FORBIDDEN);
 
-        // 4. A properly signed `ContainerEngineSetup` delegated grant verifies cleanly!
+        // 4. A properly signed `ContainerEngineSetup` delegated grant verifies cleanly ONCE,
+        //    and rejects immediate JTI replay on the second call!
         let mut ce_grant = ComputeDelegatedGrant {
             rule_id: "rule_ce_1".into(),
             approval_id: None,
@@ -9693,17 +10829,352 @@ mod tests {
             approved_isolation: None,
             issued_at: now,
             expires_at: now + chrono::Duration::seconds(1800),
+            jti: None,
+            proof_expires_at: None,
+            request_binding_sha256: Some(binding.clone()),
             signature: String::new(),
         };
-        sign_delegated_compute_grant(&mut ce_grant, Some("secret-peer-tok"));
+        sign_delegated_compute_grant(&mut ce_grant, Some("secret-peer-tok")).unwrap();
         verify_delegated_compute_grant(
             &state,
             &ce_grant,
             ComputeAccessTier::ContainerEngineSetup,
             Some("agt-ce-1"),
             Some("secret-peer-tok"),
+            Some(&binding),
+            Some("owner"),
         )
         .expect("signed ContainerEngineSetup grant must verify");
+
+        let replay_err = verify_delegated_compute_grant(
+            &state,
+            &ce_grant,
+            ComputeAccessTier::ContainerEngineSetup,
+            Some("agt-ce-1"),
+            Some("secret-peer-tok"),
+            Some(&binding),
+            Some("owner"),
+        )
+        .expect_err("replaying the same jti must fail closed");
+        assert_eq!(replay_err.0, StatusCode::FORBIDDEN);
+        assert!(replay_err.1.contains("replay"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r8_delegated_grant_rejects_disabled_auth_whitespace_revocation_tamper_and_non_owner_oidc() {
+        let tmp = std::env::temp_dir().join(format!("mdt-r8-grant-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let host = state.compute.probe_local_capabilities().hostname;
+        let sample_req = ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "cargo test".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Container,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: Some("rust:1.85-slim".into()),
+            timeout_secs: Some(60),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some("proj-a".into()),
+            requester_entity_id: Some("agt-1".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: Some(2.0),
+            max_memory_mb: Some(2048),
+            max_disk_mb: Some(4096),
+            priority: ComputeJobPriority::Normal,
+            cache_volume: Some("cargo-cache".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        };
+        let binding = compute_exec_request_binding_sha256(&sample_req, None);
+
+        let make_grant = |rule_id: &str| ComputeDelegatedGrant {
+            rule_id: rule_id.into(),
+            approval_id: None,
+            requester_entity_id: "agt-1".into(),
+            project_id: Some("proj-a".into()),
+            target_infra_id: "local-pc".into(),
+            target_host: host.clone(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            capability: "compute.exec.isolated.local-pc".into(),
+            approved_isolation: None,
+            issued_at: now,
+            expires_at: now + chrono::Duration::seconds(3600),
+            jti: None,
+            proof_expires_at: None,
+            request_binding_sha256: Some(binding.clone()),
+            signature: String::new(),
+        };
+
+        // 1. Signing without auth token fails closed (never falls back to "disabled")
+        let mut g_no_tok = make_grant("rule_1");
+        assert!(sign_delegated_compute_grant(&mut g_no_tok, None).is_err());
+        assert!(sign_delegated_compute_grant(&mut g_no_tok, Some("   ")).is_err());
+
+        // 2. Verifying when local auth_mode == Disabled fails closed even with a signed grant
+        let mut disabled_cfg = get_local_infra_config(&state);
+        disabled_cfg.enabled = true;
+        disabled_cfg.auth_mode = InfraAuthMode::Disabled;
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &disabled_cfg)
+            .unwrap();
+        let mut g_disabled = make_grant("rule_1");
+        sign_delegated_compute_grant(&mut g_disabled, Some("tok-123")).unwrap();
+        let err_dis = verify_delegated_compute_grant(
+            &state,
+            &g_disabled,
+            ComputeAccessTier::IsolatedBuild,
+            Some("agt-1"),
+            Some("tok-123"),
+            Some(&binding),
+            Some("owner"),
+        )
+        .expect_err("auth_mode=disabled must refuse delegated grants");
+        assert_eq!(err_dis.0, StatusCode::FORBIDDEN);
+        assert!(err_dis.1.contains("auth_mode=disabled"));
+
+        // 3. Whitespace-padded revoked rule_id fails closed in both is_delegated_grant_revoked and verify
+        state
+            .compute
+            .record_revoked_delegated_grant(&state, "rule_revoked", None);
+        assert!(
+            state
+                .compute
+                .is_delegated_grant_revoked(&state, "  rule_revoked \t", now),
+            "is_delegated_grant_revoked must normalize rule_id.trim()"
+        );
+        let mut g_padded = make_grant(" rule_revoked ");
+        assert!(
+            sign_delegated_compute_grant(&mut g_padded, Some("tok-123")).is_err(),
+            "signing must reject leading/trailing whitespace in fields"
+        );
+
+        // 4. OIDC mode rejects untrusted non-owner peer while accepting owner subject
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = InfraAuthMode::Oidc;
+        local_cfg.oidc = Some(metrodeck_protocol::InfraOidcSettings {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "client-1".into(),
+            audience: None,
+            admin_groups: vec![],
+            admin_subjects: vec!["owner-sub-1".into()],
+            admin_emails: vec![],
+            allowed_subjects: vec!["owner-sub-1".into(), "guest-sub-2".into()],
+            allowed_emails: vec![],
+            trusted_providers: vec![],
+            allow_github_oauth: false,
+        });
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        let mut g_oidc = make_grant("rule_oidc_ok");
+        sign_delegated_compute_grant(&mut g_oidc, Some("oidc-jwt-token")).unwrap();
+        let err_guest = verify_delegated_compute_grant(
+            &state,
+            &g_oidc,
+            ComputeAccessTier::IsolatedBuild,
+            Some("agt-1"),
+            Some("oidc-jwt-token"),
+            Some(&binding),
+            Some("guest-sub-2"),
+        )
+        .expect_err("non-owner OIDC peer must be refused delegated compute grant");
+        assert_eq!(err_guest.0, StatusCode::FORBIDDEN);
+        assert!(err_guest.1.contains("owner/operator"));
+
+        // Tampered command -> request binding mismatch -> 403
+        let mut tampered_req = sample_req.clone();
+        tampered_req.command = "cat /etc/passwd".into();
+        let tampered_binding = compute_exec_request_binding_sha256(&tampered_req, None);
+        let err_cmd = verify_delegated_compute_grant(
+            &state,
+            &g_oidc,
+            ComputeAccessTier::IsolatedBuild,
+            Some("agt-1"),
+            Some("oidc-jwt-token"),
+            Some(&tampered_binding),
+            Some("owner-sub-1"),
+        )
+        .expect_err("mutated command must fail request binding check");
+        assert_eq!(err_cmd.0, StatusCode::FORBIDDEN);
+        assert!(err_cmd.1.contains("binding mismatch"));
+
+        // Overly long proof window (> 300s) -> rejected even if rule expires_at is 7 days
+        let mut g_long_proof = make_grant("rule_long_proof");
+        g_long_proof.proof_expires_at = Some(now + chrono::Duration::seconds(3600));
+        sign_delegated_compute_grant(&mut g_long_proof, Some("oidc-jwt-token")).unwrap();
+        let err_win = verify_delegated_compute_grant(
+            &state,
+            &g_long_proof,
+            ComputeAccessTier::IsolatedBuild,
+            Some("agt-1"),
+            Some("oidc-jwt-token"),
+            Some(&binding),
+            Some("owner-sub-1"),
+        )
+        .expect_err("proof_expires_at > 300s must be rejected");
+        assert_eq!(err_win.0, StatusCode::FORBIDDEN);
+
+        // Authorized owner with matching binding succeeds once
+        verify_delegated_compute_grant(
+            &state,
+            &g_oidc,
+            ComputeAccessTier::IsolatedBuild,
+            Some("agt-1"),
+            Some("oidc-jwt-token"),
+            Some(&binding),
+            Some("owner-sub-1"),
+        )
+        .expect("authorized owner OIDC peer with matching binding must succeed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r8_sync_archive_path_eliminates_existence_oracle_and_scopes_uploads_to_session() {
+        let tmp = std::env::temp_dir().join(format!("mdt-r8-sync-{}", Uuid::now_v7().simple()));
+        let ws = tmp.join("ws");
+        let uploads = tmp.join("uploads");
+        let own_up = uploads.join("agt-alice");
+        let other_up = uploads.join("agt-bob");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&own_up).unwrap();
+        std::fs::create_dir_all(&other_up).unwrap();
+        let own_file = own_up.join("mine.txt");
+        let other_file = other_up.join("secret.txt");
+        let outside_existing = tmp.join("outside_secret.txt");
+        let outside_missing = tmp.join("does_not_exist_12345.txt");
+        std::fs::write(&own_file, b"alice-data").unwrap();
+        std::fs::write(&other_file, b"bob-secret").unwrap();
+        std::fs::write(&outside_existing, b"host-secret").unwrap();
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let make_req = |path: &Path| ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "echo hi".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("agt-alice".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: true,
+            sync_commit: None,
+            sync_archive_path: Some(path.to_string_lossy().into_owned()),
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        };
+
+        // 1. Own upload file is allowed
+        let ok_res = prepare_workspace_sync(&state, &make_req(&own_file), true)
+            .await
+            .expect("agent's own uploads/<agent_id> file should be permitted")
+            .unwrap();
+        assert_eq!(ok_res.manifest.files, vec!["mine.txt".to_string()]);
+
+        // 2. Another agent's upload file is REJECTED (no global uploads/ read)
+        let err_other = prepare_workspace_sync(&state, &make_req(&other_file), true)
+            .await
+            .err()
+            .expect("other agent's uploads/ file must be rejected");
+
+        // 3. Existing vs non-existent outside paths return the EXACT same error string (no oracle!)
+        let err_exists = prepare_workspace_sync(&state, &make_req(&outside_existing), true)
+            .await
+            .err()
+            .expect("outside existing file must be rejected");
+        let err_missing = prepare_workspace_sync(&state, &make_req(&outside_missing), true)
+            .await
+            .err()
+            .expect("outside missing file must be rejected");
+        assert_eq!(
+            err_exists, err_missing,
+            "existing vs non-existent outside paths must return identical uniform error"
+        );
+        assert_eq!(err_other, err_exists);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r8_sandbox_disk_watchdog_enforces_cache_volume_dir_quota() {
+        let tmp = std::env::temp_dir().join(format!("mdt-cache-disk-{}", Uuid::now_v7().simple()));
+        let sbx = tmp.join("sbx");
+        let cache = tmp.join("cache");
+        std::fs::create_dir_all(&sbx).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let (_tx, rx) = watch::channel(None);
+
+        // Write 3 MiB into cache_volume_dir while max_disk_mb = 1 -> watchdog must kill it!
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-lc",
+            &format!(
+                "dd if=/dev/zero of='{}' bs=1048576 count=3 2>/dev/null; sleep 10",
+                cache.join("big.bin").display()
+            ),
+        ]);
+        let outcome = spawn_and_watch_command(
+            cmd,
+            Duration::from_secs(15),
+            rx,
+            None,
+            Some(SandboxResourceLimits {
+                max_cpus: 2.0,
+                max_memory_mb: 512,
+                max_disk_mb: 1,
+                sandbox_dir: sbx.clone(),
+                cache_volume_dir: Some(cache.clone()),
+                job_id: "cjob_cache_disk".into(),
+            }),
+        )
+        .await;
+        assert_eq!(outcome.status, ComputeJobStatus::Failed);
+        assert_eq!(
+            outcome.kill_reason.as_deref(),
+            Some("disk_limit_exceeded"),
+            "expected disk_limit_exceeded when writing into cache_volume_dir, got: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
