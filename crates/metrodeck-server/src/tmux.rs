@@ -3139,6 +3139,62 @@ fn toml_string_array(items: &[String]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
+/// Remove per-session MCP config directory/files for an agent session upon shutdown so
+/// bearer tokens and vaulted MCP env vars never linger on disk after session termination.
+pub(crate) fn cleanup_session_mcp_config(
+    state: &AppState,
+    agent_id: &str,
+    existing_spec: Option<&metrodeck_protocol::AgentSessionSpec>,
+) {
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_id.is_empty() {
+        return;
+    }
+
+    // Current per-session private directory: `<credentials_dir>/mcp-sessions/<safe_id>/`
+    let per_session_dir = state
+        .config
+        .credentials_dir
+        .join("mcp-sessions")
+        .join(&safe_id);
+    let _ = std::fs::remove_dir_all(&per_session_dir);
+
+    // Legacy fallback file locations
+    let legacy_creds_file = state
+        .config
+        .credentials_dir
+        .join("_mcp_sessions")
+        .join(format!("{safe_id}.json"));
+    let _ = std::fs::remove_file(&legacy_creds_file);
+
+    if let Some(spec) = existing_spec {
+        if let Ok((_, env_map)) = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        {
+            if let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") {
+                let legacy_claude_file = Path::new(claude_dir)
+                    .join("mcp-sessions")
+                    .join(format!("{safe_id}.json"));
+                let _ = std::fs::remove_file(&legacy_claude_file);
+                let legacy_win_file = Path::new(claude_dir)
+                    .join("mcp-sessions")
+                    .join(format!("mcp-{safe_id}-win.json"));
+                let _ = std::fs::remove_file(&legacy_win_file);
+            }
+        }
+    }
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
@@ -3179,14 +3235,32 @@ pub(crate) fn seed_session_mcp_config(
 
     match spec.runtime {
         AgentRuntime::Claude => {
-            let sessions_dir = env_map
-                .get("CLAUDE_CONFIG_DIR")
-                .map(|dir| Path::new(dir).join("mcp-sessions"))
-                .unwrap_or_else(|| state.config.credentials_dir.join("_mcp_sessions"));
-            let _ = std::fs::create_dir_all(&sessions_dir);
+            let safe_id: String = spec
+                .entity_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            // Store per-session Claude MCP configs inside a private per-session 0700 directory
+            // under `<credentials_dir>/mcp-sessions/<safe_id>/mcp.json` (0600) instead of a shared
+            // `CLAUDE_CONFIG_DIR/mcp-sessions/` directory where sibling agents can enumerate configs.
+            let sessions_root = state.config.credentials_dir.join("mcp-sessions");
+            let per_session_dir = sessions_root.join(&safe_id);
+            let _ = std::fs::create_dir_all(&per_session_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &sessions_root,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+                let _ = std::fs::set_permissions(
+                    &per_session_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
             if crate::interop::is_cross_to_windows(spec.execution_target) {
                 if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
-                    &sessions_dir,
+                    &per_session_dir,
                     &spec.entity_id,
                     &daemon_exe,
                     &mcp_env,
@@ -3194,12 +3268,7 @@ pub(crate) fn seed_session_mcp_config(
                     return Some(win_cfg);
                 }
             }
-            let safe_id: String = spec
-                .entity_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let session_mcp_path = sessions_dir.join(format!("{safe_id}.json"));
+            let session_mcp_path = per_session_dir.join("mcp.json");
             let mut servers_map = serde_json::Map::new();
             servers_map.insert(
                 "metrodeck".into(),
