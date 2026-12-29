@@ -2111,6 +2111,62 @@ pub fn check_compute_authorization(
     decision
 }
 
+    /// Returns true when the host owner explicitly turned OFF `isolated_builds_require_approval`
+    /// on a host that allows isolated builds, is NOT in Strict Mode, and has no explicit Deny
+    /// rule matching the caller. Direct SSH, Container Engine setup, explicit `sandbox_dir`
+    /// downgrade, Kill Switch, Pause/Away mode, and resource caps remain strictly enforced.
+    pub fn host_auto_allows_isolated_build(
+        state: &AppState,
+        policy: &ComputeHostPolicy,
+        strict_mode: bool,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: &str,
+    ) -> bool {
+        if !policy.allow_isolated_builds || policy.isolated_builds_require_approval || strict_mode {
+            return false;
+        }
+        let dec = check_compute_authorization(
+            state,
+            requester_entity_id,
+            project_id,
+            ComputeAccessTier::IsolatedBuild,
+            Some(infra_id),
+        );
+        !(dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some())
+    }
+
+    /// Convenience lookup wrapper around `host_auto_allows_isolated_build` for `infra_id`.
+    pub fn infra_auto_allows_isolated_build(
+        state: &AppState,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: &str,
+    ) -> bool {
+        if infra_id == "local-pc" {
+            let cfg = get_local_infra_config(state);
+            return host_auto_allows_isolated_build(
+                state,
+                &cfg.compute_policy,
+                false,
+                requester_entity_id,
+                project_id,
+                "local-pc",
+            );
+        }
+        let Ok(spec) = state.store.get_managed_infra(infra_id) else {
+            return false;
+        };
+        host_auto_allows_isolated_build(
+            state,
+            &spec.compute_policy,
+            spec.strict_mode,
+            requester_entity_id,
+            project_id,
+            &spec.id,
+        )
+    }
+
 /// Check whether the caller has an explicit operator-approved `sandbox_dir` grant
 /// (`compute.exec.sandbox_dir.<infra_id>`) — wildcard `"*"` rules are NEVER accepted here.
 pub fn has_explicit_sandbox_dir_approval(
@@ -3225,6 +3281,9 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
     if let Some(allow_iso) = req.allow_isolated_builds {
         policy.allow_isolated_builds = allow_iso;
     }
+    if let Some(req_iso) = req.isolated_builds_require_approval {
+        policy.isolated_builds_require_approval = req_iso;
+    }
     if let Some(allow_ssh) = req.allow_direct_ssh {
         policy.allow_direct_ssh = allow_ssh;
     }
@@ -3788,7 +3847,15 @@ pub async fn build_compute_catalog(
                         Some("local-pc"),
                     )
                     .effect
-                        == PolicyEffect::Allow;
+                        == PolicyEffect::Allow
+                    || host_auto_allows_isolated_build(
+                        state,
+                        policy,
+                        false,
+                        opts.requester_entity_id.as_deref(),
+                        opts.project_id.as_deref(),
+                        "local-pc",
+                    );
                 if iso_ok && policy.allow_isolated_builds {
                     authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
                 }
@@ -3996,7 +4063,15 @@ pub async fn build_compute_catalog(
                 Some(&infra.id),
             )
             .effect
-                == PolicyEffect::Allow;
+                == PolicyEffect::Allow
+            || host_auto_allows_isolated_build(
+                state,
+                policy,
+                infra.strict_mode,
+                opts.requester_entity_id.as_deref(),
+                opts.project_id.as_deref(),
+                &infra.id,
+            );
         if iso_ok && policy.allow_isolated_builds {
             authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
         }
@@ -6292,35 +6367,49 @@ async fn start_compute_job_inner(
                 ));
             }
         } else if dec.effect != PolicyEffect::Allow {
-            let _ = state.store.append_event(
-                "compute.denied",
-                Some(infra_id.clone()),
-                req.project_id.clone(),
-                json!({
-                    "infra_id": infra_id,
-                    "access_tier": req.access_tier,
-                    "reason": dec.reason,
-                    "requester": req.requester_entity_id,
-                }),
-            );
-            if let Some(ref host_label) = remote_caller_host_label {
+            let strict_mode = remote_spec.as_ref().is_some_and(|s| s.strict_mode);
+            let explicit_deny = dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some();
+            let auto_allowed_isolated = req.access_tier == ComputeAccessTier::IsolatedBuild
+                && !explicit_deny
+                && host_auto_allows_isolated_build(
+                    state,
+                    &policy,
+                    strict_mode,
+                    req.requester_entity_id.as_deref(),
+                    req.project_id.as_deref(),
+                    &infra_id,
+                );
+            if !auto_allowed_isolated {
+                let _ = state.store.append_event(
+                    "compute.denied",
+                    Some(infra_id.clone()),
+                    req.project_id.clone(),
+                    json!({
+                        "infra_id": infra_id,
+                        "access_tier": req.access_tier,
+                        "reason": dec.reason,
+                        "requester": req.requester_entity_id,
+                    }),
+                );
+                if let Some(ref host_label) = remote_caller_host_label {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated approval for this session",
+                            dec.reason
+                        ),
+                    ));
+                }
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated approval for this session",
-                        dec.reason
+                        "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
+                        dec.reason,
+                        req.access_tier.as_str(),
+                        infra_id
                     ),
                 ));
             }
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
-                    dec.reason,
-                    req.access_tier.as_str(),
-                    infra_id
-                ),
-            ));
         } else if let Some(ref rid) = dec.matched_rule_id {
             matched_rule_for_delegation = state
                 .store
@@ -10323,10 +10412,19 @@ async fn manage_container_engine_inner(
                 && cat_dec.matched_rule_id.is_some())
                 || (iso_dec.effect == PolicyEffect::Deny && iso_dec.matched_rule_id.is_some())
                 || (ce_dec.effect == PolicyEffect::Deny && ce_dec.matched_rule_id.is_some());
+            let auto_iso = host_auto_allows_isolated_build(
+                state,
+                &policy,
+                strict_mode,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                &infra_id,
+            );
             let allowed = !explicit_deny
                 && (cat_dec.effect == PolicyEffect::Allow
                     || iso_dec.effect == PolicyEffect::Allow
-                    || ce_dec.effect == PolicyEffect::Allow);
+                    || ce_dec.effect == PolicyEffect::Allow
+                    || auto_iso);
             if !allowed {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -10339,7 +10437,9 @@ async fn manage_container_engine_inner(
     }
 
     let mut matched_rule_for_delegation: Option<(PermissionRule, ComputeAccessTier)> = None;
+    let mut auto_allowed_image_cleanup = false;
     if !operator_bypass && is_mutating {
+        let strict_mode = remote_spec.as_ref().is_some_and(|s| s.strict_mode);
         let ce_dec = check_compute_authorization(
             state,
             req.requester_entity_id.as_deref(),
@@ -10422,6 +10522,18 @@ async fn manage_container_engine_inner(
                     .and_then(|rules| rules.into_iter().find(|r| r.id == *rid))
                     .map(|r| (r, ComputeAccessTier::IsolatedBuild));
             }
+        } else if !explicit_local_deny
+            && is_image_cleanup
+            && host_auto_allows_isolated_build(
+                state,
+                &policy,
+                strict_mode,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                &infra_id,
+            )
+        {
+            auto_allowed_image_cleanup = true;
         } else {
             let needed_tier = if is_image_cleanup {
                 "isolated_build' or 'container_engine_setup"
@@ -10484,13 +10596,14 @@ async fn manage_container_engine_inner(
     let mut resp_opt = None;
     for attempt in 0..2 {
         outbound.delegated_grant = if is_mutating {
-            if let (Some((rule, grant_tier)), Some(requester)) = (
-                matched_rule_for_delegation.as_ref(),
-                req.requester_entity_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) {
+            let requester_opt = req
+                .requester_entity_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some((rule, grant_tier)), Some(requester)) =
+                (matched_rule_for_delegation.as_ref(), requester_opt)
+            {
                 let now = Utc::now();
                 let target_host = state
                     .compute
@@ -10517,6 +10630,34 @@ async fn manage_container_engine_inner(
                         (now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS))
                             .min(rule_exp),
                     ),
+                    request_binding_sha256: Some(compute_container_engine_binding_sha256(&outbound)),
+                    signature: String::new(),
+                };
+                sign_delegated_compute_grant(&mut grant, auth_token.as_deref())
+                    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+                Some(grant)
+            } else if auto_allowed_image_cleanup && is_image_cleanup {
+                let now = Utc::now();
+                let target_host = state
+                    .compute
+                    .cached_remote_capabilities(&spec.id)
+                    .map(|c| c.hostname)
+                    .unwrap_or_else(|| spec.name.clone());
+                let exp = now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS);
+                let mut grant = ComputeDelegatedGrant {
+                    rule_id: format!("auto_img_{}", crate::short_id::random_hex(8)),
+                    approval_id: None,
+                    requester_entity_id: requester_opt.unwrap_or("operator").to_string(),
+                    project_id: req.project_id.clone(),
+                    target_infra_id: spec.id.clone(),
+                    target_host,
+                    access_tier: ComputeAccessTier::IsolatedBuild,
+                    capability: ComputeAccessTier::IsolatedBuild.capability_for(Some(&spec.id)),
+                    approved_isolation: None,
+                    issued_at: now,
+                    expires_at: exp,
+                    jti: Some(generate_delegated_grant_jti()),
+                    proof_expires_at: Some(exp),
                     request_binding_sha256: Some(compute_container_engine_binding_sha256(&outbound)),
                     signature: String::new(),
                 };
@@ -13571,6 +13712,158 @@ mod tests {
         assert_eq!(td_code, StatusCode::FORBIDDEN);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn isolated_builds_require_approval_toggle_defaults_closed_and_gates_strict_and_ssh() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-iso-toggle-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Default is fail-closed (`isolated_builds_require_approval == true`)
+        assert!(ComputeHostPolicy::default().isolated_builds_require_approval);
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // 2. Owner disables `isolated_builds_require_approval` on local-pc via policy patch
+        let (pol, _) = update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                isolated_builds_require_approval: Some(false),
+                catalog_requires_approval: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!pol.isolated_builds_require_approval);
+        assert!(infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // Catalog reports `requires_approval_for_isolated == false` and includes `IsolatedBuild`
+        let cat = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: Some("agt-1".into()),
+                project_id: None,
+                toolchain: None,
+                min_memory_mb: None,
+                include_paused: true,
+                operator_mode: false,
+            },
+        )
+        .await;
+        let local_entry = cat
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "local-pc")
+            .expect("local-pc in catalog");
+        assert!(!local_entry.requires_approval_for_isolated);
+        assert!(local_entry
+            .authorized_tiers
+            .contains(&ComputeAccessTier::IsolatedBuild));
+
+        // 3. Direct SSH and ContainerEngineSetup MUST still fail closed (403)
+        let (ce_code, _) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Setup,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                requester_entity_id: Some("agt-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("setup must remain gated when isolated_builds_require_approval=false");
+        assert_eq!(ce_code, StatusCode::FORBIDDEN);
+
+        // 4. Explicit Deny rule overrides `isolated_builds_require_approval == false`
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule-deny-agt1".into(),
+                subject: "entity:agt-1".into(),
+                capability: ComputeAccessTier::IsolatedBuild.capability_for(Some("local-pc")),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "explicit deny".into(),
+            })
+            .unwrap();
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // 5. Strict Mode on a remote host ALWAYS overrides `isolated_builds_require_approval == false`
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-strict-iso".into(),
+                name: "StrictHost".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: "http://127.0.0.1:9".into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: HealthState::Healthy,
+                version: Some("0.4.2".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: true,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy {
+                    isolated_builds_require_approval: false,
+                    ..ComputeHostPolicy::default()
+                },
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-2"),
+            None,
+            "host-strict-iso"
+        ));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1730,6 +1730,7 @@ export interface ComputeHostPolicy {
   catalog_visible: boolean;
   catalog_requires_approval: boolean;
   allow_isolated_builds: boolean;
+  isolated_builds_require_approval?: boolean;
   allow_direct_ssh: boolean;
   allow_container_network: boolean;
   max_cpu_pct: number;
