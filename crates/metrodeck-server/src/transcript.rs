@@ -1251,6 +1251,7 @@ fn find_pinned_across_profiles(
     runtime: &AgentRuntime,
     pinned_cid: &str,
 ) -> Option<PathBuf> {
+    let pinned_cid = crate::net_security::validate_conversation_id(pinned_cid).ok()?;
     let creds_root = state.integrations.credentials_dir();
     let entries = std::fs::read_dir(creds_root).ok()?;
     for entry in entries.flatten() {
@@ -2014,6 +2015,7 @@ fn find_agy_transcript(
     let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let logs_dir = brain_dir
             .join(cid)
             .join(".system_generated")
@@ -2067,6 +2069,7 @@ fn find_claude_transcript(
     let proj_entries = std::fs::read_dir(&projects_dir).ok()?;
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let target = format!("{cid}.jsonl");
         for proj in proj_entries.flatten() {
             if !proj.path().is_dir() {
@@ -2186,6 +2189,7 @@ fn find_codex_transcript(
     created_cutoff: Option<SystemTime>,
 ) -> Option<(String, PathBuf)> {
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let key = codex_cache_key(codex_dir, cid);
         if let Ok(mut guard) = codex_transcript_path_cache().lock() {
             if let Some(cached) = guard.get(&key).cloned() {
@@ -7066,5 +7070,32 @@ mod messaging_hardening_tests {
             prompt_match_key(r#"<pasted_content id="c103">hello from tmux paste</pasted_content id="c103">"#),
             prompt_match_key("hello from tmux paste")
         );
+    }
+
+    #[test]
+    fn transcript_discovery_rejects_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-transcript-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let brain = tmp.join(".gemini").join("antigravity-cli").join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        let claude_projs = tmp.join("projects").join("p1");
+        std::fs::create_dir_all(&claude_projs).unwrap();
+        // Plant an out-of-tree target file that traversal `../secret` would hit if unvalidated
+        std::fs::write(tmp.join("projects").join("secret.jsonl"), "{}\n").unwrap();
+
+        let empty_claimed = HashSet::new();
+        for bad in ["../secret", "..", "a/b", r"a\b", "bad\0id"] {
+            assert!(
+                find_claude_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "claude discovery must reject traversal cid '{bad}'"
+            );
+            assert!(
+                find_agy_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "agy discovery must reject traversal cid '{bad}'"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

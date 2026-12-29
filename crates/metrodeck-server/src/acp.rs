@@ -855,22 +855,10 @@ impl AcpManager {
         if let Some(ref dir) = spawn_cfg.cwd {
             cmd.current_dir(dir);
         }
-        // Scrub ambient host provider/git secrets before applying MetroDeck's isolated env map,
-        // unless this session is explicitly using the host's native CLI login.
-        if !spawn_cfg.preserve_host_env {
-            for key in [
-                "ANTHROPIC_API_KEY",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "OPENAI_API_KEY",
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
-                "GITLAB_ACCESS_TOKEN",
-            ] {
-                cmd.env_remove(key);
-            }
-        }
+        // Security (RUN-R7-M1): Always scrub daemon control-plane secrets (AE_PAIRING_TOKEN,
+        // METRODECK_PAIRING_TOKEN, MDT_HUB_REFRESH_TOKEN, AE_*_CLIENT_SECRET), vault/forge tokens,
+        // and unrelated AI provider keys before applying MetroDeck's isolated env map.
+        crate::net_security::scrub_agent_child_env(&mut cmd, &spec.runtime, spawn_cfg.preserve_host_env);
         for (k, v) in &spawn_cfg.env_map {
             cmd.env(k, v);
         }
@@ -2300,6 +2288,10 @@ struct PersistedAcpChildPid {
     /// if the OS later recycles the same PID for an unrelated process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proc_start_ticks: Option<u64>,
+    /// Cross-platform start-time identity token (macOS `ps -o lstart=` / Windows process start time)
+    /// so non-Linux platforms also verify PID ownership and fail closed against PID reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proc_start_token: Option<String>,
     started_at: DateTime<Utc>,
 }
 
@@ -2344,44 +2336,143 @@ fn read_linux_proc_start_ticks(_pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_proc_start_token(pid: u32) -> Option<String> {
+    if !is_safe_signalable_pid(pid) {
+        return None;
+    }
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+#[cfg(windows)]
+fn read_proc_start_token(pid: u32) -> Option<String> {
+    if !is_safe_signalable_pid(pid) {
+        return None;
+    }
+    use std::os::windows::process::CommandExt;
+    let ps = std::env::var("SystemRoot")
+        .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+    let out = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "(Get-Process -Id {pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')"
+            ),
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_start_token(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Security (TRM-R8-H3): Strictly validate a PID before ever signaling or probing it.
+/// Rejects `pid <= 1` (prevents `kill(-1, ...)` / init kills), `pid > i32::MAX` (prevents
+/// signed `pid_t` wraparound), our own daemon PID, and our own Unix process group ID.
+fn is_safe_signalable_pid(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let my_pgid = unsafe { libc::getpgrp() };
+        if my_pgid > 0 && (pid as libc::pid_t) == my_pgid {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn send_signal_to_verified_process_or_group(pid: u32, sig: libc::c_int) {
+    if !is_safe_signalable_pid(pid) {
+        return;
+    }
+    let pid_t = pid as libc::pid_t;
+    let my_pgid = unsafe { libc::getpgrp() };
+    let actual_pgid = unsafe { libc::getpgid(pid_t) };
+    unsafe {
+        // Only signal the process group if `pid` is actually a valid, non-daemon group leader.
+        if actual_pgid == pid_t && actual_pgid > 1 && actual_pgid != my_pgid {
+            let _ = libc::kill(-actual_pgid, sig);
+        }
+        let _ = libc::kill(pid_t, sig);
+    }
+}
+
 fn is_persisted_acp_pid_alive(entry: &PersistedAcpChildPid) -> bool {
-    if entry.pid == 0 || entry.pid == std::process::id() {
+    if !is_safe_signalable_pid(entry.pid) {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
+        // Security (TRM-R8-H3): Fail closed when `proc_start_ticks` is absent; never signal
+        // or reap a PID whose start time cannot be verified against the persisted record.
+        let Some(expected_ticks) = entry.proc_start_ticks else {
+            return false;
+        };
         let Some(current_ticks) = read_linux_proc_start_ticks(entry.pid) else {
             return false;
         };
-        if let Some(expected_ticks) = entry.proc_start_ticks {
-            return current_ticks == expected_ticks;
-        }
-        true
+        current_ticks == expected_ticks
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        // Security (TRM-R8-H3): Never treat `EPERM` as alive/owned, and fail closed when
+        // `proc_start_token` is absent or does not match the live process start time.
         let rc = unsafe { libc::kill(entry.pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
+        if rc != 0 {
+            return false;
         }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        let Some(expected_tok) = entry
+            .proc_start_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        read_proc_start_token(entry.pid).as_deref() == Some(expected_tok)
     }
     #[cfg(windows)]
     {
-        let filter = format!("PID eq {}", entry.pid);
-        std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/NH"])
-            .output()
-            .ok()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains(&entry.pid.to_string())
-            })
-            .unwrap_or(false)
+        let Some(expected_tok) = entry
+            .proc_start_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        read_proc_start_token(entry.pid).as_deref() == Some(expected_tok)
     }
 }
 
 fn save_acp_child_pid(credentials_dir: &Path, agent_id: &str, pid: u32) {
+    if !is_safe_signalable_pid(pid) {
+        return;
+    }
     let dir = acp_pids_dir(credentials_dir);
     if let Ok(meta) = std::fs::symlink_metadata(&dir) {
         if meta.file_type().is_symlink() {
@@ -2401,6 +2492,7 @@ fn save_acp_child_pid(credentials_dir: &Path, agent_id: &str, pid: u32) {
         pid,
         daemon_pid: std::process::id(),
         proc_start_ticks: read_linux_proc_start_ticks(pid),
+        proc_start_token: read_proc_start_token(pid),
         started_at: Utc::now(),
     };
     if let Ok(body) = serde_json::to_string(&entry) {
@@ -2421,18 +2513,12 @@ fn clear_acp_child_pid_if_matches(credentials_dir: &Path, agent_id: &str, pid: u
 }
 
 async fn terminate_persisted_acp_pid(entry: &PersistedAcpChildPid) -> bool {
-    if !is_persisted_acp_pid_alive(entry) {
+    if !is_safe_signalable_pid(entry.pid) || !is_persisted_acp_pid_alive(entry) {
         return false;
     }
     #[cfg(unix)]
     {
-        let pgid = entry.pid as libc::pid_t;
-        // Signal the entire process group first (ACP child + any running tool/shell children),
-        // then the PID directly in case it did not become a group leader.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGTERM);
-            let _ = libc::kill(pgid, libc::SIGTERM);
-        }
+        send_signal_to_verified_process_or_group(entry.pid, libc::SIGTERM);
         let grace_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < grace_deadline {
             if !is_persisted_acp_pid_alive(entry) {
@@ -2440,21 +2526,24 @@ async fn terminate_persisted_acp_pid(entry: &PersistedAcpChildPid) -> bool {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-            let _ = libc::kill(pgid, libc::SIGKILL);
-        }
-        let kill_deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < kill_deadline {
-            if !is_persisted_acp_pid_alive(entry) {
-                break;
+        // Re-verify start-time ownership immediately before SIGKILL.
+        if is_persisted_acp_pid_alive(entry) {
+            send_signal_to_verified_process_or_group(entry.pid, libc::SIGKILL);
+            let kill_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < kill_deadline {
+                if !is_persisted_acp_pid_alive(entry) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         true
     }
     #[cfg(windows)]
     {
+        if !is_persisted_acp_pid_alive(entry) {
+            return false;
+        }
         let _ = tokio::process::Command::new("taskkill")
             .args(["/PID", &entry.pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
@@ -2467,32 +2556,32 @@ async fn terminate_persisted_acp_pid(entry: &PersistedAcpChildPid) -> bool {
 }
 
 async fn terminate_acp_handle_process(handle: &AcpSessionHandle) {
-    #[cfg(unix)]
-    if let Some(pid) = handle.child_pid {
-        if pid > 0 && pid != std::process::id() {
-            let pgid = pid as libc::pid_t;
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-                let _ = libc::kill(pgid, libc::SIGTERM);
-            }
+    // Security (TRM-R8-M1): Coordinate signaling strictly under `handle.child.lock().await`
+    // so the stdout reader task cannot concurrently reap `child.wait()` and allow OS PID reuse
+    // before `kill(-pgid, ...)` runs.
+    let mut child = handle.child.lock().await;
+    let already_reaped = matches!(child.try_wait(), Ok(Some(_))) || child.id().is_none();
+    if !already_reaped {
+        #[cfg(unix)]
+        if let Some(pid) = child.id().filter(|p| is_safe_signalable_pid(*p)) {
+            send_signal_to_verified_process_or_group(pid, libc::SIGTERM);
             let deadline = Instant::now() + Duration::from_millis(400);
             let mut exited = false;
             while Instant::now() < deadline {
-                if let Ok(Some(_)) = handle.child.lock().await.try_wait() {
+                if let Ok(Some(_)) = child.try_wait() {
                     exited = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
-            if !exited {
-                unsafe {
-                    let _ = libc::kill(-pgid, libc::SIGKILL);
-                    let _ = libc::kill(pgid, libc::SIGKILL);
-                }
+            if !exited && child.id() == Some(pid) {
+                send_signal_to_verified_process_or_group(pid, libc::SIGKILL);
             }
         }
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     }
-    let _ = handle.child.lock().await.kill().await;
+    drop(child);
     if let Some(pid) = handle.child_pid {
         clear_acp_child_pid_if_matches(&handle.credentials_dir, &handle.agent_id, pid);
     }
@@ -8728,6 +8817,7 @@ for line in sys.stdin:
             pid: orphan_pid,
             daemon_pid: std::process::id().wrapping_add(100_000),
             proc_start_ticks: read_linux_proc_start_ticks(orphan_pid),
+            proc_start_token: read_proc_start_token(orphan_pid),
             started_at: Utc::now(),
         };
         std::fs::create_dir_all(acp_pids_dir(&creds_dir)).unwrap();
@@ -8754,6 +8844,7 @@ for line in sys.stdin:
                 pid: upid,
                 daemon_pid: std::process::id().wrapping_add(100_001),
                 proc_start_ticks: Some(real_ticks.wrapping_add(9999)),
+                proc_start_token: None,
                 started_at: Utc::now(),
             };
             std::fs::write(
@@ -8858,5 +8949,62 @@ for line in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orphan_reaper_rejects_unsafe_pids_and_fails_closed_when_start_time_missing() {
+        assert!(!is_safe_signalable_pid(0));
+        assert!(!is_safe_signalable_pid(1));
+        assert!(!is_safe_signalable_pid((i32::MAX as u32) + 1));
+        assert!(!is_safe_signalable_pid(u32::MAX));
+        assert!(!is_safe_signalable_pid(std::process::id()));
+        let my_pgid = unsafe { libc::getpgrp() };
+        if my_pgid > 0 {
+            assert!(!is_safe_signalable_pid(my_pgid as u32));
+        }
+
+        // Spawn a live process and create a PID record with NO start-time ticks/token -> MUST fail closed
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().unwrap();
+        let entry_missing_start = PersistedAcpChildPid {
+            agent_id: "agt-no-start-ticks".into(),
+            pid,
+            daemon_pid: std::process::id().wrapping_add(50_000),
+            proc_start_ticks: None,
+            proc_start_token: None,
+            started_at: Utc::now(),
+        };
+        assert!(
+            !is_persisted_acp_pid_alive(&entry_missing_start),
+            "reaper MUST fail closed when persisted start time is None"
+        );
+        assert!(
+            !terminate_persisted_acp_pid(&entry_missing_start).await,
+            "terminate_persisted_acp_pid MUST NOT kill PID when start time is None"
+        );
+        // Verify child is still running untouched
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Unsafe PID 1 must never be considered alive or terminated
+        let pid1 = PersistedAcpChildPid {
+            agent_id: "agt-pid1".into(),
+            pid: 1,
+            daemon_pid: std::process::id().wrapping_add(50_001),
+            proc_start_ticks: Some(1),
+            proc_start_token: Some("fake".into()),
+            started_at: Utc::now(),
+        };
+        assert!(!is_persisted_acp_pid_alive(&pid1));
+        assert!(!terminate_persisted_acp_pid(&pid1).await);
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }
