@@ -11725,6 +11725,7 @@ mod tests {
             temperature_c: None,
             uptime_sec: Some(3600),
             active_vms: None,
+            ..Default::default()
         };
 
         // First sample recorded
