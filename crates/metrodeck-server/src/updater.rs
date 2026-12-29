@@ -4829,7 +4829,11 @@ mod tests {
             "unverified header value 999.0.0 must NEVER poison HIGHEST_OBSERVED_CLIENT_VERSION"
         );
 
-        // 4. latch_verified_client_version strictly caps at the verified release version
+        // 4. latch_verified_client_version strictly caps at the verified release version.
+        //    Reset the global latch first so any background GitHub release check spawned by
+        //    step 3 (e.g., when a newer release tag exists on GitHub than local `DAEMON_VERSION`)
+        //    cannot race with this pure unit assertion.
+        *highest_client_version_lock().lock().unwrap() = None;
         let spoofed = SemVer::parse("999.0.0").unwrap();
         let verified_release = SemVer::parse("0.3.25").unwrap();
         latch_verified_client_version(&spoofed, &verified_release);
