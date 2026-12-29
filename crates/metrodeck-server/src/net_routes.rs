@@ -207,6 +207,19 @@ pub fn classify_interface(iface: &InterfaceAddr, installed: InstalledProducts) -
     Some(MeshTunnel::new(product, &iface.name, ip, net))
 }
 
+/// Processes that carry a running Tailscale tunnel on macOS. Only the open-source CLI build runs
+/// `tailscaled` with a socket; the Tailscale apps run the tunnel in a network extension instead:
+/// the standalone app as `io.tailscale.ipn.macsys.network-extension`, the App Store app as
+/// `io.tailscale.ipn.macos.network-extension` (older App Store builds: `IPNExtension`).
+/// Missing one makes a live Tailscale route look untrusted, and peers stop syncing over it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TAILSCALE_PROCESSES: &[&str] = &[
+    "tailscaled",
+    "io.tailscale.ipn.macsys.network-extension",
+    "io.tailscale.ipn.macos.network-extension",
+    "IPNExtension",
+];
+
 #[cfg(target_os = "macos")]
 fn is_macos_daemon_running(proc_name: &str) -> bool {
     std::process::Command::new("pgrep")
@@ -223,8 +236,7 @@ fn installed_products() -> InstalledProducts {
     // Security (NET-R7-H1): Require active daemon socket or running daemon process corroboration
     // rather than merely checking whether `/Applications/*.app` exists on disk.
     let tailscale = Path::new("/var/run/tailscaled.socket").exists()
-        || is_macos_daemon_running("tailscaled")
-        || is_macos_daemon_running("IPNExtension");
+        || MACOS_TAILSCALE_PROCESSES.iter().any(|p| is_macos_daemon_running(p));
     let netbird =
         Path::new("/var/run/netbird.sock").exists() || is_macos_daemon_running("netbird");
     let zerotier = Path::new("/Library/Application Support/ZeroTier/One/zerotier-one.pid").exists()
@@ -1077,6 +1089,24 @@ mod tests {
         assert_eq!(ts_ula.product, MeshProduct::Tailscale);
         let mac_zt = classify_interface(&iface("feth1234", [10, 147, 17, 5], 24), InstalledProducts { zerotier: true, ..NONE }).unwrap();
         assert_eq!(mac_zt.product, MeshProduct::Zerotier);
+    }
+
+    #[test]
+    fn every_macos_tailscale_app_counts_as_a_running_tailscale() {
+        for name in [
+            "tailscaled",
+            "io.tailscale.ipn.macsys.network-extension",
+            "io.tailscale.ipn.macos.network-extension",
+            "IPNExtension",
+        ] {
+            assert!(MACOS_TAILSCALE_PROCESSES.contains(&name), "{name} is not recognised");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_is_not_running_is_not_reported() {
+        assert!(!is_macos_daemon_running("metrodeck-no-such-process-for-test"));
     }
 
     #[test]
