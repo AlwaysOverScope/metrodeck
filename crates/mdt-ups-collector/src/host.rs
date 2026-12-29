@@ -176,6 +176,7 @@ pub fn collect_host_metrics() -> HostMetrics {
         temperature_c: max_temp,
         uptime_sec,
         active_vms: None,
+        ..Default::default()
     };
 
     HostMetrics {

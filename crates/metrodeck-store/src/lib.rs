@@ -2230,15 +2230,21 @@ impl Store {
     // Infrastructure & UPS Monitoring
     // -------------------------------------------------------------------------
 
-    pub fn ingest_infra(&self, ingest: InfraTelemetryIngest) -> StoreResult<(InfraSnapshot, i64)> {
+    fn derive_infra_health_and_alerts(ingest: &InfraTelemetryIngest) -> (HealthState, Vec<String>) {
         let mut alerts = Vec::new();
         let mut derived_health = ingest.health.unwrap_or(HealthState::Healthy);
+
+        let bump_warning = |h: &mut HealthState| {
+            if *h == HealthState::Healthy || *h == HealthState::Unknown {
+                *h = HealthState::Warning;
+            }
+        };
 
         if let Some(ups) = &ingest.ups {
             let st = ups.status.to_uppercase();
             if st.contains("OB") || st.contains("ONBATT") {
                 alerts.push(format!("UPS {} is ON BATTERY ({})", ingest.name, ups.status));
-                derived_health = HealthState::Warning;
+                bump_warning(&mut derived_health);
             }
             if let Some(pct) = ups.battery_charge_pct {
                 if pct <= 25.0 {
@@ -2246,15 +2252,13 @@ impl Store {
                     derived_health = HealthState::Critical;
                 } else if pct <= 50.0 && derived_health == HealthState::Healthy {
                     alerts.push(format!("UPS {} battery low: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Warning;
+                    bump_warning(&mut derived_health);
                 }
             }
             if let Some(load) = ups.load_pct {
                 if load >= 85.0 {
                     alerts.push(format!("UPS {} high load: {:.1}%", ingest.name, load));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
+                    bump_warning(&mut derived_health);
                 }
             }
         }
@@ -2266,21 +2270,109 @@ impl Store {
                     derived_health = HealthState::Critical;
                 } else if temp >= 75.0 && derived_health == HealthState::Healthy {
                     alerts.push(format!("Node {} warm temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Warning;
+                    bump_warning(&mut derived_health);
                 }
             }
-            if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
+            if let Some(psi) = comp.io_pressure_avg10_pct {
+                if psi >= 30.0 {
+                    alerts.push(format!(
+                        "Node {} disk stalling (I/O pressure {:.0}%)",
+                        ingest.name, psi
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if psi >= 15.0 {
+                    alerts.push(format!(
+                        "Node {} high disk I/O pressure ({:.0}%)",
+                        ingest.name, psi
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if let Some(lag_ms) = comp.event_loop_stall_ms {
+                if lag_ms >= 5_000 {
+                    alerts.push(format!(
+                        "Node {} daemon stalled ({:.1}s event-loop lag)",
+                        ingest.name,
+                        lag_ms as f64 / 1000.0
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if lag_ms >= 1_500 {
+                    alerts.push(format!(
+                        "Node {} daemon lag ({:.1}s event-loop lag)",
+                        ingest.name,
+                        lag_ms as f64 / 1000.0
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if let Some(db_ms) = comp.db_latency_ms {
+                if db_ms >= 1_000 {
+                    alerts.push(format!(
+                        "Node {} DB stalling ({}ms SQLite probe)",
+                        ingest.name, db_ms
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if db_ms >= 250 {
+                    alerts.push(format!(
+                        "Node {} slow DB I/O ({}ms SQLite probe)",
+                        ingest.name, db_ms
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if !comp.disks.is_empty() {
+                for disk in &comp.disks {
+                    let pct = if disk.total_gb > 0.0 {
+                        (disk.used_gb / disk.total_gb) * 100.0
+                    } else {
+                        0.0
+                    };
+                    if disk.io_util_pct.is_some_and(|u| u >= 90.0) {
+                        let u = disk.io_util_pct.unwrap_or(0.0);
+                        if disk.is_db_disk {
+                            alerts.push(format!(
+                                "Node {} DB disk {} stalling ({:.0}% busy)",
+                                ingest.name, disk.mount_point, u
+                            ));
+                            derived_health = HealthState::Critical;
+                        } else {
+                            alerts.push(format!(
+                                "Node {} disk {} saturated ({:.0}% busy)",
+                                ingest.name, disk.mount_point, u
+                            ));
+                            bump_warning(&mut derived_health);
+                        }
+                    }
+                    if pct >= 95.0 {
+                        alerts.push(format!(
+                            "Node {} disk {} critically full ({:.0}%, {:.1}/{:.1} GB)",
+                            ingest.name, disk.mount_point, pct, disk.used_gb, disk.total_gb
+                        ));
+                        derived_health = HealthState::Critical;
+                    } else if pct >= 90.0 {
+                        alerts.push(format!(
+                            "Node {} disk {} usage above 90% ({:.1}/{:.1} GB)",
+                            ingest.name, disk.mount_point, disk.used_gb, disk.total_gb
+                        ));
+                        bump_warning(&mut derived_health);
+                    }
+                }
+            } else if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
                 if total > 0.0 && (used / total) >= 0.90 {
                     alerts.push(format!(
                         "Node {} disk usage above 90% ({:.1}/{:.1} GB)",
                         ingest.name, used, total
                     ));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
+                    bump_warning(&mut derived_health);
                 }
             }
         }
+
+        (derived_health, alerts)
+    }
+
+    pub fn ingest_infra(&self, ingest: InfraTelemetryIngest) -> StoreResult<(InfraSnapshot, i64)> {
+        let (derived_health, alerts) = Self::derive_infra_health_and_alerts(&ingest);
 
         let snapshot = InfraSnapshot {
             node_id: ingest.node_id.clone(),
@@ -2331,56 +2423,7 @@ impl Store {
         &self,
         ingest: InfraTelemetryIngest,
     ) -> StoreResult<InfraSnapshot> {
-        let mut alerts = Vec::new();
-        let mut derived_health = ingest.health.unwrap_or(HealthState::Healthy);
-
-        if let Some(ups) = &ingest.ups {
-            let st = ups.status.to_uppercase();
-            if st.contains("OB") || st.contains("ONBATT") {
-                alerts.push(format!("UPS {} is ON BATTERY ({})", ingest.name, ups.status));
-                derived_health = HealthState::Warning;
-            }
-            if let Some(pct) = ups.battery_charge_pct {
-                if pct <= 25.0 {
-                    alerts.push(format!("UPS {} battery critical: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Critical;
-                } else if pct <= 50.0 && derived_health == HealthState::Healthy {
-                    alerts.push(format!("UPS {} battery low: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Warning;
-                }
-            }
-            if let Some(load) = ups.load_pct {
-                if load >= 85.0 {
-                    alerts.push(format!("UPS {} high load: {:.1}%", ingest.name, load));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
-                }
-            }
-        }
-
-        if let Some(comp) = &ingest.compute {
-            if let Some(temp) = comp.temperature_c {
-                if temp >= 85.0 {
-                    alerts.push(format!("Node {} high temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Critical;
-                } else if temp >= 75.0 && derived_health == HealthState::Healthy {
-                    alerts.push(format!("Node {} warm temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Warning;
-                }
-            }
-            if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
-                if total > 0.0 && (used / total) >= 0.90 {
-                    alerts.push(format!(
-                        "Node {} disk usage above 90% ({:.1}/{:.1} GB)",
-                        ingest.name, used, total
-                    ));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
-                }
-            }
-        }
+        let (derived_health, alerts) = Self::derive_infra_health_and_alerts(&ingest);
 
         let snapshot = InfraSnapshot {
             node_id: ingest.node_id.clone(),
@@ -5286,5 +5329,65 @@ mod tests {
         let (pending, active_agents, active_projects, open_tasks, tools) =
             store.dashboard_overview_counts().unwrap();
         assert_eq!((pending, active_agents, active_projects, open_tasks, tools), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn derive_infra_alerts_detects_disk_stall_db_latency_and_event_loop_lag() {
+        use metrodeck_protocol::{ComputeTelemetry, DiskTelemetry};
+        let store = Store::open_in_memory().unwrap();
+        let snap = store
+            .upsert_infra_snapshot_quiet(InfraTelemetryIngest {
+                node_id: "homelab-1".into(),
+                name: "homelab-box".into(),
+                kind: InfraKind::HomelabHost,
+                health: Some(HealthState::Healthy),
+                compute: Some(ComputeTelemetry {
+                    cpu_usage_pct: Some(25.0),
+                    memory_used_mb: Some(8192),
+                    memory_total_mb: Some(32768),
+                    disk_used_gb: Some(65.0),
+                    disk_total_gb: Some(107.0),
+                    disks: vec![
+                        DiskTelemetry {
+                            mount_point: "/".into(),
+                            device: Some("dm-0".into()),
+                            fs_type: Some("ext4".into()),
+                            used_gb: 65.0,
+                            total_gb: 107.0,
+                            read_mb_s: Some(0.5),
+                            write_mb_s: Some(1.2),
+                            io_util_pct: Some(2.0),
+                            is_db_disk: true,
+                        },
+                        DiskTelemetry {
+                            mount_point: "/storage3".into(),
+                            device: Some("sda1".into()),
+                            fs_type: Some("ext4".into()),
+                            used_gb: 842.0,
+                            total_gb: 916.0,
+                            read_mb_s: Some(12.0),
+                            write_mb_s: Some(44.0),
+                            io_util_pct: Some(98.5),
+                            is_db_disk: false,
+                        },
+                    ],
+                    io_pressure_avg10_pct: Some(42.0),
+                    db_latency_ms: Some(1350),
+                    db_size_mb: Some(301.4),
+                    event_loop_stall_ms: Some(6200),
+                    ..Default::default()
+                }),
+                ups: None,
+                labels: Default::default(),
+                extra: serde_json::json!({}),
+            })
+            .unwrap();
+
+        assert_eq!(snap.health, HealthState::Critical);
+        assert!(snap.alerts.iter().any(|a| a.contains("disk stalling")));
+        assert!(snap.alerts.iter().any(|a| a.contains("daemon stalled")));
+        assert!(snap.alerts.iter().any(|a| a.contains("DB stalling")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("saturated")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("above 90%")));
     }
 }
