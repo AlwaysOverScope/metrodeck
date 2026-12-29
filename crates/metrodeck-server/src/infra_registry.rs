@@ -3688,18 +3688,26 @@ fn filter_safe_probed_endpoints(
         }
         let cand_is_https = clean_url.to_ascii_lowercase().starts_with("https://");
         let same_known_host = allowed_hosts.contains(&cand_host);
-        // Restrict cross-origin discovery strictly to private/CGNAT/ULA literal IP addresses
-        // (never arbitrary hostnames like `*.ts.net` / `*.netbird.*` and never new cross-origin HTTPS).
-        let is_literal_private_mesh_ip = cand_host
+        // Restrict cross-origin discovery strictly to non-HTTPS literal mesh IP addresses
+        // (CGNAT 100.64.0.0/10 or Tailscale ULA fd7a:115c:a1e0::/48) when the configured origin
+        // is itself a non-loopback private/mesh host (never arbitrary hostnames like `*.ts.net`
+        // / `*.netbird.*`, never new cross-origin HTTPS, and never arbitrary RFC1918 LAN IPs
+        // injected onto a loopback or different-host infra).
+        let is_literal_mesh_ip = cand_host
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| {
-                crate::net_security::is_private_or_loopback_ip(ip)
-                    && !ip.is_loopback()
-                    && !crate::net_security::is_metadata_or_special_ip(ip)
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let [a, b, _, _] = v4.octets();
+                    a == 100 && (64..=127).contains(&b)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+                }
             });
-        let allowed_cross_host_private_ip =
-            cfg_is_private_or_mesh && !cand_is_https && is_literal_private_mesh_ip;
-        if !same_known_host && !allowed_cross_host_private_ip {
+        let allowed_cross_host_mesh_ip =
+            !cfg_is_loopback && cfg_is_private_or_mesh && !cand_is_https && is_literal_mesh_ip;
+        if !same_known_host && !allowed_cross_host_mesh_ip {
             continue;
         }
         // Prevent HTTPS -> non-mesh plaintext HTTP downgrade on cross-host discovery
@@ -12962,7 +12970,13 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
                 url: "https://evil.netbird.attacker.com".into(),
                 priority: 1,
             },
-            // Legitimate private/CGNAT IP discovery is allowed but MUST NOT outrank operator-configured origin
+            // Arbitrary RFC1918 LAN IP on a different host must NOT be injected via unauthenticated probe
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://10.1.0.5:8430".into(),
+                priority: 1,
+            },
+            // Legitimate CGNAT mesh IP discovery is allowed but MUST NOT outrank operator-configured origin
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
                 url: "http://100.86.10.5:8430".into(),
@@ -12971,12 +12985,37 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         ];
         let filtered =
             filter_safe_probed_endpoints("http://192.168.1.50:8430", &existing, discovered);
-        assert_eq!(filtered.len(), 1, "only private literal IP discovery should survive: {filtered:?}");
+        assert_eq!(filtered.len(), 1, "only literal mesh IP discovery should survive: {filtered:?}");
         assert_eq!(filtered[0].url, "http://100.86.10.5:8430");
         assert!(
             filtered[0].priority > existing[0].priority,
             "cross-host discovered IP must NEVER outrank operator-configured origin"
         );
+
+        // Loopback-configured origins must never ingest cross-host LAN or mesh IPs
+        let loopback_filtered = filter_safe_probed_endpoints(
+            "http://127.0.0.1:8420",
+            &[],
+            vec![
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://10.1.0.5:8420".into(),
+                    priority: 10,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Tailscale,
+                    url: "http://100.86.10.5:8420".into(),
+                    priority: 20,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://127.0.0.1:8420".into(),
+                    priority: 10,
+                },
+            ],
+        );
+        assert_eq!(loopback_filtered.len(), 1);
+        assert_eq!(loopback_filtered[0].url, "http://127.0.0.1:8420");
     }
 
     #[test]
