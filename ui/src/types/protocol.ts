@@ -1735,6 +1735,12 @@ export interface ComputeHostPolicy {
   max_cpu_pct: number;
   max_memory_mb?: number | null;
   max_concurrent_jobs: number;
+  /** Share of the machine's cores all running jobs together may use; null = no combined limit. */
+  total_cpu_pct?: number | null;
+  /** MiB all running jobs together may use; null = no combined limit. */
+  total_memory_mb?: number | null;
+  /** MiB of disk all running jobs' folders together may use; null = no combined limit. */
+  total_disk_mb?: number | null;
   default_grant_ttl_secs: number;
   max_direct_ssh_ttl_secs: number;
   allowed_toolchains?: string[];

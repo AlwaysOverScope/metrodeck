@@ -159,9 +159,68 @@ pub struct ComputeManager {
     delegated_grants_revoked_before: Arc<Mutex<Option<DateTime<Utc>>>>,
     /// Set while the daemon waits to restart: no new job starts, running ones finish.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Each running local job's share of its machine's combined budget, by job id.
+    budget_reservations: Arc<Mutex<HashMap<String, BudgetReservationEntry>>>,
 }
 
 impl ComputeManager {
+    /// What the jobs running on `infra_id` have reserved between them.
+    pub fn budget_in_use(&self, infra_id: &str) -> HostJobBudgetUsage {
+        let guard = self
+            .budget_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::usage_of(&guard, infra_id)
+    }
+
+    fn usage_of(
+        map: &HashMap<String, BudgetReservationEntry>,
+        infra_id: &str,
+    ) -> HostJobBudgetUsage {
+        let mut usage = HostJobBudgetUsage::default();
+        for r in map.values().filter(|r| r.infra_id == infra_id) {
+            usage.jobs += 1;
+            usage.cpus += r.cpus;
+            usage.memory_mb = usage.memory_mb.saturating_add(r.memory_mb);
+            usage.disk_mb = usage.disk_mb.saturating_add(r.disk_mb);
+        }
+        usage
+    }
+
+    /// Fit a job into what `infra_id`'s budget has left and hold that share until the returned
+    /// reservation is dropped. Checking and reserving happen under one lock, so two jobs arriving
+    /// together cannot both take the last share.
+    pub(crate) fn reserve_job_budget(
+        &self,
+        job_id: &str,
+        infra_id: &str,
+        budget: &HostJobBudget,
+        ask: &JobResourceAsk,
+    ) -> Result<((f64, u64, u64), JobBudgetReservation), String> {
+        let mut guard = self
+            .budget_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let in_use = Self::usage_of(&guard, infra_id);
+        let granted = fit_job_into_budget(budget, &in_use, ask)?;
+        guard.insert(
+            job_id.to_string(),
+            BudgetReservationEntry {
+                infra_id: infra_id.to_string(),
+                cpus: granted.0,
+                memory_mb: granted.1,
+                disk_mb: granted.2,
+            },
+        );
+        Ok((
+            granted,
+            JobBudgetReservation {
+                compute: self.clone(),
+                job_id: job_id.to_string(),
+            },
+        ))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -946,6 +1005,145 @@ pub fn validate_job_resource_limits(
     };
 
     Ok((effective_cpus, effective_memory_mb, effective_disk_mb))
+}
+
+/// What all running jobs on one machine may use together, from its policy. `None` means that
+/// resource has no combined limit.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+pub struct HostJobBudget {
+    pub cpus: Option<f64>,
+    pub memory_mb: Option<u64>,
+    pub disk_mb: Option<u64>,
+}
+
+impl HostJobBudget {
+    pub fn from_policy(policy: &ComputeHostPolicy, cores: f64) -> Self {
+        Self {
+            cpus: policy
+                .total_cpu_pct
+                .map(|pct| ((cores.max(1.0) * pct as f64) / 100.0).max(0.5)),
+            memory_mb: policy.total_memory_mb,
+            disk_mb: policy.total_disk_mb,
+        }
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.cpus.is_some() || self.memory_mb.is_some() || self.disk_mb.is_some()
+    }
+}
+
+/// What the jobs running on a machine have reserved between them.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+pub struct HostJobBudgetUsage {
+    pub jobs: usize,
+    pub cpus: f64,
+    pub memory_mb: u64,
+    pub disk_mb: u64,
+}
+
+/// What a job asks for: its own limits, and whether it named memory and disk itself (a job that
+/// did is not handed less than it named; one that did not takes what is left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct JobResourceAsk {
+    pub cpus: f64,
+    pub memory_mb: u64,
+    pub disk_mb: u64,
+    pub memory_named: bool,
+    pub disk_named: bool,
+}
+
+/// Smallest share worth starting a job with when it only gets what is left over.
+const MIN_FIT_CPUS: f64 = 0.25;
+const MIN_FIT_MEMORY_MB: u64 = 512;
+const MIN_FIT_DISK_MB: u64 = 1024;
+
+/// Fit a job into what the machine's combined budget has left. Fewer CPUs only slow a job down,
+/// so CPU is always trimmed to fit; memory and disk are trimmed only when the job did not name
+/// them, since a build given less memory than it asked for would be killed partway.
+pub(crate) fn fit_job_into_budget(
+    budget: &HostJobBudget,
+    in_use: &HostJobBudgetUsage,
+    ask: &JobResourceAsk,
+) -> Result<(f64, u64, u64), String> {
+    let busy = |what: String| {
+        format!(
+            "{what} ({} job(s) running); try again when one finishes",
+            in_use.jobs
+        )
+    };
+    let cpus = match budget.cpus {
+        Some(total) => {
+            let left = total - in_use.cpus;
+            if left < MIN_FIT_CPUS {
+                return Err(busy(format!(
+                    "all {total:.1} CPU cores this machine gives to jobs are in use"
+                )));
+            }
+            ask.cpus.min(left)
+        }
+        None => ask.cpus,
+    };
+    let fit = |total: Option<u64>, used: u64, want: u64, named: bool, min: u64, unit: &str| {
+        let Some(total) = total else {
+            return Ok(want);
+        };
+        let left = total.saturating_sub(used);
+        if want <= left {
+            Ok(want)
+        } else if !named && left >= min {
+            Ok(left)
+        } else if named {
+            Err(busy(format!(
+                "the job asks for {want} MiB of {unit} but only {left} of the {total} MiB \
+                 this machine gives to jobs is free"
+            )))
+        } else {
+            Err(busy(format!(
+                "the {total} MiB of {unit} this machine gives to jobs is in use"
+            )))
+        }
+    };
+    let memory_mb = fit(
+        budget.memory_mb,
+        in_use.memory_mb,
+        ask.memory_mb,
+        ask.memory_named,
+        MIN_FIT_MEMORY_MB,
+        "memory",
+    )?;
+    let disk_mb = fit(
+        budget.disk_mb,
+        in_use.disk_mb,
+        ask.disk_mb,
+        ask.disk_named,
+        MIN_FIT_DISK_MB,
+        "disk",
+    )?;
+    Ok((cpus, memory_mb, disk_mb))
+}
+
+/// Holds a job's share of its machine's budget; gives it back when dropped.
+pub(crate) struct JobBudgetReservation {
+    compute: ComputeManager,
+    job_id: String,
+}
+
+impl Drop for JobBudgetReservation {
+    fn drop(&mut self) {
+        self.compute
+            .budget_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.job_id);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BudgetReservationEntry {
+    infra_id: String,
+    cpus: f64,
+    memory_mb: u64,
+    disk_mb: u64,
 }
 
 fn compute_dir_size_bytes(dir: &Path) -> u64 {
@@ -2462,6 +2660,15 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
     }
     if let Some(jobs) = req.max_concurrent_jobs {
         policy.max_concurrent_jobs = jobs.clamp(1, 32);
+    }
+    if let Some(total) = req.total_cpu_pct {
+        policy.total_cpu_pct = total.map(|p| p.clamp(10, 100));
+    }
+    if let Some(total) = req.total_memory_mb {
+        policy.total_memory_mb = total.map(|m| m.clamp(512, 16_777_216));
+    }
+    if let Some(total) = req.total_disk_mb {
+        policy.total_disk_mb = total.map(|d| d.clamp(1024, 1_073_741_824));
     }
     if let Some(ttl) = req.default_grant_ttl_secs {
         policy.default_grant_ttl_secs = ttl.clamp(60, 86_400 * 7);
@@ -5382,6 +5589,49 @@ async fn start_compute_job_inner(
     let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
     let now = Utc::now();
 
+    // Jobs that run here share this machine's combined budget: take this job's share now (it is
+    // given back when the job ends) or tell the sender to try again later. A job sent to another
+    // machine is fitted into that machine's budget when it arrives there.
+    let mut budget_reservation: Option<JobBudgetReservation> = None;
+    let (effective_cpus, effective_memory_mb, effective_disk_mb) = if is_local {
+        let budget = HostJobBudget::from_policy(
+            &policy,
+            target_cores.unwrap_or(1.0),
+        );
+        let ask = JobResourceAsk {
+            cpus: effective_cpus,
+            memory_mb: effective_memory_mb,
+            disk_mb: effective_disk_mb,
+            memory_named: req.max_memory_mb.is_some(),
+            disk_named: req.max_disk_mb.is_some(),
+        };
+        match state
+            .compute
+            .reserve_job_budget(&job_id, &infra_id, &budget, &ask)
+        {
+            Ok((granted, reservation)) => {
+                budget_reservation = Some(reservation);
+                granted
+            }
+            Err(why) => {
+                let _ = state.store.append_event(
+                    "compute.denied",
+                    Some(infra_id.clone()),
+                    req.project_id.clone(),
+                    json!({
+                        "infra_id": infra_id,
+                        "reason": why,
+                        "access_tier": req.access_tier,
+                        "requester": req.requester_entity_id,
+                    }),
+                );
+                return Err((StatusCode::TOO_MANY_REQUESTS, why));
+            }
+        }
+    } else {
+        (effective_cpus, effective_memory_mb, effective_disk_mb)
+    };
+
     // Build an unsigned delegated approval proof whenever forwarding an approved IsolatedBuild
     // to a remote Operator Fleet host (signed with the live peer auth credential inside
     // `run_remote_compute_job`).
@@ -5545,6 +5795,8 @@ async fn start_compute_job_inner(
     req_bg.workspace_archive_b64 = prepared_archive_b64;
     req_bg.delegated_grant = outbound_delegated_grant;
     let handle = tokio::spawn(async move {
+        // Held for as long as the job runs; dropping it gives the share back.
+        let _budget_reservation = budget_reservation;
         let started = Utc::now();
         state_bg.compute.update_job(&job_id_bg, |j| {
             j.status = ComputeJobStatus::Running;
@@ -7441,6 +7693,7 @@ pub async fn api_get_local_compute_policy(State(state): State<AppState>) -> Json
     let caps = state.compute.probe_local_capabilities();
     let active_jobs = state.compute.active_count_for_infra("local-pc");
     let (accepting, reason) = cfg.compute_policy.availability();
+    let budget = HostJobBudget::from_policy(&cfg.compute_policy, caps.cpu_cores as f64);
     Json(json!({
         "ok": true,
         "infra_id": "local-pc",
@@ -7449,6 +7702,8 @@ pub async fn api_get_local_compute_policy(State(state): State<AppState>) -> Json
         "availability_reason": reason,
         "active_jobs": active_jobs,
         "capabilities": caps,
+        "job_budget": budget,
+        "job_budget_in_use": state.compute.budget_in_use("local-pc"),
     }))
 }
 
@@ -10205,6 +10460,150 @@ mod tests {
         assert!(m.is_draining());
         m.end_drain();
         assert!(!m.is_draining());
+    }
+
+    #[test]
+    fn jobs_share_the_machines_combined_budget() {
+        let mut policy = ComputeHostPolicy::default();
+        policy.total_cpu_pct = Some(50);
+        policy.total_memory_mb = Some(24_576);
+        policy.total_disk_mb = Some(100_000);
+        let budget = HostJobBudget::from_policy(&policy, 16.0);
+        assert_eq!(budget.cpus, Some(8.0));
+        assert!(budget.is_limited());
+        assert!(!HostJobBudget::from_policy(&ComputeHostPolicy::default(), 16.0).is_limited());
+
+        let ask = |cpus, mem, named| JobResourceAsk {
+            cpus,
+            memory_mb: mem,
+            disk_mb: 65_536,
+            memory_named: named,
+            disk_named: false,
+        };
+        let idle = HostJobBudgetUsage::default();
+        assert_eq!(
+            fit_job_into_budget(&budget, &idle, &ask(12.0, 16_384, false)).unwrap(),
+            (8.0, 16_384, 65_536),
+            "CPU is trimmed to the budget"
+        );
+        let busy = HostJobBudgetUsage { jobs: 1, cpus: 6.0, memory_mb: 16_384, disk_mb: 65_536 };
+        // An unnamed amount takes what is left.
+        assert_eq!(
+            fit_job_into_budget(&budget, &busy, &ask(4.0, 16_384, false)).unwrap(),
+            (2.0, 8_192, 34_464)
+        );
+        // A named amount that does not fit waits instead of being cut short.
+        let err = fit_job_into_budget(&budget, &busy, &ask(4.0, 12_000, true)).unwrap_err();
+        assert!(err.contains("asks for 12000 MiB of memory but only 8192"), "{err}");
+        assert!(err.contains("try again"), "{err}");
+        // A full machine turns jobs away.
+        let full = HostJobBudgetUsage { jobs: 2, cpus: 8.0, memory_mb: 24_576, disk_mb: 100_000 };
+        assert!(fit_job_into_budget(&budget, &full, &ask(1.0, 1024, false)).is_err());
+        // No combined limit: the job's own limits stand.
+        assert_eq!(
+            fit_job_into_budget(&HostJobBudget::default(), &full, &ask(12.0, 16_384, true)).unwrap(),
+            (12.0, 16_384, 65_536)
+        );
+    }
+
+    #[test]
+    fn a_jobs_share_is_held_while_it_runs_and_given_back_after() {
+        let m = ComputeManager::new();
+        let budget = HostJobBudget { cpus: Some(8.0), memory_mb: Some(16_384), disk_mb: None };
+        let ask = JobResourceAsk { cpus: 6.0, memory_mb: 12_000, disk_mb: 1024, memory_named: true, disk_named: false };
+        let (_, first) = m.reserve_job_budget("cjob_1", "local-pc", &budget, &ask).unwrap();
+        assert_eq!(m.budget_in_use("local-pc").jobs, 1);
+        assert_eq!(m.budget_in_use("other").jobs, 0, "budgets are per machine");
+        assert!(m.reserve_job_budget("cjob_2", "local-pc", &budget, &ask).is_err());
+        drop(first);
+        assert_eq!(m.budget_in_use("local-pc"), HostJobBudgetUsage::default());
+        assert!(m.reserve_job_budget("cjob_2", "local-pc", &budget, &ask).is_ok());
+    }
+
+    #[test]
+    fn a_policy_patch_sets_and_clears_the_combined_budget() {
+        let mut policy = ComputeHostPolicy::default();
+        let set: UpdateComputePolicyRequest = serde_json::from_value(json!({
+            "total_cpu_pct": 150, "total_memory_mb": 32768, "total_disk_mb": 204800, "max_memory_mb": 8192
+        }))
+        .unwrap();
+        apply_compute_policy_patch(&mut policy, &set);
+        assert_eq!(policy.total_cpu_pct, Some(100));
+        assert_eq!(policy.total_memory_mb, Some(32_768));
+        assert_eq!(policy.total_disk_mb, Some(204_800));
+        assert_eq!(policy.max_memory_mb, Some(8192));
+        // Leaving a field out keeps it.
+        let untouched: UpdateComputePolicyRequest =
+            serde_json::from_value(json!({ "max_concurrent_jobs": 3 })).unwrap();
+        apply_compute_policy_patch(&mut policy, &untouched);
+        assert_eq!(policy.total_memory_mb, Some(32_768));
+        // `null` clears it (it used to be read as "left out").
+        let clear: UpdateComputePolicyRequest = serde_json::from_value(json!({
+            "total_cpu_pct": null, "total_memory_mb": null, "total_disk_mb": null, "max_memory_mb": null
+        }))
+        .unwrap();
+        apply_compute_policy_patch(&mut policy, &clear);
+        assert_eq!(policy.total_cpu_pct, None);
+        assert_eq!(policy.total_memory_mb, None);
+        assert_eq!(policy.total_disk_mb, None);
+        assert_eq!(policy.max_memory_mb, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_that_does_not_fit_the_machines_budget_is_told_to_try_again() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+        let patch: UpdateComputePolicyRequest =
+            serde_json::from_value(json!({ "total_memory_mb": 4096, "max_concurrent_jobs": 4 })).unwrap();
+        update_local_compute_policy(&state, &patch).unwrap();
+        let req = |command: &str, mem: u64, wait: bool| ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: command.into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: None,
+            workspace_patch: None,
+            wait,
+            max_cpus: None,
+            max_memory_mb: Some(mem),
+            max_disk_mb: None,
+            priority: ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        };
+        let first = start_compute_job(&state, req("sleep 2", 3000, false), true)
+            .await
+            .expect("first job fits");
+        assert_eq!(first.effective_memory_mb, Some(3000));
+        assert_eq!(state.compute.budget_in_use("local-pc").memory_mb, 3000);
+        let err = start_compute_job(&state, req("true", 2000, false), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS, "{}", err.1);
+        assert!(err.1.contains("try again"), "{}", err.1);
+        for _ in 0..100 {
+            if state.compute.budget_in_use("local-pc").jobs == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(state.compute.budget_in_use("local-pc").jobs, 0, "the share comes back");
+        let second = start_compute_job(&state, req("true", 2000, true), true)
+            .await
+            .expect("fits once the first job is done");
+        assert_eq!(second.status, ComputeJobStatus::Succeeded, "{second:?}");
     }
 
     #[test]

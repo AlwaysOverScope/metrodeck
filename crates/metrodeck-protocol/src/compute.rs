@@ -245,6 +245,16 @@ pub struct ComputeHostPolicy {
     /// Maximum concurrent offloaded compute jobs allowed on this host.
     #[serde(default = "default_max_concurrent_jobs")]
     pub max_concurrent_jobs: u32,
+    /// Share of this machine's CPU cores (10..=100) that all running jobs together may use.
+    /// `None`: no combined limit, only each job's own `max_cpu_pct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cpu_pct: Option<u8>,
+    /// Memory in MiB that all running jobs together may use. `None`: no combined limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_memory_mb: Option<u64>,
+    /// Disk space in MiB that all running jobs' folders together may use. `None`: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_disk_mb: Option<u64>,
     /// Default TTL (seconds) for approved `isolated_build` grants on this host.
     #[serde(default = "default_isolated_ttl_secs")]
     pub default_grant_ttl_secs: u64,
@@ -304,6 +314,9 @@ impl Default for ComputeHostPolicy {
             max_cpu_pct: default_max_cpu_pct(),
             max_memory_mb: None,
             max_concurrent_jobs: default_max_concurrent_jobs(),
+            total_cpu_pct: None,
+            total_memory_mb: None,
+            total_disk_mb: None,
             default_grant_ttl_secs: default_isolated_ttl_secs(),
             max_direct_ssh_ttl_secs: default_direct_ssh_max_ttl_secs(),
             allowed_toolchains: Vec::new(),
@@ -709,6 +722,16 @@ pub struct KillSwitchResponse {
     pub policy: ComputeHostPolicy,
 }
 
+/// For a patch field that can also be cleared: absent leaves it alone (`None`), `null` clears it
+/// (`Some(None)`), a value sets it. Plain `Option<Option<T>>` reads `null` as absent.
+fn present_or_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// Patch request to update a host's compute governance policy & resource quotas.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateComputePolicyRequest {
@@ -730,17 +753,24 @@ pub struct UpdateComputePolicyRequest {
     pub allow_container_network: Option<bool>,
     #[serde(default)]
     pub max_cpu_pct: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_or_null")]
     pub max_memory_mb: Option<Option<u64>>,
     #[serde(default)]
     pub max_concurrent_jobs: Option<u32>,
+    /// `Some(None)` removes the combined limit.
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub total_cpu_pct: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub total_memory_mb: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub total_disk_mb: Option<Option<u64>>,
     #[serde(default)]
     pub default_grant_ttl_secs: Option<u64>,
     #[serde(default)]
     pub max_direct_ssh_ttl_secs: Option<u64>,
     #[serde(default)]
     pub allowed_toolchains: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_or_null")]
     pub default_container_image: Option<Option<String>>,
     #[serde(default)]
     pub preferred_container_runtime: Option<Option<String>>,

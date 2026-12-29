@@ -2,6 +2,14 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import {
+  describeBudgetUsage,
+  gibFieldToMib,
+  mibToGibField,
+  parseOptionalLimit,
+  type HostJobBudget,
+  type HostJobBudgetUsage,
+} from '@/utils/computeBudget';
 import type {
   ComputeCacheEntry,
   ComputeCapabilities,
@@ -57,6 +65,9 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   max_cpu_pct: 75,
   max_memory_mb: null,
   max_concurrent_jobs: 2,
+  total_cpu_pct: null,
+  total_memory_mb: null,
+  total_disk_mb: null,
   default_grant_ttl_secs: 3600,
   max_direct_ssh_ttl_secs: 1800,
   allowed_toolchains: [],
@@ -86,6 +97,13 @@ const maxCacheInput = ref<string>(
 const preferredRuntimeInput = ref<string>(
   props.initialPolicy?.preferred_container_runtime || 'auto'
 );
+// Limits shared by all builds running at once; blank means no combined limit.
+const totalCpuInput = ref<string>('');
+const totalMemoryGibInput = ref<string>('');
+const totalDiskGibInput = ref<string>('');
+const jobBudget = ref<HostJobBudget | null>(null);
+const jobBudgetInUse = ref<HostJobBudgetUsage | null>(null);
+const budgetUsageLine = computed(() => describeBudgetUsage(jobBudget.value, jobBudgetInUse.value));
 
 function applyPolicy(next: Partial<ComputeHostPolicy> | null | undefined) {
   if (!next) return;
@@ -93,6 +111,9 @@ function applyPolicy(next: Partial<ComputeHostPolicy> | null | undefined) {
   maxMemoryInput.value = policy.max_memory_mb != null ? String(policy.max_memory_mb) : '';
   maxCacheInput.value = policy.max_cache_mb != null ? String(policy.max_cache_mb) : '';
   preferredRuntimeInput.value = policy.preferred_container_runtime || 'auto';
+  totalCpuInput.value = policy.total_cpu_pct != null ? String(policy.total_cpu_pct) : '';
+  totalMemoryGibInput.value = mibToGibField(policy.total_memory_mb);
+  totalDiskGibInput.value = mibToGibField(policy.total_disk_mb);
 }
 
 watch(
@@ -186,9 +207,13 @@ async function refreshComputeState() {
         const data = (await resp.json()) as {
           policy?: ComputeHostPolicy;
           capabilities?: ComputeCapabilities;
+          job_budget?: HostJobBudget;
+          job_budget_in_use?: HostJobBudgetUsage;
         };
         if (data.policy) applyPolicy(data.policy);
         if (data.capabilities) capabilities.value = data.capabilities;
+        jobBudget.value = data.job_budget ?? null;
+        jobBudgetInUse.value = data.job_budget_in_use ?? null;
       }
     } else {
       const catResp = await fetch(`${apiBase()}/api/v1/compute/catalog?include_paused=true`, {
@@ -460,6 +485,9 @@ async function saveAdvancedQuotas() {
       max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
       max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
       preferred_container_runtime: prefRt,
+      total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
+      total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
+      total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
     },
     'Machine access & limits saved'
   );
@@ -651,7 +679,7 @@ onMounted(() => {
       <div class="overline" style="margin-top: 2px">Keep This Machine Responsive (Limits)</div>
       <div class="compute-quotas-grid">
         <div class="ae-field">
-          <label class="ae-label">Max CPU %</label>
+          <label class="ae-label">CPU % per build</label>
           <input
             v-model.number="policy.max_cpu_pct"
             type="number"
@@ -671,7 +699,7 @@ onMounted(() => {
           />
         </div>
         <div class="ae-field">
-          <label class="ae-label">RAM Cap (MiB, optional)</label>
+          <label class="ae-label">RAM per build (MiB, optional)</label>
           <input
             v-model="maxMemoryInput"
             type="number"
@@ -699,6 +727,48 @@ onMounted(() => {
             <option value="podman">Podman</option>
             <option value="colima">Colima (macOS)</option>
           </select>
+        </div>
+      </div>
+
+      <div class="overline" style="margin-top: 2px">Shared by All Builds Running at Once</div>
+      <div class="compute-budget-hint">
+        The most this machine gives to all agent builds together. Leave a field blank for no
+        combined limit. A build that asks for more memory or disk than is left waits until one
+        finishes.
+      </div>
+      <div v-if="budgetUsageLine" class="compute-budget-usage mono">In use now: {{ budgetUsageLine }}</div>
+      <div class="compute-quotas-grid">
+        <div class="ae-field">
+          <label class="ae-label">CPU % of this machine</label>
+          <input
+            v-model="totalCpuInput"
+            type="number"
+            min="10"
+            max="100"
+            placeholder="No limit"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Memory (GiB)</label>
+          <input
+            v-model="totalMemoryGibInput"
+            type="number"
+            min="0.5"
+            step="0.5"
+            placeholder="No limit"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Disk (GiB)</label>
+          <input
+            v-model="totalDiskGibInput"
+            type="number"
+            min="1"
+            placeholder="No limit"
+            class="ae-input ae-input--sm mono"
+          />
         </div>
         <div class="ae-field" style="justify-content: flex-end">
           <button
@@ -983,6 +1053,17 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 10px;
   align-items: end;
+}
+
+.compute-budget-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+}
+
+.compute-budget-usage {
+  font-size: 12px;
+  color: var(--ae-text-secondary, var(--ae-text-muted));
 }
 
 .compute-jobs-list {
