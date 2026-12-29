@@ -29,8 +29,7 @@ trap 'rm -f -- "$0"' EXIT
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; LAUNCHER="${6:-/usr/bin/open}"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
 matching_pids() {
-  MD_MATCH_PREFIX="$TARGET/Contents/MacOS/" \
-  /bin/ps -eo pid=,ppid=,command= | /usr/bin/awk -v self="$$" '
+  /bin/ps -ww -eo pid=,ppid=,command= | MD_MATCH_PREFIX="$TARGET/Contents/MacOS/" /usr/bin/awk -v self="$$" '
     BEGIN { p = ENVIRON["MD_MATCH_PREFIX"] }
     {
       pid = $1
