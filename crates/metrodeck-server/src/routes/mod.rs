@@ -397,6 +397,10 @@ pub fn router(state: AppState) -> Router {
             patch(api::update_queued_prompt).delete(api::delete_queued_prompt),
         )
         .route(
+            "/api/v1/agents/{id}/queue/{queue_id}/hold",
+            post(api::hold_queued_prompt),
+        )
+        .route(
             "/api/v1/agents/{id}/queue/{queue_id}/send_now",
             post(api::send_queued_prompt_now),
         )

@@ -3,11 +3,9 @@ import test from 'node:test';
 
 import {
   canStartRecall,
-  clampRecallCursor,
   DRAFT_CURSOR,
   moveRecallCursor,
   queueIndexForCursor,
-  recallPositionLabel,
 } from '../src/utils/queueRecall.ts';
 
 /**
@@ -108,40 +106,4 @@ test('a cursor past the end maps to nothing rather than a wrong entry', () => {
   assert.equal(queueIndexForCursor(3, 3), null);
   assert.equal(queueIndexForCursor(9, 3), null);
   assert.equal(queueIndexForCursor(0, 0), null);
-});
-
-// ── the queue changing mid-recall ───────────────────────────────────────────
-
-test('a drained queue drops recall back to the draft', () => {
-  assert.equal(clampRecallCursor(2, 0), DRAFT_CURSOR);
-});
-
-test('a shrinking queue clamps instead of pointing past the end', () => {
-  // Two prompts drained while editing the third — stay on a real message.
-  assert.equal(clampRecallCursor(2, 1), 0);
-  assert.equal(clampRecallCursor(5, 3), 2);
-});
-
-test('a growing queue leaves the cursor alone', () => {
-  assert.equal(clampRecallCursor(1, 4), 1);
-});
-
-test('the draft cursor survives any queue change', () => {
-  assert.equal(clampRecallCursor(DRAFT_CURSOR, 0), DRAFT_CURSOR);
-  assert.equal(clampRecallCursor(DRAFT_CURSOR, 7), DRAFT_CURSOR);
-});
-
-// ── the banner ──────────────────────────────────────────────────────────────
-
-test('the position is reported in run order, matching the tray numbering', () => {
-  // The tray numbers prompts 1..N in run order, so recall has to agree with it or the banner
-  // points at a different row than the one being edited.
-  assert.equal(recallPositionLabel(0, 3), '3 of 3');
-  assert.equal(recallPositionLabel(2, 3), '1 of 3');
-  assert.equal(recallPositionLabel(0, 1), '1 of 1');
-});
-
-test('there is no position to report on your own draft', () => {
-  assert.equal(recallPositionLabel(DRAFT_CURSOR, 3), '');
-  assert.equal(recallPositionLabel(0, 0), '');
 });

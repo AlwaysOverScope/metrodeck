@@ -122,7 +122,7 @@ pub async fn run_queue_drain_pass(state: &AppState) {
         let watcher_active = crate::engine::is_agent_turn_active(&spec.entity_id);
         let has_runnable_item = crate::engine::list_queued_prompts(&spec.entity_id)
             .iter()
-            .any(|item| item.waiting_for_infra.is_none());
+            .any(|item| item.is_runnable());
 
         let mut eff = spec.status;
         if has_runnable_item && !watcher_active {
@@ -173,7 +173,7 @@ pub async fn run_queue_drain_pass(state: &AppState) {
         // Cheapest discriminator last: most sessions have an empty queue, and this reads it.
         let has_runnable_item = crate::engine::list_queued_prompts(&spec.entity_id)
             .iter()
-            .any(|item| item.waiting_for_infra.is_none());
+            .any(|item| item.is_runnable());
 
         let input = QueueDrainInput {
             status: eff_status,

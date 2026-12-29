@@ -605,6 +605,22 @@ export class AeApiClient {
     );
   }
 
+  /** Pause a queued prompt while it is edited (repeat to renew the lease), or release it. */
+  async holdAgentQueuedPrompt(
+    agentId: string,
+    queueId: string,
+    hold: boolean
+  ): Promise<{
+    ok: boolean;
+    items?: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
+    seq?: number;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(queueId)}/hold`,
+      { method: 'POST', body: JSON.stringify({ hold }) }
+    );
+  }
+
   async getAgentGoal(
     agentId: string
   ): Promise<{ ok: boolean; agent_id: string; goal: AgentGoalState | null }> {
