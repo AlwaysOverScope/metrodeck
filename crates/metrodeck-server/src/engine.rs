@@ -2967,7 +2967,7 @@ pub async fn prompt_agent_with_command_id(
             // keeping running background subagents alive.
             did_cancel_acp_turn = matches!(state.acp.cancel_turn(state, agent_id).await, Ok(true));
         } else {
-            let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+            let _ = crate::tmux::interrupt_tmux_session_for_steer(state, agent_id).await;
         }
     }
 
@@ -3093,6 +3093,10 @@ pub async fn prompt_agent_with_command_id(
                     did_cancel_acp_turn
                 } else {
                     interrupt_first
+                        || crate::tmux::was_recently_interrupted(
+                            &agent_id_bg,
+                            std::time::Duration::from_secs(5),
+                        )
                 };
             if should_wait_after_interrupt {
                 wait_after_interrupt_before_paste(&spec_for_interrupt).await;
@@ -5670,15 +5674,17 @@ pub(crate) fn should_complete_tmux_turn(input: &TmuxTurnCompletionCheck<'_>) -> 
     }
 }
 
-/// After sending `Escape` / `Ctrl+C` for an immediate steer, wait until the TUI's active turn
-/// chrome actually clears (bounded so we never stall) instead of pasting blindly after 280ms.
+/// After sending `Escape` / `Ctrl+C` (either for an immediate steer OR a standalone Stop right
+/// before a fast follow-up prompt), wait until the TUI's active turn chrome actually clears
+/// (bounded so we never stall) instead of pasting blindly into an aborting TUI.
 async fn wait_after_interrupt_before_paste(spec: &AgentSessionSpec) {
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     if spec.transport == metrodeck_protocol::AgentTransport::Acp {
         return;
     }
     let is_agy = matches!(spec.runtime, AgentRuntime::Agy);
-    let max_polls = if is_agy { 12 } else { 5 };
+    let is_claude = matches!(spec.runtime, AgentRuntime::Claude);
+    let max_polls = if is_agy || is_claude { 12 } else { 6 };
     let sess_name =
         crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     for _ in 0..max_polls {
@@ -5694,10 +5700,13 @@ async fn wait_after_interrupt_before_paste(spec: &AgentSessionSpec) {
         if !pane_looks_busy(&pane) {
             if is_agy {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            } else if is_claude {
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
             }
+            crate::tmux::clear_recent_interrupt(&spec.entity_id);
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
     }
 }
 

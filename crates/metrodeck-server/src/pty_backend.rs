@@ -718,6 +718,7 @@ impl PtyPool {
                     }
                     match msg {
                         Some(Ok(Message::Binary(data))) => {
+                            crate::tmux::record_live_ws_input(bare);
                             if pty_wr.send_bytes(&data).await.is_err() {
                                 break;
                             }
@@ -729,6 +730,7 @@ impl PtyPool {
                                         let _ = pty_wr.resize(cols, rows).await;
                                     }
                                     WsCtrl::Input { data } => {
+                                        crate::tmux::record_live_ws_input(bare);
                                         if pty_wr.send_bytes(data.as_bytes()).await.is_err() {
                                             break;
                                         }
@@ -739,8 +741,11 @@ impl PtyPool {
                                         }
                                     }
                                 }
-                            } else if pty_wr.send_bytes(text.as_bytes()).await.is_err() {
-                                break;
+                            } else {
+                                crate::tmux::record_live_ws_input(bare);
+                                if pty_wr.send_bytes(text.as_bytes()).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {}

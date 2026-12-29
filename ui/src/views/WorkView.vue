@@ -479,23 +479,33 @@ function ctxSetAsDefaultSession() {
   );
 }
 
+const inFlightInterruptByAgent = new Map<string, Promise<void>>();
+
 async function interruptActiveSession(targetEntityId?: string) {
   const entityId = targetEntityId ?? activeSession.value?.entityId;
   if (!entityId || interrupting.value) return;
   interrupting.value = true;
-  try {
-    if (localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      if (localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      await app.interruptAgent(entityId);
+      if (activeSession.value?.entityId === entityId) {
+        void fetchLiveTranscript(entityId, false);
+      }
+    } catch (err) {
+      app.addToast('danger', 'Interrupt failed', String(err));
+    } finally {
+      interrupting.value = false;
+      if (inFlightInterruptByAgent.get(entityId) === run) {
+        inFlightInterruptByAgent.delete(entityId);
+      }
     }
-    await app.interruptAgent(entityId);
-    if (activeSession.value?.entityId === entityId) {
-      void fetchLiveTranscript(entityId, false);
-    }
-  } catch (err) {
-    app.addToast('danger', 'Interrupt failed', String(err));
-  } finally {
-    interrupting.value = false;
-  }
+  })();
+  inFlightInterruptByAgent.set(entityId, run);
+  await run;
 }
 
 async function ctxForkSession() {
@@ -9730,6 +9740,12 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    // If an interrupt for this session is still in flight, wait for it to finish before firing
+    // POST /prompt so the interrupt cannot overtake and cancel the brand-new message.
+    const pendingInterrupt = inFlightInterruptByAgent.get(targetId);
+    if (pendingInterrupt) {
+      await pendingInterrupt;
+    }
     delete locallySettledIdleFp[targetId];
     suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
