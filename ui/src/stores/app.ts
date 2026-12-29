@@ -312,6 +312,8 @@ export interface QueuedPromptItem {
   prompt: string;
   source: string;
   waiting_for_infra?: string | null;
+  /** Someone is editing this prompt; it will not be sent before this time unless they finish. */
+  held_until?: string | null;
   created_at: string;
   /** Optional originating outbox command ID for optimistic / tracked queue items. */
   command_id?: string;
@@ -5037,6 +5039,11 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  async function holdQueuedPrompt(agentId: string, queueId: string, hold: boolean) {
+    const res = await api.holdAgentQueuedPrompt(agentId, queueId, hold);
+    if (res.items) setAgentQueue(agentId, res.items, { serverSeq: res.seq });
+  }
+
   async function getAgentGoal(agentId: string) {
     const res = await api.getAgentGoal(agentId);
     const ag = agents.value.find((a) => a.entity_id === agentId);
@@ -9403,6 +9410,7 @@ export const useAppStore = defineStore('app', () => {
     sendQueuedPromptNow,
     deleteQueuedPrompt,
     updateAgentQueuedPrompt,
+    holdQueuedPrompt,
     getAgentGoal,
     setAgentGoal,
     stopAgentGoal,

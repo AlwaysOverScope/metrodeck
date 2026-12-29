@@ -55,14 +55,8 @@ import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { queueTrayHint } from '@/utils/queueHint';
 import { sendProgress } from '@/utils/sendProgress';
 import { resizeTextareaToContent } from '@/utils/composerResize';
-import {
-  canStartRecall,
-  clampRecallCursor,
-  DRAFT_CURSOR,
-  moveRecallCursor,
-  queueIndexForCursor,
-  recallPositionLabel,
-} from '@/utils/queueRecall';
+import { canStartRecall } from '@/utils/queueRecall';
+import { useQueuedPromptEdit } from '@/composables/useQueuedPromptEdit';
 import { resolveComposerCtrlCue, resolveSendNowTarget } from '@/utils/sendNowTarget';
 import type { QueuedPromptItem } from '@/stores/app';
 import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
@@ -114,9 +108,9 @@ const attachmentBaseUrl = computed(() =>
 
 // Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
 // there when you come back, and still there after a reload.
-const recallCursor = ref(DRAFT_CURSOR);
+const recallItemId = ref<string | null>(null);
 const recallStashedDraft = ref('');
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+const isRecalling = computed(() => recallItemId.value !== null);
 
 const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
@@ -153,7 +147,10 @@ const AGENT_COMPOSER_MAX_HEIGHT_PX = 160;
 function autoResizeAgentComposer() {
   const el = agentComposerEl.value;
   if (!el) return;
-  resizeTextareaToContent(el, AGENT_COMPOSER_MAX_HEIGHT_PX);
+  resizeTextareaToContent(
+    el,
+    isRecalling.value ? Math.round(window.innerHeight * 0.5) : AGENT_COMPOSER_MAX_HEIGHT_PX
+  );
 }
 
 watch(agentComposer, () => {
@@ -166,42 +163,46 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
 
   // Up at the top of the composer walks back through the queued prompts to edit one in place,
   // the same as Work. Enter then saves that edit instead of sending a new message.
-  if (e.key === 'ArrowUp' && plainKey && el) {
-    if (
-      isRecalling.value ||
-      canStartRecall({
-        value: el.value,
-        selectionStart: el.selectionStart ?? 0,
-        selectionEnd: el.selectionEnd ?? 0,
-        queueLength: selectedAgentQueue.value.length,
-      })
-    ) {
-      e.preventDefault();
-      stepQueueRecall('older');
-      return;
-    }
+  if (
+    e.key === 'ArrowUp' &&
+    plainKey &&
+    el &&
+    canStartRecall({
+      value: el.value,
+      selectionStart: el.selectionStart ?? 0,
+      selectionEnd: el.selectionEnd ?? 0,
+      queueLength: selectedAgentQueue.value.length,
+    }) &&
+    queueEdit.step('older')
+  ) {
+    e.preventDefault();
+    return;
   }
 
-  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
-    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
-    if (!el.value.slice(el.selectionEnd ?? 0).includes('\n')) {
-      e.preventDefault();
-      stepQueueRecall('newer');
-      return;
-    }
+  if (
+    e.key === 'ArrowDown' &&
+    plainKey &&
+    el &&
+    isRecalling.value &&
+    // Only from the last line, so Down still moves the caret through a multi-line prompt.
+    !el.value.slice(el.selectionEnd ?? 0).includes('\n') &&
+    queueEdit.step('newer')
+  ) {
+    e.preventDefault();
+    return;
   }
 
   if (e.key === 'Escape' && isRecalling.value) {
     e.preventDefault();
     e.stopPropagation();
-    exitQueueRecall(true);
+    queueEdit.cancel();
     return;
   }
 
   // Ctrl/Cmd+Enter sends past a running turn (composer text or first queued prompt); plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    if (isRecalling.value) return void saveQueueRecallEdit();
+    if (isRecalling.value) return void queueEdit.save();
     const target = resolveSendNowTarget({
       composerHasContent: Boolean(agentComposer.value.trim()),
       isRecalling: isRecalling.value,
@@ -222,7 +223,7 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    if (isRecalling.value) return void saveQueueRecallEdit();
+    if (isRecalling.value) return void queueEdit.save();
     void sendDirectAgentMessage(false);
   }
 }
@@ -710,8 +711,6 @@ watch(agentStreamEl, (el) => {
 // A new agent starts at its newest message rather than inheriting the last one's offset.
 watch(selectedAgentKey, () => {
   agentStreamPinned.value = true;
-  // An in-progress queue edit belongs to the agent it was opened on, not to whoever is next.
-  cancelEditQueued();
   void nextTick(pinAgentStream);
 });
 
@@ -724,9 +723,6 @@ onUnmounted(() => {
   agentStreamObserver = null;
 });
 
-const editingQueueId = ref<string | null>(null);
-const editingQueueText = ref('');
-const savingQueueEdit = ref(false);
 const sendingQueueIds = ref<Set<string>>(new Set());
 
 function findQueuedItemByText(text: string): QueuedPromptItem | null {
@@ -735,44 +731,28 @@ function findQueuedItemByText(text: string): QueuedPromptItem | null {
 
 function startEditQueued(item: QueuedPromptItem) {
   if (sendingQueueIds.value.has(item.id)) return;
-  editingQueueId.value = item.id;
-  editingQueueText.value = item.prompt;
+  void queueEdit.begin(item);
 }
 
-function cancelEditQueued() {
-  editingQueueId.value = null;
-  editingQueueText.value = '';
-}
-
-async function saveEditQueued(item: QueuedPromptItem) {
-  const id = selectedAgent.value?.entity_id;
-  const next = editingQueueText.value.trim();
-  if (!next || savingQueueEdit.value) return;
-  if (!id || next === item.prompt) {
-    cancelEditQueued();
-    return;
-  }
-  savingQueueEdit.value = true;
+/** Resolves false on failure, which leaves the editor open with the text intact. */
+async function saveEditQueued(item: QueuedPromptItem, next: string): Promise<boolean> {
   try {
-    await app.updateAgentQueuedPrompt(id, item.id, next);
-    cancelEditQueued();
+    await app.updateAgentQueuedPrompt(item.agent_id, item.id, next);
+    return true;
   } catch (err) {
-    // Leave the editor open with the text intact — retyping a long follow-up because a request
-    // blipped is exactly the kind of loss this pane used to cause.
     app.addToast(
       'danger',
       'Could not edit queued message',
       err instanceof Error ? err.message : String(err)
     );
-  } finally {
-    savingQueueEdit.value = false;
+    return false;
   }
 }
 
 async function revokeQueued(item: QueuedPromptItem) {
   const id = selectedAgent.value?.entity_id;
   if (!id || sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) cancelEditQueued();
+  if (document.activeElement !== agentComposerEl.value) agentComposerEl.value?.focus();
   try {
     await app.deleteQueuedPrompt(id, item.id);
   } catch (err) {
@@ -788,7 +768,7 @@ async function revokeQueued(item: QueuedPromptItem) {
 async function sendQueuedNow(item: QueuedPromptItem) {
   const id = selectedAgent.value?.entity_id;
   if (!id || sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) cancelEditQueued();
+  if (document.activeElement !== agentComposerEl.value) agentComposerEl.value?.focus();
   sendingQueueIds.value = new Set(sendingQueueIds.value).add(item.id);
   try {
     await app.sendQueuedPromptNow(id, item.id);
@@ -805,81 +785,38 @@ async function sendQueuedNow(item: QueuedPromptItem) {
   }
 }
 
-/**
- * Walking back through queued prompts from the composer with Up, as in Work.
- *
- * Saving keeps the prompt's place in the running order: pulling it out and re-queueing it would
- * send it to the back of the queue.
- */
-const recalledQueueItem = computed(() => {
-  const index = queueIndexForCursor(recallCursor.value, selectedAgentQueue.value.length);
-  return index === null ? null : (selectedAgentQueue.value[index] ?? null);
+/** Editing queued prompts in the composer, as in Work. */
+const queueEdit = useQueuedPromptEdit<QueuedPromptItem>({
+  editingId: recallItemId,
+  stashedDraft: recallStashedDraft,
+  text: agentComposer,
+  queue: () => selectedAgentQueue.value,
+  scope: () => selectedAgentKey.value,
+  canHold: (item) => !item.id.startsWith('opt-q-'),
+  setHold: (item, hold) => app.holdQueuedPrompt(item.agent_id, item.id, hold),
+  save: saveEditQueued,
+  remove: revokeQueued,
+  focus: (where) => {
+    void nextTick(() => {
+      autoResizeAgentComposer();
+      const el = agentComposerEl.value;
+      if (!el) return;
+      el.focus();
+      const caret = where === 'start' ? 0 : el.value.length;
+      el.setSelectionRange(caret, caret);
+    });
+  },
+  onGone: (kept) => {
+    app.addToast(
+      'info',
+      'That queued message is gone',
+      kept
+        ? 'It was sent or removed before you saved. Your edit is still in the prompt box.'
+        : 'It was sent or removed while you had it open.'
+    );
+  },
 });
-const recallLabel = computed(() =>
-  recallPositionLabel(recallCursor.value, selectedAgentQueue.value.length)
-);
-
-function exitQueueRecall(restoreDraft: boolean) {
-  if (!isRecalling.value) return;
-  recallCursor.value = DRAFT_CURSOR;
-  if (restoreDraft) agentComposer.value = recallStashedDraft.value;
-  recallStashedDraft.value = '';
-  void nextTick(() => {
-    autoResizeAgentComposer();
-    agentComposerEl.value?.focus();
-  });
-}
-
-function stepQueueRecall(direction: 'older' | 'newer') {
-  const queue = selectedAgentQueue.value;
-  if (!isRecalling.value) recallStashedDraft.value = agentComposer.value;
-  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
-  if (next === recallCursor.value) return;
-  recallCursor.value = next;
-  if (next === DRAFT_CURSOR) {
-    exitQueueRecall(true);
-    return;
-  }
-  const index = queueIndexForCursor(next, queue.length);
-  agentComposer.value = index === null ? '' : (queue[index]?.prompt ?? '');
-  void nextTick(() => {
-    autoResizeAgentComposer();
-    // Caret at the top so another Up keeps walking back rather than moving within the text.
-    agentComposerEl.value?.setSelectionRange(0, 0);
-  });
-}
-
-async function saveQueueRecallEdit() {
-  const item = recalledQueueItem.value;
-  const next = agentComposer.value.trim();
-  if (!item) {
-    exitQueueRecall(false);
-    return;
-  }
-  if (!next) {
-    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
-    await revokeQueued(item);
-    exitQueueRecall(true);
-    return;
-  }
-  if (next !== item.prompt) {
-    editingQueueText.value = next;
-    await saveEditQueued(item);
-  }
-  exitQueueRecall(true);
-}
-
-// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
-watch(
-  () => selectedAgentQueue.value.length,
-  (length) => {
-    if (!isRecalling.value) return;
-    const clamped = clampRecallCursor(recallCursor.value, length);
-    if (clamped === recallCursor.value) return;
-    if (clamped === DRAFT_CURSOR) exitQueueRecall(true);
-    else recallCursor.value = clamped;
-  }
-);
+const { item: recalledQueueItem, label: recallLabel, holdState: queueHoldState } = queueEdit;
 
 /** Right-click a turn: copy it, quote it into the composer, or jump to the session in Work. */
 function openAgentTurnContextMenu(
@@ -1026,7 +963,7 @@ const sfComposerCtrlCue = computed(() =>
 
 function handleAgentComposerSubmit() {
   if (isRecalling.value) {
-    void saveQueueRecallEdit();
+    void queueEdit.save();
     return;
   }
   const cue = sfComposerCtrlCue.value;
@@ -2998,7 +2935,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
               </div>
             </div>
 
-            <!-- Docked queue tray: the same Send now / inline Edit / Revoke controls as Work -->
+            <!-- Docked queue tray: the same Send now / Edit / Revoke controls as Work -->
             <div v-if="selectedAgentQueue.length > 0" class="sf-queue-tray">
               <div class="sf-queue-tray__head">
                 <div class="sf-queue-tray__title">
@@ -3022,85 +2959,73 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 >
                   <span class="sf-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                  <form
-                    v-if="editingQueueId === qItem.id"
-                    class="sf-queue-edit"
-                    @submit.prevent="saveEditQueued(qItem)"
+                  <span class="sf-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                  <span v-if="recalledQueueItem?.id === qItem.id" class="sf-queue-pill">editing</span>
+                  <span
+                    v-else-if="qItem.waiting_for_infra"
+                    class="sf-queue-pill"
                   >
-                    <input
-                      v-model="editingQueueText"
-                      type="text"
-                      class="sf-input sf-queue-edit__input"
-                      @keydown.escape.prevent="cancelEditQueued"
-                    />
+                    waiting for machine
+                  </span>
+                  <div v-if="recalledQueueItem?.id !== qItem.id" class="sf-queue-actions">
                     <button
-                      type="submit"
-                      class="sf-btn-primary sf-btn-xs"
-                      :disabled="savingQueueEdit || !editingQueueText.trim()"
+                      type="button"
+                      class="sf-queue-send"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Interrupt the current turn and send immediately"
+                      @click="sendQueuedNow(qItem)"
                     >
-                      {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                      {{ sendingQueueIds.has(qItem.id) ? 'Sending…' : 'Send now' }}
                     </button>
-                    <button type="button" class="sf-btn-ghost sf-btn-xs" @click="cancelEditQueued">
-                      Cancel
-                    </button>
-                  </form>
-
-                  <template v-else>
-                    <span class="sf-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                    <span
-                      v-if="qItem.waiting_for_infra"
-                      class="sf-queue-pill"
+                    <button
+                      type="button"
+                      class="sf-queue-icon"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Edit in the prompt box"
+                      aria-label="Edit queued prompt"
+                      @click="startEditQueued(qItem)"
                     >
-                      waiting for machine
-                    </span>
-                    <div class="sf-queue-actions">
-                      <button
-                        type="button"
-                        class="sf-queue-send"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Interrupt the current turn and send immediately"
-                        @click="sendQueuedNow(qItem)"
-                      >
-                        {{ sendingQueueIds.has(qItem.id) ? 'Sending…' : 'Send now' }}
-                      </button>
-                      <button
-                        type="button"
-                        class="sf-queue-icon"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Edit queued prompt inline"
-                        aria-label="Edit queued prompt"
-                        @click="startEditQueued(qItem)"
-                      >
-                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                          <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                        </svg>
-                      </button>
-                      <button
-                        type="button"
-                        class="sf-queue-icon sf-queue-icon--danger"
-                        :disabled="sendingQueueIds.has(qItem.id)"
-                        title="Revoke from queue"
-                        aria-label="Revoke queued prompt"
-                        @click="revokeQueued(qItem)"
-                      >
-                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                          <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                        </svg>
-                      </button>
-                    </div>
-                  </template>
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="sf-queue-icon sf-queue-icon--danger"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      title="Revoke from queue"
+                      aria-label="Revoke queued prompt"
+                      @click="revokeQueued(qItem)"
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
 
             <form class="sf-fs-composer" @submit.prevent="handleAgentComposerSubmit">
-              <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+              <!-- Editing a queued prompt: Enter saves it, it does not send -->
               <div v-if="isRecalling" class="sf-recall-bar">
                 <span class="sf-queue-dot" aria-hidden="true" />
                 <span class="sf-recall-bar__label">
                   Editing queued message <strong>{{ recallLabel }}</strong>
                 </span>
-                <span class="sf-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+                <span v-if="queueHoldState === 'paused'">Paused until you save or cancel</span>
+                <span v-else-if="queueHoldState === 'off'">Can't be paused, so it may send before you save</span>
+                <span class="sf-recall-bar__actions">
+                  <button type="button" class="sf-btn-ghost sf-btn-xs" @click="queueEdit.cancel()">Cancel</button>
+                  <button
+                    type="button"
+                    class="sf-btn-primary sf-btn-xs"
+                    :disabled="queueEdit.saving.value"
+                    @click="queueEdit.save()"
+                  >
+                    {{ queueEdit.saving.value ? 'Saving…' : 'Save' }}
+                  </button>
+                </span>
               </div>
               <div class="sf-fs-composer__inner">
                 <textarea
@@ -3108,6 +3033,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   v-model="agentComposer"
                   rows="1"
                   class="sf-input sf-composer-area"
+                  :class="{ 'sf-composer-area--editing': isRecalling }"
                   :placeholder="
                     selectedAgentBusy
                       ? `Queue a follow-up for ${sf.agentDisplayName(selectedAgent)}…`
@@ -4358,10 +4284,14 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   font-weight: 600;
 }
 
-.sf-recall-bar__keys {
+.sf-recall-bar__actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ae-text-muted, #8b93a7);
+}
+
+.sf-composer-area--editing {
+  max-height: 50vh;
 }
 
 .sf-queue-item--recalled {
@@ -4481,19 +4411,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   font-size: 10px;
 }
 
-.sf-queue-edit {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 
-.sf-queue-edit__input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-}
 
 .sf-btn-xs {
   height: 26px;

@@ -1153,7 +1153,25 @@ pub struct QueuedPromptItem {
     pub command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_entity_id: Option<String>,
+    /// Someone is editing this prompt, so it is out of the running order until then. A lease
+    /// rather than a flag: a client that disappears mid-edit cannot park the message for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<chrono::DateTime<Utc>>,
     pub created_at: chrono::DateTime<Utc>,
+}
+
+/// How long one hold lasts. Clients renew well inside this while the editor stays open.
+const QUEUED_PROMPT_HOLD_SECS: i64 = 120;
+
+impl QueuedPromptItem {
+    pub fn is_held(&self) -> bool {
+        self.held_until.is_some_and(|until| until > Utc::now())
+    }
+
+    /// Whether the queue may dispatch this prompt now.
+    pub fn is_runnable(&self) -> bool {
+        self.waiting_for_infra.is_none() && !self.is_held()
+    }
 }
 
 /// Extract the canonical sender `entity_id` from a formatted inter-session message header
@@ -1201,6 +1219,7 @@ pub(crate) fn persist_inflight_delivery_checkpoint(
         waiting_for_infra: None,
         command_id,
         sender_entity_id: sender_entity_id.or_else(|| extract_sender_entity_id_from_prompt(prompt)),
+        held_until: None,
         created_at: now,
     };
     let payload = serde_json::to_value(&item).unwrap_or(Value::Null);
@@ -1429,12 +1448,12 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
 }
 
 /// Fast lock-only check for whether ANY agent currently has a runnable queued prompt
-/// (`waiting_for_infra.is_none()`), avoiding periodic SQLite session scans when all queues are empty.
+/// ([`QueuedPromptItem::is_runnable`]), avoiding periodic SQLite session scans when all queues are empty.
 pub fn has_any_runnable_queued_prompts() -> bool {
     let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
     guard
         .values()
-        .any(|items| items.iter().any(|item| item.waiting_for_infra.is_none()))
+        .any(|items| items.iter().any(|item| item.is_runnable()))
 }
 
 /// Fast lock-only check for whether ANY agent has a queued prompt parked waiting for `infra_id`.
@@ -1615,6 +1634,7 @@ fn push_queued_prompt_with_command_id(
         waiting_for_infra,
         command_id: clean_cmd_id,
         sender_entity_id,
+        held_until: None,
         created_at: now,
     };
     let (position, snapshot) = {
@@ -1689,6 +1709,7 @@ pub(crate) fn push_front_queued_prompt_with_command_id(
         waiting_for_infra: None,
         command_id: clean_cmd_id,
         sender_entity_id,
+        held_until: None,
         created_at: now,
     };
     let snapshot = {
@@ -1891,7 +1912,7 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
             .filter_map(|(aid, items)| {
                 let waiting: Vec<QueuedPromptItem> = items
                     .iter()
-                    .filter(|it| it.waiting_for_infra.as_deref() == Some(infra_id))
+                    .filter(|it| it.waiting_for_infra.as_deref() == Some(infra_id) && !it.is_held())
                     .cloned()
                     .collect();
                 if waiting.is_empty() {
@@ -2027,7 +2048,7 @@ fn pop_next_runnable_queued_prompt_deferred_ack(
     let (next, remaining) = {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
         let list = guard.get_mut(agent_id)?;
-        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let pos = list.iter().position(|it| it.is_runnable())?;
         let next = list.remove(pos);
         let remaining = list.clone();
         (next, remaining)
@@ -2053,7 +2074,7 @@ fn pop_next_runnable_queued_prompt(
     let (next, remaining) = {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
         let list = guard.get_mut(agent_id)?;
-        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let pos = list.iter().position(|it| it.is_runnable())?;
         let next = list.remove(pos);
         let remaining = list.clone();
         (next, remaining)
@@ -2218,6 +2239,8 @@ pub fn update_queued_prompt(
             return Err(format!("queued prompt '{queue_id}' not found"));
         };
         list[pos].prompt = trimmed;
+        // Saving is the end of the edit, so the prompt goes straight back into the running order.
+        list[pos].held_until = None;
         (list[pos].clone(), pos as i64, list.clone())
     };
 
@@ -2231,6 +2254,46 @@ pub fn update_queued_prompt(
     );
     let seq = emit_queue_updated(state, agent_id, project_id, &snapshot);
     Ok((updated, snapshot, seq))
+}
+
+/// Take a queued prompt out of the running order while it is edited, or put it back.
+///
+/// It keeps its place in the list; dispatch steps over it, so later prompts go ahead. Calling
+/// again with `hold: true` renews the lease. Once released or expired, the queue supervisor picks
+/// it up on its next pass.
+pub fn hold_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+    queue_id: &str,
+    hold: bool,
+) -> Result<(QueuedPromptItem, Vec<QueuedPromptItem>, i64), String> {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let project_id = state
+        .store
+        .get_agent_session(agent_id)
+        .ok()
+        .and_then(|s| s.project_id);
+    let (item, pos, snapshot) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let found = guard.get_mut(agent_id).and_then(|list| {
+            let pos = list.iter().position(|item| item.id == queue_id)?;
+            list[pos].held_until =
+                hold.then(|| Utc::now() + chrono::Duration::seconds(QUEUED_PROMPT_HOLD_SECS));
+            Some((list[pos].clone(), pos as i64, list.clone()))
+        });
+        found.ok_or_else(|| format!("queued prompt '{queue_id}' not found"))?
+    };
+    let payload = serde_json::to_value(&item).unwrap_or(Value::Null);
+    let _ = state.store.upsert_agent_prompt_queue_item(
+        &item.id,
+        agent_id,
+        pos,
+        &payload,
+        &item.created_at.to_rfc3339(),
+    );
+    let seq = emit_queue_updated(state, agent_id, project_id, &snapshot);
+    Ok((item, snapshot, seq))
 }
 
 /// Remove a queued prompt before it runs.
@@ -2752,11 +2815,11 @@ pub async fn prompt_agent_with_command_id(
     let hold_for_input_dialog = explicit_queue_mode && live_needs_input;
     let queued_snapshot = list_queued_prompts(agent_id);
     let has_pending_queue = if explicit_queue_mode {
-        !queued_snapshot.is_empty()
+        queued_snapshot.iter().any(|q| !q.is_held())
     } else {
         queued_snapshot
             .iter()
-            .any(|q| q.waiting_for_infra.is_none())
+            .any(|q| q.is_runnable())
     };
     let mut should_queue = is_busy || hold_for_input_dialog || has_pending_queue;
     if !forwarded && state.config.enable_local_agent_exec && should_queue && !immediate {
@@ -4458,7 +4521,7 @@ async fn reconcile_status_and_prompt_with_pane(
         // every background task finishes.
         let has_runnable_queued = list_queued_prompts(&spec.entity_id)
             .iter()
-            .any(|q| q.waiting_for_infra.is_none());
+            .any(|q| q.is_runnable());
         if has_runnable_queued
             && !is_turn_watcher_active(&spec.entity_id)
             && state.config.enable_local_agent_exec
@@ -4564,7 +4627,7 @@ async fn reconcile_status_and_prompt_with_pane(
     // downgrade `Working` back to `Idle`.
     let has_runnable_queued = list_queued_prompts(&spec.entity_id)
         .iter()
-        .any(|q| q.waiting_for_infra.is_none());
+        .any(|q| q.is_runnable());
     let watcher_active = is_turn_watcher_active(&spec.entity_id);
     if age_secs < 4 || (has_runnable_queued && watcher_active) {
         return (EntityStatus::Working, None, Some(pane));
@@ -4774,7 +4837,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             }
             if !list_queued_prompts(&agent_id)
                 .iter()
-                .any(|q| q.waiting_for_infra.is_none())
+                .any(|q| q.is_runnable())
             {
                 return;
             }
@@ -10958,6 +11021,57 @@ mod queue_drain_integration_tests {
         let spec = state.store.get_agent_session(agent_id).unwrap();
         assert_eq!(spec.status, EntityStatus::Working);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_being_edited_is_stepped_over_and_keeps_its_place() {
+        let (state, tmp) = test_state("held");
+        let agent_id = "agent-queue-held";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        let (first, _) = push_queued_prompt(&state, agent_id, "first".into(), "user".into(), None);
+        push_queued_prompt(&state, agent_id, "second".into(), "user".into(), None);
+        let (held, items, _) = hold_queued_prompt(&state, agent_id, &first.id, true).unwrap();
+        assert!(held.is_held());
+        assert_eq!(items[0].id, first.id, "holding must not reorder the queue");
+
+        settle_and_drain(&state).await;
+
+        let left = list_queued_prompts(agent_id);
+        assert_eq!(left.len(), 1, "the prompt behind the held one goes ahead");
+        assert_eq!(left[0].prompt, "first");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_held_prompt_runs_again_once_saved_released_or_expired() {
+        for (case, end) in [("saved", 0), ("released", 1), ("expired", 2)] {
+            let (state, tmp) = test_state(&format!("held-{case}"));
+            let agent_id = &format!("agent-queue-held-{case}");
+            seed_agent(&state, agent_id, EntityStatus::Idle);
+            let (item, _) = push_queued_prompt(&state, agent_id, "draft".into(), "user".into(), None);
+            hold_queued_prompt(&state, agent_id, &item.id, true).unwrap();
+            settle_and_drain(&state).await;
+            assert_eq!(list_queued_prompts(agent_id).len(), 1, "{case}: sent mid-edit");
+
+            match end {
+                0 => {
+                    let (saved, _, _) =
+                        update_queued_prompt(&state, agent_id, &item.id, "final".into()).unwrap();
+                    assert_eq!(saved.held_until, None);
+                }
+                1 => {
+                    hold_queued_prompt(&state, agent_id, &item.id, false).unwrap();
+                }
+                _ => {
+                    let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(agent_id.as_str()).unwrap()[0].held_until =
+                        Some(Utc::now() - chrono::Duration::seconds(1));
+                }
+            }
+            settle_and_drain(&state).await;
+            assert!(list_queued_prompts(agent_id).is_empty(), "{case}: left stranded");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
     #[tokio::test]

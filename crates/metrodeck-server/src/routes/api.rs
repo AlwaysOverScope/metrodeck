@@ -2447,6 +2447,50 @@ pub async fn update_queued_prompt(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HoldQueuedPromptBody {
+    pub hold: bool,
+}
+
+/// `POST /api/v1/agents/{id}/queue/{queue_id}/hold` — Pause a queued prompt while it is edited
+/// (renewing an existing hold), or release it.
+pub async fn hold_queued_prompt(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+    Json(req): Json<HoldQueuedPromptBody>,
+) -> ApiResult<Value> {
+    crate::net_security::validate_url_path_segment("agent_id", &id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::net_security::validate_url_path_segment("queue_id", &queue_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let exists_locally = engine::list_queued_prompts(&id)
+        .iter()
+        .any(|q| q.id == queue_id);
+    if !exists_locally {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let res = crate::peer_federation::proxy_peer_post(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/queue/{queue_id}/hold"),
+                Some(&json!({ "hold": req.hold })),
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            return Ok(Json(res));
+        }
+    }
+    let (item, items, seq) = engine::hold_queued_prompt(&state, &id, &queue_id, req.hold)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "item": item,
+        "items": items,
+        "count": items.len(),
+        "seq": seq,
+    })))
+}
+
 /// `POST /api/v1/agents/{id}/queue/{queue_id}/send_now` — Quick-send a queued prompt immediately
 /// (interrupts the active turn if working, pops the item from the queue, and sends it now).
 pub async fn send_queued_prompt_now(
