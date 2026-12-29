@@ -4489,6 +4489,14 @@ def test_45_presentations_slide_builder_html_mcp_and_exports(page: Page, h: Flow
                             "html": "<div style='padding:64px;font-family:sans-serif'><h1 id='custom-kpi'>99.99% Availability</h1><p>Custom agent-authored HTML slide</p></div>",
                             "notes": "Rendered inside a sandboxed 16:9 iframe.",
                         },
+                        {
+                            "id": "s-overflow",
+                            "kind": "html",
+                            "layout": "html",
+                            "title": "Oversized Sequence",
+                            "html": "<div style='width:1520px;height:1020px;padding:40px'><h1>Oversized Sequence</h1><p>This deliberately exceeds 1280x720 to verify auto-fit guardrails.</p></div>",
+                            "notes": "Should trigger auto-fit scaling without clipping.",
+                        },
                     ],
                 },
             },
@@ -4497,8 +4505,11 @@ def test_45_presentations_slide_builder_html_mcp_and_exports(page: Page, h: Flow
     assert call_resp["result"].get("isError") is not True, f"MCP call failed: {call_resp}"
     mcp_payload = json.loads(call_resp["result"]["content"][0]["text"])
     assert mcp_payload["path"].endswith("McpLaunchDeck.deck.json")
-    assert mcp_payload["slide_count"] == 2
-    assert mcp_payload["html_slide_count"] == 1
+    assert mcp_payload["slide_count"] == 3
+    assert mcp_payload["html_slide_count"] == 2
+    assert mcp_payload["guardrail_status"] == "needs_tightening"
+    warn_codes = [w["code"] for w in mcp_payload.get("warnings", [])]
+    assert "html_oversized_width" in warn_codes and "html_oversized_height" in warn_codes
 
     # 3. Reload SpecFlow, open McpLaunchDeck, verify structured Slide 1 + sandboxed HTML Slide 2
     page.reload(wait_until="domcontentloaded")
@@ -4514,25 +4525,38 @@ def test_45_presentations_slide_builder_html_mcp_and_exports(page: Page, h: Flow
     title_input = deck_root.get_by_test_id("slide-title-input").first
     expect(title_input).to_have_value("Q4 Launch Review", timeout=5_000)
 
-    # Switch to Slide 2 (HTML-driven) and verify sandboxed iframe renders custom HTML
+    # Switch to Slide 2 (HTML-driven): defaults to clean Preview mode (code editor hidden)
     deck_root.get_by_test_id("deck-thumb-1").click()
     html_stage = deck_root.get_by_test_id("deck-html-stage").first
     expect(html_stage).to_be_visible(timeout=5_000)
+    expect(deck_root.get_by_test_id("deck-html-editor")).to_be_hidden(timeout=3_000)
     iframe = html_stage.locator("iframe").first
     expect(iframe).to_be_visible(timeout=5_000)
     assert iframe.get_attribute("sandbox") == "allow-scripts"
     srcdoc = iframe.get_attribute("srcdoc") or ""
     assert "99.99% Availability" in srcdoc
 
-    # Add a 3rd slide via the Slide Builder filmstrip
+    # Switch to Slide 3 (oversized 1520x1020 HTML): auto-fit guardrail pill must appear + Safe Frame + Format HTML
+    deck_root.get_by_test_id("deck-thumb-2").click()
+    autofit_badge = deck_root.get_by_test_id("deck-autofit-badge").first
+    expect(autofit_badge).to_be_visible(timeout=5_000)
+    expect(autofit_badge).to_contain_text("Auto-fit", timeout=5_000)
+    deck_root.get_by_test_id("deck-safeframe-btn").click()
+    expect(deck_root.get_by_test_id("deck-safeframe-overlay").first).to_be_visible(timeout=3_000)
+    deck_root.get_by_test_id("deck-mode-split-btn").click()
+    expect(deck_root.get_by_test_id("deck-html-editor").first).to_be_visible(timeout=3_000)
+    deck_root.get_by_test_id("deck-format-html-btn").click()
+    assert "\n" in deck_root.get_by_test_id("deck-html-textarea").input_value()
+
+    # Add a 4th slide via the Slide Builder filmstrip
     deck_root.get_by_test_id("deck-add-slide-btn").click()
-    expect(deck_root.get_by_test_id("deck-thumb-2")).to_be_visible(timeout=5_000)
+    expect(deck_root.get_by_test_id("deck-thumb-3")).to_be_visible(timeout=5_000)
 
     # 4. Launch fullscreen Present mode, navigate, and exit
     deck_root.get_by_test_id("deck-present-btn").click()
     overlay = page.get_by_test_id("deck-presenter-overlay").first
     expect(overlay).to_be_visible(timeout=5_000)
-    expect(overlay.get_by_test_id("deck-presenter-counter")).to_contain_text("/ 3", timeout=5_000)
+    expect(overlay.get_by_test_id("deck-presenter-counter")).to_contain_text("/ 4", timeout=5_000)
     overlay.get_by_test_id("deck-presenter-exit-btn").click()
     expect(overlay).to_be_hidden(timeout=5_000)
 

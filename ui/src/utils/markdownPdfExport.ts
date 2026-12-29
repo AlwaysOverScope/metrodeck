@@ -56,6 +56,7 @@ export type MdBlock =
   | { type: 'heading'; level: number; text: string }
   | { type: 'paragraph'; text: string }
   | { type: 'hr' }
+  | { type: 'page-break' }
   | { type: 'blockquote'; lines: string[] }
   | {
       type: 'list-item';
@@ -160,6 +161,24 @@ function isTableDelimiterLine(line: string): boolean {
   return /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$/.test(trimmed);
 }
 
+function isPageBreakDirective(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  if (/^<!--\s*(?:page-?break|new-?page)\s*-->$/i.test(t)) return true;
+  if (/^\\(?:pagebreak|newpage)\s*$/i.test(t)) return true;
+  if (
+    /^<div\s+[^>]*style\s*=\s*["'][^"']*(?:page-break-(?:after|before)\s*:\s*always|break-(?:after|before)\s*:\s*page)[^"']*["'][^>]*>\s*<\/div>$/i.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  if (/^<(?:div|hr)\s+[^>]*class\s*=\s*["'][^"']*\bpage-?break\b[^"']*["'][^>]*\/?>(?:\s*<\/div>)?$/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Parse a Markdown document into structured blocks for multi-page vector PDF typesetting.
  */
@@ -215,6 +234,13 @@ export function parseMarkdownBlocks(rawMarkdown: string): MdBlock[] {
         level: headingMatch[1].length,
         text: headingMatch[2].trim(),
       });
+      i += 1;
+      continue;
+    }
+
+    // Explicit page break directive (`<!-- pagebreak -->`, `\pagebreak`, `<div style="page-break-after: always"></div>`)
+    if (isPageBreakDirective(line)) {
+      blocks.push({ type: 'page-break' });
       i += 1;
       continue;
     }
@@ -302,6 +328,7 @@ export function parseMarkdownBlocks(rawMarkdown: string): MdBlock[] {
       const next = lines[i];
       if (
         !next.trim() ||
+        isPageBreakDirective(next) ||
         /^\s*(?:`{3,}|~{3,})/.test(next) ||
         /^\s*#{1,6}\s+/.test(next) ||
         /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(next) ||
@@ -529,6 +556,10 @@ class MarkdownPdfLayouter {
     return this.pageH - this.marginBottom;
   }
 
+  get usableH(): number {
+    return this.maxY - this.marginTop;
+  }
+
   /** Convert top-down Y (from page top) into PDF bottom-up Y. */
   pdfY(topDownY: number): number {
     return this.pageH - topDownY;
@@ -566,6 +597,111 @@ class MarkdownPdfLayouter {
   ensureSpace(heightNeeded: number): void {
     if (this.cursorY + heightNeeded > this.maxY && this.cursorY > this.marginTop + 4) {
       this.startNewPage(false);
+    }
+  }
+
+  /** Explicit page break: starts a fresh page only if content already exists on the current page. */
+  pageBreak(): void {
+    if (this.cursorY > this.marginTop + 4) {
+      this.startNewPage(false);
+    }
+  }
+
+  private estimateHeadingHeight(level: number, text: string): {
+    fs: number;
+    lineH: number;
+    topSpace: number;
+    lines: WrappedLine[];
+    totalH: number;
+  } {
+    const sizes = [17, 14.5, 12.5, 11, 10.5, 10];
+    const fs = sizes[Math.min(5, Math.max(0, level - 1))];
+    const lineH = fs * 1.32;
+    const topSpace = level <= 2 ? 14 : 10;
+    const spans = parseInlineSpans(text);
+    const lines = wrapInlineSpans(spans, this.contentW, fs, true);
+    const totalH = topSpace + lines.length * lineH + (level <= 2 ? 9 : 4);
+    return { fs, lineH, topSpace, lines, totalH };
+  }
+
+  private estimateDiagramCardHeight(image: EmbeddedJpegImage | undefined, fallbackText: string): number {
+    const headerH = 22;
+    const pad = 10;
+    if (image && image.width > 0 && image.height > 0) {
+      const maxImgW = this.contentW - pad * 2;
+      const maxImgH = 340;
+      const scale = Math.min(maxImgW / image.width, maxImgH / image.height, 1);
+      const drawH = Math.max(50, image.height * scale);
+      return headerH + drawH + pad * 2 + 8;
+    }
+    const rawLines = (fallbackText ?? '').replace(/\r\n/g, '\n').split('\n');
+    const approxLines = Math.min(6, Math.max(1, rawLines.length));
+    return 14 + 18 + approxLines * 12.2 + 8;
+  }
+
+  /**
+   * Estimate the minimum height that must remain attached to a preceding heading so headings
+   * are never orphaned at the bottom of a page while their paragraph/table/code/diagram starts
+   * on the next page.
+   */
+  estimateMinFollowHeight(
+    blocks: readonly MdBlock[],
+    nextIdx: number,
+    opts: Pick<BuildMarkdownPdfOptions, 'mermaidImages' | 'canvasImages'>,
+    depth = 0
+  ): number {
+    if (nextIdx >= blocks.length || depth > 2) return 36;
+    const next = blocks[nextIdx];
+    switch (next.type) {
+      case 'page-break':
+        return 0;
+      case 'hr':
+        return 24;
+      case 'heading': {
+        const h = this.estimateHeadingHeight(next.level, next.text);
+        const childFollow = this.estimateMinFollowHeight(blocks, nextIdx + 1, opts, depth + 1);
+        return Math.min(this.usableH * 0.75, h.totalH + childFollow);
+      }
+      case 'paragraph': {
+        const lines = wrapInlineSpans(parseInlineSpans(next.text), this.contentW, 10);
+        const keepLines = lines.length <= 3 ? lines.length : 2;
+        return Math.max(30, keepLines * 14.8 + 7);
+      }
+      case 'list-item': {
+        const indentPx = 14 + next.indent * 16;
+        const availW = Math.max(120, this.contentW - indentPx);
+        const lines = wrapInlineSpans(parseInlineSpans(next.text), availW, 10);
+        const keepLines = lines.length <= 3 ? lines.length : 2;
+        return Math.max(30, keepLines * 14.5 + 3);
+      }
+      case 'blockquote': {
+        const approxLines = Math.min(4, Math.max(1, next.lines.length));
+        return Math.min(140, approxLines * 14 + 24);
+      }
+      case 'code': {
+        const rawLines = (next.code ?? '').replace(/\r\n/g, '\n').split('\n');
+        const headerH = next.lang ? 14 : 0;
+        const totalEst = headerH + 18 + Math.max(1, rawLines.length) * 12.2 + 8;
+        if (totalEst <= this.usableH * 0.55) return totalEst;
+        return Math.min(140, headerH + 18 + Math.min(4, rawLines.length) * 12.2 + 8);
+      }
+      case 'table': {
+        // Keep heading with table header + at least first 1-2 rows (or whole compact table)
+        const approxRowH = 24;
+        const totalEst = (1 + next.rows.length) * approxRowH + 10;
+        if (totalEst <= this.usableH * 0.45) return totalEst;
+        return Math.min(160, (1 + Math.min(2, next.rows.length)) * approxRowH + 10);
+      }
+      case 'mermaid':
+        return Math.min(
+          this.usableH * 0.85,
+          this.estimateDiagramCardHeight(opts.mermaidImages?.[next.index], next.source)
+        );
+      case 'canvas':
+        return Math.min(
+          this.usableH * 0.85,
+          this.estimateDiagramCardHeight(opts.canvasImages?.[next.index], next.source)
+        );
     }
   }
 
@@ -639,16 +775,16 @@ class MarkdownPdfLayouter {
     }
   }
 
-  drawHeading(level: number, text: string): void {
-    const sizes = [17, 14.5, 12.5, 11, 10.5, 10];
-    const fs = sizes[Math.min(5, Math.max(0, level - 1))];
-    const lineH = fs * 1.32;
-    const topSpace = level <= 2 ? 14 : 10;
-    const spans = parseInlineSpans(text);
-    const lines = wrapInlineSpans(spans, this.contentW, fs, true);
-    const totalH = topSpace + lines.length * lineH + (level <= 2 ? 8 : 4);
-    // Keep heading attached to at least ~36pt of following content
-    this.ensureSpace(totalH + 36);
+  drawHeading(level: number, text: string, keepWithNextH = 36): void {
+    const { fs, lineH, topSpace, lines, totalH } = this.estimateHeadingHeight(level, text);
+    // For major H1 chapter headings appearing past ~65% down a populated page, start a clean page
+    if (level === 1 && this.cursorY > this.marginTop + this.usableH * 0.65) {
+      this.startNewPage(false);
+    } else {
+      // Keep heading attached to its following block (capped so an oversized block doesn't loop)
+      const needed = Math.min(this.usableH - 8, totalH + Math.max(0, keepWithNextH));
+      this.ensureSpace(needed);
+    }
     if (this.cursorY > this.marginTop + 4) {
       this.cursorY += topSpace;
     }
@@ -672,16 +808,41 @@ class MarkdownPdfLayouter {
     const lineH = 14.8;
     const spans = parseInlineSpans(text);
     const lines = wrapInlineSpans(spans, this.contentW, fs);
-    for (const line of lines) {
-      this.ensureSpace(lineH);
-      this.drawWrappedLine(line, this.marginX, this.cursorY + fs * 0.85, fs, this.palette.textBody);
+    if (lines.length === 0) return;
+
+    // Orphan/widow protection: keep short paragraphs (<=3 lines) together; otherwise require >=2 lines
+    if (lines.length <= 3) {
+      this.ensureSpace(lines.length * lineH);
+    } else {
+      this.ensureSpace(2 * lineH);
+    }
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      // Prevent a lone 1-line widow on the next page by pulling the last 2 lines together
+      if (
+        lines.length >= 4 &&
+        idx === lines.length - 2 &&
+        this.cursorY + 2 * lineH > this.maxY &&
+        this.cursorY > this.marginTop + 4
+      ) {
+        this.startNewPage(false);
+      } else {
+        this.ensureSpace(lineH);
+      }
+      this.drawWrappedLine(lines[idx], this.marginX, this.cursorY + fs * 0.85, fs, this.palette.textBody);
       this.cursorY += lineH;
     }
     this.cursorY += 7;
   }
 
   drawHr(): void {
-    this.ensureSpace(18);
+    // Never draw a dangling horizontal rule at the very top of a fresh page
+    if (this.cursorY <= this.marginTop + 4) return;
+    // If very little room remains below the rule, break cleanly to the next page instead of a bottom divider
+    if (this.cursorY + 44 > this.maxY) {
+      this.startNewPage(false);
+      return;
+    }
     this.cursorY += 8;
     this.emit(
       `${rgbStroke(this.palette.border)} 0.8 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
@@ -698,7 +859,12 @@ class MarkdownPdfLayouter {
     const spans = parseInlineSpans(block.text);
     const lines = wrapInlineSpans(spans, availW, fs);
 
-    this.ensureSpace(lineH);
+    // Keep short wrapped list items (<=3 lines) intact on one page; otherwise require >=2 lines
+    if (lines.length <= 3) {
+      this.ensureSpace(Math.max(1, lines.length) * lineH);
+    } else {
+      this.ensureSpace(2 * lineH);
+    }
 
     // Draw bullet / number / vector checkbox on first line
     const firstBaseTopDown = this.cursorY + fs * 0.85;
@@ -821,18 +987,30 @@ class MarkdownPdfLayouter {
       wrappedLines.push(...wrapMonoLine(rl, availW, fs));
     }
 
+    // Keep compact code blocks (<=72% of page height) intact on a single page
+    const totalBoxH = headerH + padY * 2 + Math.max(1, wrappedLines.length) * lineH;
+    if (totalBoxH <= this.usableH * 0.72) {
+      this.ensureSpace(totalBoxH + 4);
+    }
+
     // Render in page-sized chunks so multi-page code listings never overflow a page
     let idx = 0;
     let firstChunk = true;
     while (idx < wrappedLines.length || firstChunk) {
       const chunkHeaderH = firstChunk ? headerH : 0;
-      const minChunkH = chunkHeaderH + padY * 2 + lineH;
+      const linesLeft = Math.max(1, wrappedLines.length - idx);
+      const minLinesHere = Math.min(3, linesLeft);
+      const minChunkH = chunkHeaderH + padY * 2 + minLinesHere * lineH;
       this.ensureSpace(minChunkH);
       const remaining = this.maxY - this.cursorY;
-      const maxLinesHere = Math.max(
+      let maxLinesHere = Math.max(
         1,
         Math.floor((remaining - chunkHeaderH - padY * 2) / lineH)
       );
+      // Avoid leaving a 1-line widow chunk on the following page when splitting long code blocks
+      if (idx + maxLinesHere < wrappedLines.length && wrappedLines.length - (idx + maxLinesHere) === 1 && maxLinesHere >= 3) {
+        maxLinesHere -= 1;
+      }
       const slice = wrappedLines.slice(idx, idx + maxLinesHere);
       const boxH = chunkHeaderH + padY * 2 + Math.max(1, slice.length) * lineH;
       const topY = this.cursorY;
@@ -946,13 +1124,23 @@ class MarkdownPdfLayouter {
       this.cursorY = topY + measured.rowH;
     };
 
-    // Ensure header + first row stay together on page start
-    const firstRowH = rows.length > 0 ? measureRow(rows[0], false).rowH : 0;
-    this.ensureSpace(headerMeasured.rowH + Math.min(firstRowH, 120));
+    const measuredRows = rows.map((row) => measureRow(row, false));
+    const totalTableH =
+      headerMeasured.rowH + measuredRows.reduce((acc, m) => acc + m.rowH, 0);
+
+    // Keep compact tables intact on a single page; for large tables keep header + first 1-2 rows together
+    if (totalTableH <= this.usableH * 0.6) {
+      this.ensureSpace(totalTableH + 6);
+    } else {
+      const initialRowsH = measuredRows
+        .slice(0, Math.min(2, measuredRows.length))
+        .reduce((acc, m) => acc + m.rowH, 0);
+      this.ensureSpace(headerMeasured.rowH + Math.min(initialRowsH, 160));
+    }
     drawRow(headerMeasured, this.palette.tableHeaderBg, true);
 
-    for (let r = 0; r < rows.length; r += 1) {
-      const m = measureRow(rows[r], false);
+    for (let r = 0; r < measuredRows.length; r += 1) {
+      const m = measuredRows[r];
       if (this.cursorY + m.rowH > this.maxY) {
         this.startNewPage(false);
         // Repeat table header row cleanly on the new page
@@ -1173,16 +1361,22 @@ export function buildMarkdownPdfBytes(
     return layouter.toPdfBytes();
   }
 
-  for (const block of blocks) {
+  for (let bi = 0; bi < blocks.length; bi += 1) {
+    const block = blocks[bi];
     switch (block.type) {
-      case 'heading':
-        layouter.drawHeading(block.level, block.text);
+      case 'heading': {
+        const keepWithNext = layouter.estimateMinFollowHeight(blocks, bi + 1, opts);
+        layouter.drawHeading(block.level, block.text, keepWithNext);
         break;
+      }
       case 'paragraph':
         layouter.drawParagraph(block.text);
         break;
       case 'hr':
         layouter.drawHr();
+        break;
+      case 'page-break':
+        layouter.pageBreak();
         break;
       case 'list-item':
         layouter.drawListItem(block);
