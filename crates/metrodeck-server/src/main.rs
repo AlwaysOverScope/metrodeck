@@ -374,6 +374,9 @@ async fn main() -> anyhow::Result<()> {
         metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
         metrodeck_server::subagent_pool::spawn_subagent_pool_supervisor(state.clone());
     }
+    // Before taking requests: stop and clean up compute jobs a previous daemon left running
+    // (it restarted mid-job), and report them as interrupted.
+    metrodeck_server::compute_cleanup::recover_local_jobs_after_restart(&state);
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
