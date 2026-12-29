@@ -1343,13 +1343,17 @@ pub fn compute_exec_request_binding_sha256(
         "cache_volume",
         req.cache_volume.as_deref().unwrap_or(""),
     );
+    if req.cleanup_image {
+        push_binding_lp(&mut canonical, "cleanup_image", "true");
+    }
     let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
     hex_encode_lower(digest.as_ref())
 }
 
 /// Compute a canonical SHA-256 request binding hash for a dispatched `ContainerEngineRequest`.
-/// Binds `action`, normalized `profile`, `cpus`, `memory_gb`, and `disk_gb` so a captured grant
-/// for `start`/`setup` can never be mutated into `teardown` or a different profile/sizing.
+/// Binds `action`, normalized `profile`, `cpus`, `memory_gb`, `disk_gb`, and (when present)
+/// `image` so a captured grant for `start`/`setup`/`remove_image` can never be mutated into
+/// `teardown` or a different image/profile/sizing.
 pub fn compute_container_engine_binding_sha256(req: &ContainerEngineRequest) -> String {
     let mut canonical = String::from("bind-v1;kind=container_engine;");
     push_binding_lp(&mut canonical, "action", req.action.as_str());
@@ -1367,6 +1371,10 @@ pub fn compute_container_engine_binding_sha256(req: &ContainerEngineRequest) -> 
     push_binding_lp(&mut canonical, "memory_gb", &mem_s);
     let disk_s = req.disk_gb.map(|v| v.to_string()).unwrap_or_default();
     push_binding_lp(&mut canonical, "disk_gb", &disk_s);
+    if req.action == ContainerEngineAction::RemoveImage || req.image.is_some() {
+        let image_norm = req.image.as_deref().map(str::trim).unwrap_or("");
+        push_binding_lp(&mut canonical, "image", image_norm);
+    }
     let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
     hex_encode_lower(digest.as_ref())
 }
@@ -7658,7 +7666,7 @@ async fn run_local_compute_job(
                 }
             }
             cmd.arg(image).args(["sh", "-lc", &req.command]);
-            spawn_and_watch_command(
+            let container_out = spawn_and_watch_command(
                 cmd,
                 timeout,
                 cancel_rx,
@@ -7679,7 +7687,19 @@ async fn run_local_compute_job(
                     job_id: job_id.to_string(),
                 }),
             )
-            .await
+            .await;
+            if req.cleanup_image {
+                if let Some(explicit_image) = req.container_image.as_deref() {
+                    let _ = run_container_runtime_subcommand(
+                        runtime,
+                        local_caps.container_docker_host.as_deref(),
+                        &["image", "rm", explicit_image],
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                }
+            }
+            container_out
         }
         ComputeIsolationMode::SandboxDir => {
             let os_sbx_allowed = !os_sandbox_disabled_by_env();
@@ -9685,6 +9705,79 @@ async fn start_windows_installed_container_engine(
     false
 }
 
+async fn run_container_runtime_subcommand(
+    runtime: &str,
+    docker_host: Option<&str>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut cmd = if let Some((wsl_distro, wsl_engine, as_root)) =
+        parse_wsl_container_runtime(runtime)
+    {
+        let wsl_bin =
+            crate::interop::resolve_wsl_exe().unwrap_or_else(|| PathBuf::from("wsl.exe"));
+        let mut c = Command::new(&wsl_bin);
+        #[cfg(target_os = "windows")]
+        {
+            c.creation_flags(0x0800_0000);
+        }
+        c.args(["-d", wsl_distro]);
+        if as_root {
+            c.args(["-u", "root"]);
+        }
+        c.args([
+            "--",
+            "env",
+            "-u",
+            "DOCKER_CONTEXT",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ]);
+        if let Some(dh) = docker_host {
+            c.arg(format!("DOCKER_HOST={dh}"));
+        }
+        c.arg(wsl_engine);
+        c
+    } else {
+        let runtime_bin = resolve_host_binary(runtime).unwrap_or_else(|| PathBuf::from(runtime));
+        let mut c = Command::new(&runtime_bin);
+        #[cfg(target_os = "windows")]
+        {
+            c.creation_flags(0x0800_0000);
+        }
+        if let Some(dh) = docker_host {
+            c.env("DOCKER_HOST", dh);
+        }
+        c
+    };
+    cmd.args(args);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| {
+            format!(
+                "container command '{runtime} {}' timed out after {}s",
+                args.join(" "),
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("failed to spawn container runtime '{runtime}': {e}"))?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if combined.len() > 16 * 1024 {
+        let skip_chars = combined.chars().count().saturating_sub(16 * 1024);
+        combined = combined.chars().skip(skip_chars).collect();
+    }
+    Ok((output.status.success(), combined))
+}
+
 async fn run_local_container_engine_action(
     state: &AppState,
     infra_id: &str,
@@ -9699,6 +9792,7 @@ async fn run_local_container_engine_action(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let mut output_parts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
     let mut action_ok = true;
     let message: String;
 
@@ -9975,10 +10069,108 @@ async fn run_local_container_engine_action(
                 format!("Failed to remove container engine profile '{profile}' on '{host_name}'.")
             };
         }
+        ContainerEngineAction::ListImages => {
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"],
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            action_ok = ok;
+            if ok {
+                for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    images.push(line.to_string());
+                }
+                message = format!(
+                    "Found {} cached container image(s) on '{host_name}'.",
+                    images.len()
+                );
+            } else {
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                message = format!("Failed to list container images on '{host_name}'.");
+            }
+        }
+        ContainerEngineAction::RemoveImage => {
+            let raw_image = req.image.as_deref().unwrap_or("");
+            let valid_image =
+                validate_container_image(raw_image).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["image", "rm", valid_image],
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if !out.trim().is_empty() {
+                output_parts.push(out.trim().to_string());
+            }
+            action_ok = ok;
+            message = if action_ok {
+                format!("Removed container image '{valid_image}' on '{host_name}'.")
+            } else {
+                format!(
+                    "Failed to remove container image '{valid_image}' on '{host_name}' (if another container is using it, wait for it to finish)."
+                )
+            };
+        }
+        ContainerEngineAction::PruneImages => {
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["image", "prune", "-f"],
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if !out.trim().is_empty() {
+                output_parts.push(out.trim().to_string());
+            }
+            action_ok = ok;
+            message = if action_ok {
+                format!("Pruned dangling container image layers on '{host_name}'.")
+            } else {
+                format!("Failed to prune dangling container images on '{host_name}'.")
+            };
+        }
     }
 
     let caps_final = state.compute.probe_local_capabilities();
-    if req.action != ContainerEngineAction::Status {
+    if !req.action.is_read_only() {
         let _ = state.store.append_event(
             "compute.container_engine_changed",
             Some(infra_id.to_string()),
@@ -9987,6 +10179,7 @@ async fn run_local_container_engine_action(
                 "infra_id": infra_id,
                 "action": req.action,
                 "profile": profile,
+                "image": req.image,
                 "ok": action_ok,
                 "container_engine_running": caps_final.container_engine_running,
                 "container_runtime": caps_final.container_runtime,
@@ -10013,6 +10206,7 @@ async fn run_local_container_engine_action(
         configured_cpus: Some(cpus),
         configured_memory_gb: Some(memory_gb),
         configured_disk_gb: Some(disk_gb),
+        images,
         message,
         output_tail: output_parts.join("\n\n"),
     })
@@ -10039,6 +10233,12 @@ async fn manage_container_engine_inner(
         .to_string();
     let _ = validate_container_profile(req.profile.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if req.action == ContainerEngineAction::RemoveImage {
+        validate_container_image(req.image.as_deref().unwrap_or(""))
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    } else if let Some(ref img) = req.image {
+        validate_container_image(img).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
 
     let (is_local, infra_name, policy, remote_spec) = if infra_id == "local-pc" {
         let cfg = get_local_infra_config(state);
@@ -10063,7 +10263,8 @@ async fn manage_container_engine_inner(
         )
     };
 
-    let is_mutating = req.action != ContainerEngineAction::Status;
+    let is_mutating = !req.action.is_read_only();
+    let is_image_cleanup = req.action.is_image_cleanup();
     if is_mutating {
         let (accepting, avail_reason) = policy.availability();
         if !accepting {
@@ -10075,9 +10276,9 @@ async fn manage_container_engine_inner(
             ));
         }
     } else if !operator_bypass {
-        // Security (CAP-R8-H4): Non-operator `status` queries must respect the Kill Switch,
-        // `catalog_visible`, and `catalog_requires_approval` (requiring `Catalog` or
-        // `ContainerEngineSetup` authorization).
+        // Security (CAP-R8-H4): Non-operator `status` / `list_images` queries must respect the
+        // Kill Switch, `catalog_visible`, and `catalog_requires_approval` (requiring `Catalog`,
+        // `IsolatedBuild`, or `ContainerEngineSetup` authorization).
         if policy.kill_switch_engaged || policy.compute_mode == HostComputeMode::Paused {
             let (_, avail_reason) = policy.availability();
             return Err((
@@ -10104,6 +10305,13 @@ async fn manage_container_engine_inner(
                 ComputeAccessTier::Catalog,
                 Some(&infra_id),
             );
+            let iso_dec = check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::IsolatedBuild,
+                Some(&infra_id),
+            );
             let ce_dec = check_compute_authorization(
                 state,
                 req.requester_entity_id.as_deref(),
@@ -10113,45 +10321,72 @@ async fn manage_container_engine_inner(
             );
             let explicit_deny = (cat_dec.effect == PolicyEffect::Deny
                 && cat_dec.matched_rule_id.is_some())
+                || (iso_dec.effect == PolicyEffect::Deny && iso_dec.matched_rule_id.is_some())
                 || (ce_dec.effect == PolicyEffect::Deny && ce_dec.matched_rule_id.is_some());
             let allowed = !explicit_deny
-                && (cat_dec.effect == PolicyEffect::Allow || ce_dec.effect == PolicyEffect::Allow);
+                && (cat_dec.effect == PolicyEffect::Allow
+                    || iso_dec.effect == PolicyEffect::Allow
+                    || ce_dec.effect == PolicyEffect::Allow);
             if !allowed {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required: inspecting container engine status on '{infra_id}' requires 'catalog' or 'container_engine_setup' access — call operator_fleet_request_access(access_tier='catalog', infra_id='{infra_id}', reason='...') first"
+                        "permission_required: inspecting container engine status/images on '{infra_id}' requires 'catalog', 'isolated_build', or 'container_engine_setup' access — call operator_fleet_request_access(access_tier='catalog', infra_id='{infra_id}', reason='...') first"
                     ),
                 ));
             }
         }
     }
 
-    let mut matched_rule_for_delegation: Option<PermissionRule> = None;
+    let mut matched_rule_for_delegation: Option<(PermissionRule, ComputeAccessTier)> = None;
     if !operator_bypass && is_mutating {
-        let dec = check_compute_authorization(
+        let ce_dec = check_compute_authorization(
             state,
             req.requester_entity_id.as_deref(),
             req.project_id.as_deref(),
             ComputeAccessTier::ContainerEngineSetup,
             Some(&infra_id),
         );
+        let iso_dec = if is_image_cleanup {
+            Some(check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::IsolatedBuild,
+                Some(&infra_id),
+            ))
+        } else {
+            None
+        };
+        let explicit_local_deny = (ce_dec.effect == PolicyEffect::Deny
+            && ce_dec.matched_rule_id.is_some())
+            || iso_dec
+                .as_ref()
+                .is_some_and(|d| d.effect == PolicyEffect::Deny && d.matched_rule_id.is_some());
+
         if let Some(ref delegated) = verified_delegated {
-            if dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some() {
+            if explicit_local_deny {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
                         "permission_required on host '{}': explicitly denied by local policy ({})",
                         remote_caller_host_label.as_deref().unwrap_or(&infra_name),
-                        dec.reason
+                        ce_dec.reason
                     ),
                 ));
             }
+            let delegated_tier = if is_image_cleanup
+                && delegated.access_tier == ComputeAccessTier::IsolatedBuild
+            {
+                ComputeAccessTier::IsolatedBuild
+            } else {
+                ComputeAccessTier::ContainerEngineSetup
+            };
             let delegated_dec = check_compute_authorization(
                 state,
                 Some(&delegated.requester_entity_id),
                 delegated.project_id.as_deref(),
-                ComputeAccessTier::ContainerEngineSetup,
+                delegated_tier,
                 Some(&infra_id),
             );
             if delegated_dec.effect == PolicyEffect::Deny && delegated_dec.matched_rule_id.is_some()
@@ -10165,29 +10400,55 @@ async fn manage_container_engine_inner(
                     ),
                 ));
             }
-        } else if dec.effect != PolicyEffect::Allow {
+        } else if !explicit_local_deny && ce_dec.effect == PolicyEffect::Allow {
+            if let Some(ref rid) = ce_dec.matched_rule_id {
+                matched_rule_for_delegation = state
+                    .store
+                    .list_permission_rules()
+                    .ok()
+                    .and_then(|rules| rules.into_iter().find(|r| r.id == *rid))
+                    .map(|r| (r, ComputeAccessTier::ContainerEngineSetup));
+            }
+        } else if !explicit_local_deny
+            && iso_dec
+                .as_ref()
+                .is_some_and(|d| d.effect == PolicyEffect::Allow)
+        {
+            if let Some(ref rid) = iso_dec.as_ref().and_then(|d| d.matched_rule_id.clone()) {
+                matched_rule_for_delegation = state
+                    .store
+                    .list_permission_rules()
+                    .ok()
+                    .and_then(|rules| rules.into_iter().find(|r| r.id == *rid))
+                    .map(|r| (r, ComputeAccessTier::IsolatedBuild));
+            }
+        } else {
+            let needed_tier = if is_image_cleanup {
+                "isolated_build' or 'container_engine_setup"
+            } else {
+                "container_engine_setup"
+            };
             if let Some(ref host_label) = remote_caller_host_label {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated container_engine_setup approval",
-                        dec.reason
+                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated {needed_tier} approval",
+                        ce_dec.reason
                     ),
                 ));
             }
+            let request_tier = if is_image_cleanup {
+                "isolated_build"
+            } else {
+                "container_engine_setup"
+            };
             return Err((
                 StatusCode::FORBIDDEN,
                 format!(
-                    "permission_required: {} — call operator_fleet_request_access(access_tier='container_engine_setup', infra_id='{}', reason='...') to request operator approval",
-                    dec.reason, infra_id
+                    "permission_required: {} — call operator_fleet_request_access(access_tier='{request_tier}', infra_id='{infra_id}', reason='...') to request operator approval",
+                    ce_dec.reason
                 ),
             ));
-        } else if let Some(ref rid) = dec.matched_rule_id {
-            matched_rule_for_delegation = state
-                .store
-                .list_permission_rules()
-                .ok()
-                .and_then(|rules| rules.into_iter().find(|r| r.id == *rid));
         }
     }
 
@@ -10223,7 +10484,7 @@ async fn manage_container_engine_inner(
     let mut resp_opt = None;
     for attempt in 0..2 {
         outbound.delegated_grant = if is_mutating {
-            if let (Some(ref rule), Some(requester)) = (
+            if let (Some((rule, grant_tier)), Some(requester)) = (
                 matched_rule_for_delegation.as_ref(),
                 req.requester_entity_id
                     .as_deref()
@@ -10246,9 +10507,8 @@ async fn manage_container_engine_inner(
                     project_id: req.project_id.clone(),
                     target_infra_id: spec.id.clone(),
                     target_host,
-                    access_tier: ComputeAccessTier::ContainerEngineSetup,
-                    capability: ComputeAccessTier::ContainerEngineSetup
-                        .capability_for(Some(&spec.id)),
+                    access_tier: *grant_tier,
+                    capability: grant_tier.capability_for(Some(&spec.id)),
                     approved_isolation: None,
                     issued_at: now,
                     expires_at: rule_exp,
@@ -10414,7 +10674,7 @@ pub async fn infra_v1_compute_container_engine(
 
     let incoming_requester = req.requester_entity_id.clone();
     let incoming_grant = req.delegated_grant.take();
-    let verified_delegated = if req.action != ContainerEngineAction::Status {
+    let verified_delegated = if !req.action.is_read_only() {
         let (accepting, avail_reason) = local_cfg.compute_policy.availability();
         if !accepting {
             return Err((
@@ -10429,10 +10689,17 @@ pub async fn infra_v1_compute_container_engine(
         }
         if let Some(grant) = incoming_grant {
             let expected_binding = compute_container_engine_binding_sha256(&req);
+            let expected_tier = if req.action.is_image_cleanup()
+                && grant.access_tier == ComputeAccessTier::IsolatedBuild
+            {
+                ComputeAccessTier::IsolatedBuild
+            } else {
+                ComputeAccessTier::ContainerEngineSetup
+            };
             verify_delegated_compute_grant(
                 &state,
                 &grant,
-                ComputeAccessTier::ContainerEngineSetup,
+                expected_tier,
                 incoming_requester.as_deref(),
                 provided_bearer.as_deref(),
                 Some(expected_binding.as_str()),
@@ -10453,7 +10720,7 @@ pub async fn infra_v1_compute_container_engine(
     req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
     req.project_id = None;
     req.delegated_grant = None;
-    let is_read_only = req.action == ContainerEngineAction::Status;
+    let is_read_only = req.action.is_read_only();
     manage_container_engine_inner(&state, req, is_read_only, verified_delegated, Some(host_label))
         .await
         .map(Json)
@@ -10649,6 +10916,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             true,
         )
@@ -10815,6 +11083,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             };
             let (_tx, rx) = watch::channel(None);
             let (outcome, _) = run_remote_compute_job(
@@ -10909,6 +11178,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let (_tx, rx) = watch::channel(None);
         let (outcome_404, _) = run_remote_compute_job(
@@ -10991,6 +11261,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             true,
         )
@@ -11125,6 +11396,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -11161,6 +11433,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -11200,6 +11473,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: Some("H4sIAAAAAAAA/w==".into()),
             delegated_grant: None,
+            cleanup_image: false,
         };
         sanitize_remote_compute_exec_request(&mut req, "peer-tenant-1");
         assert_eq!(req.infra_id, "local-pc");
@@ -11732,6 +12006,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let first = start_compute_job(&state, req("sleep 2", 3000, false), true)
             .await
@@ -11932,6 +12207,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -11952,6 +12228,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: None,
                 project_id: None,
                 delegated_grant: None,
@@ -11984,6 +12261,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -12017,6 +12295,7 @@ mod tests {
                 memory_gb: Some(8),
                 disk_gb: Some(60),
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -12050,6 +12329,7 @@ mod tests {
             memory_gb: Some(8),
             disk_gb: Some(60),
             profile: Some("metrodeck".into()),
+            image: None,
             requester_entity_id: Some("agt-ce-1".into()),
             project_id: None,
             delegated_grant: None,
@@ -12174,6 +12454,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let binding = compute_exec_request_binding_sha256(&sample_req, None);
 
@@ -12374,6 +12655,7 @@ mod tests {
             sync_archive_path: Some(path.to_string_lossy().into_owned()),
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
 
         // 1. Own upload file is allowed
@@ -12518,6 +12800,7 @@ mod tests {
             workspace_patch: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
 
         // 1. Default memory limit is 16 GiB (16_384 MiB), clamped only if host policy sets lower
@@ -12972,6 +13255,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -13044,6 +13328,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -13066,6 +13351,226 @@ mod tests {
 
         srv1.abort();
         srv2.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn container_image_cleanup_validates_binds_and_authorizes_with_isolated_build() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-img-cleanup-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. `remove_image` rejects missing, flag-like, or shell-metachar image refs with 400
+        for bad_img in [None, Some(""), Some("--force"), Some("rust:1.85;rm -rf /")] {
+            let (code, _) = manage_container_engine(
+                &state,
+                ContainerEngineRequest {
+                    infra_id: "local-pc".into(),
+                    action: ContainerEngineAction::RemoveImage,
+                    cpus: None,
+                    memory_gb: None,
+                    disk_gb: None,
+                    profile: None,
+                    image: bad_img.map(String::from),
+                    requester_entity_id: Some("agt-img-1".into()),
+                    project_id: None,
+                    delegated_grant: None,
+                },
+                false,
+            )
+            .await
+            .expect_err("invalid image ref must be rejected");
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+
+        // 2. Without any grant, `remove_image` and `prune_images` fail closed (403)
+        let (code, err) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::RemoveImage,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: Some("rust:1.85-slim".into()),
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("unapproved remove_image must be denied");
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(err.contains("isolated_build"), "got: {err}");
+
+        // 3. Request binding hash binds `image` so a grant for `rust:1.85-slim` cannot be mutated
+        //    to remove `ubuntu:24.04` or turned into `teardown`.
+        let req_rust = ContainerEngineRequest {
+            infra_id: "local-pc".into(),
+            action: ContainerEngineAction::RemoveImage,
+            cpus: None,
+            memory_gb: None,
+            disk_gb: None,
+            profile: None,
+            image: Some("rust:1.85-slim".into()),
+            requester_entity_id: Some("agt-img-1".into()),
+            project_id: None,
+            delegated_grant: None,
+        };
+        let mut req_ubuntu = req_rust.clone();
+        req_ubuntu.image = Some("ubuntu:24.04".into());
+        assert_ne!(
+            compute_container_engine_binding_sha256(&req_rust),
+            compute_container_engine_binding_sha256(&req_ubuntu),
+            "remove_image binding hash must bind image name"
+        );
+
+        // 4. Granting ONLY `isolated_build` allows `remove_image` & `list_images` (forwarding to
+        //    a mock remote host with a signed delegated `IsolatedBuild` grant!) while STILL
+        //    denying `teardown` / `setup` (403).
+        use axum::{routing::post, Router};
+        let mock_remote = Router::new().route(
+            "/infra/v1/compute/container-engine",
+            post(|Json(body): Json<ContainerEngineRequest>| async move {
+                assert_eq!(body.action, ContainerEngineAction::RemoveImage);
+                assert_eq!(body.image.as_deref(), Some("rust:1.85-slim"));
+                let grant = body
+                    .delegated_grant
+                    .expect("delegated grant must be attached for remote remove_image");
+                assert_eq!(grant.access_tier, ComputeAccessTier::IsolatedBuild);
+                assert!(grant.request_binding_sha256.is_some());
+                Json(ContainerEngineResponse {
+                    ok: true,
+                    infra_id: "local-pc".into(),
+                    host_name: "WORKSTATION".into(),
+                    os: "windows".into(),
+                    action: ContainerEngineAction::RemoveImage,
+                    profile: "metrodeck".into(),
+                    container_engine_running: true,
+                    container_runtime: Some("docker".into()),
+                    docker_host: None,
+                    brew_available: false,
+                    colima_available: false,
+                    lima_available: false,
+                    docker_cli_installed: true,
+                    podman_cli_installed: false,
+                    configured_cpus: Some(8),
+                    configured_memory_gb: Some(16),
+                    configured_disk_gb: Some(60),
+                    images: vec![],
+                    message: "Removed container image 'rust:1.85-slim' on 'WORKSTATION'.".into(),
+                    output_tail: "Untagged: rust:1.85-slim".into(),
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_remote).await;
+        });
+
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-workstation-img".into(),
+                name: "WORKSTATION".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: format!("http://{addr}"),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: InfraAuthMode::PairingToken,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: true,
+                health: HealthState::Healthy,
+                version: Some("0.4.2".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy::default(),
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        crate::infra_registry::save_infra_token(&state, "host-workstation-img", "tok-img-test")
+            .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule-iso-img".into(),
+                subject: "entity:agt-img-1".into(),
+                capability: ComputeAccessTier::IsolatedBuild
+                    .capability_for(Some("host-workstation-img")),
+                effect: PolicyEffect::Allow,
+                expires_at: Some(now + chrono::Duration::hours(2)),
+                reason: "approved isolated_build".into(),
+            })
+            .unwrap();
+
+        let res = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "host-workstation-img".into(),
+                action: ContainerEngineAction::RemoveImage,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: Some("rust:1.85-slim".into()),
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect("isolated_build grant must authorize remove_image");
+        assert!(res.ok);
+        assert!(res.message.contains("rust:1.85-slim"));
+
+        // `teardown` must STILL be forbidden with only `isolated_build`
+        let (td_code, _) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "host-workstation-img".into(),
+                action: ContainerEngineAction::Teardown,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("teardown must still require container_engine_setup");
+        assert_eq!(td_code, StatusCode::FORBIDDEN);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

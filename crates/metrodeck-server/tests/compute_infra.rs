@@ -244,6 +244,7 @@ async fn direct_ssh_cannot_be_bypassed_by_wildcard_rule_and_requires_host_opt_in
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -351,6 +352,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -389,6 +391,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -460,6 +463,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -516,6 +520,7 @@ async fn laptop_idle_only_mode_reclaims_active_jobs_when_owner_returns() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -579,6 +584,7 @@ async fn artifact_path_traversal_is_rejected() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -883,6 +889,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -983,6 +990,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1033,6 +1041,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1077,6 +1086,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1133,6 +1143,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1166,6 +1177,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         sync_archive_path: None,
         workspace_archive_b64: None,
         delegated_grant: None,
+        cleanup_image: false,
     };
     let make_valid_grant = |cmd: &str| {
         let req_for_bind = make_bound_req(cmd);
@@ -1474,6 +1486,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1671,6 +1684,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1723,6 +1737,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1797,6 +1812,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1999,6 +2015,7 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
         sync_archive_path: None,
         workspace_archive_b64: None,
         delegated_grant: None,
+        cleanup_image: false,
     };
     let (cpus, mem, disk) =
         metrodeck_server::compute::validate_job_resource_limits(&big_req, &policy, Some(32.0))
@@ -2058,6 +2075,7 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -2528,6 +2546,7 @@ async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cach
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2563,6 +2582,7 @@ async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cach
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2750,6 +2770,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2824,6 +2845,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
         Some(std::time::Duration::from_millis(120)),

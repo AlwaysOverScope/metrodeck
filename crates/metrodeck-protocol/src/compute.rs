@@ -700,6 +700,10 @@ pub struct ComputeExecRequest {
     /// Optional signed delegated approval proof attached by the coordinating daemon for remote `/infra/v1/compute/exec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_grant: Option<ComputeDelegatedGrant>,
+    /// When true with container isolation and an explicit `container_image`, remove that image
+    /// from the host after the job finishes (without `--force` so active jobs are unaffected).
+    #[serde(default)]
+    pub cleanup_image: bool,
 }
 
 fn default_exec_tier() -> ComputeAccessTier {
@@ -838,6 +842,12 @@ pub enum ContainerEngineAction {
     Stop,
     /// Delete the MetroDeck-managed container VM and free its disk image.
     Teardown,
+    /// List cached OCI container images currently stored on the host (read-only).
+    ListImages,
+    /// Delete one named OCI container image from the host (without `--force`).
+    RemoveImage,
+    /// Prune dangling/untagged container image layers on the host (`docker image prune -f`).
+    PruneImages,
 }
 
 impl Default for ContainerEngineAction {
@@ -854,7 +864,18 @@ impl ContainerEngineAction {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Teardown => "teardown",
+            Self::ListImages => "list_images",
+            Self::RemoveImage => "remove_image",
+            Self::PruneImages => "prune_images",
         }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Status | Self::ListImages)
+    }
+
+    pub fn is_image_cleanup(self) -> bool {
+        matches!(self, Self::RemoveImage | Self::PruneImages)
     }
 }
 
@@ -876,6 +897,9 @@ pub struct ContainerEngineRequest {
     /// Optional Colima profile name (default `"metrodeck"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Target OCI container image reference when `action == remove_image` (validated strictly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -915,6 +939,9 @@ pub struct ContainerEngineResponse {
     pub configured_memory_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_disk_gb: Option<u32>,
+    /// Cached OCI container images reported by `list_images`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     pub message: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output_tail: String,
