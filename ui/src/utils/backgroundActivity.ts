@@ -87,3 +87,12 @@ export function backgroundPillLabel(split: {
   // The pill is hidden in this case; an empty string beats rendering "0 bg tasks" if it is not.
   return '';
 }
+
+/** Ultra-compact numeric badge for narrow mobile headers so the session title stays clickable. */
+export function backgroundPillCompactLabel(split: {
+  activeSubagents: readonly unknown[];
+  activeShells: readonly unknown[];
+}): string {
+  const total = split.activeSubagents.length + split.activeShells.length;
+  return total > 0 ? String(total) : '';
+}

@@ -1428,6 +1428,25 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
     Vec::new()
 }
 
+/// Fast lock-only check for whether ANY agent currently has a runnable queued prompt
+/// (`waiting_for_infra.is_none()`), avoiding periodic SQLite session scans when all queues are empty.
+pub fn has_any_runnable_queued_prompts() -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .values()
+        .any(|items| items.iter().any(|item| item.waiting_for_infra.is_none()))
+}
+
+/// Fast lock-only check for whether ANY agent has a queued prompt parked waiting for `infra_id`.
+pub fn has_any_waiting_for_infra_prompts(infra_id: &str) -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.values().any(|items| {
+        items
+            .iter()
+            .any(|item| item.waiting_for_infra.as_deref() == Some(infra_id))
+    })
+}
+
 pub fn clear_prompt_queue(agent_id: &str) {
     {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -4614,11 +4633,46 @@ pub(crate) fn arm_bg_completion_watcher(state: AppState, agent_id: String) {
     spawn_bg_completion_watcher(state, agent_id, gen_id);
 }
 
+fn bg_watcher_active_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct BgWatcherGuard(String);
+
+impl BgWatcherGuard {
+    fn try_acquire(agent_id: &str) -> Option<Self> {
+        let mut guard = bg_watcher_active_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.insert(agent_id.to_string()) {
+            Some(Self(agent_id.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for BgWatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = bg_watcher_active_set().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Poll an agent in `EntityStatus::WaitingOnSubagents` every few seconds until its background
 /// shells / direct child subagents exit, then automatically heal its status back to `Idle`
 /// (or `NeedsInput`). Stops immediately if superseded by a new prompt/interrupt (`gen_id`).
+/// Deduplicated per `agent_id` so repeated triggers never stack parallel 3s polling loops.
 fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: u64) {
+    let Some(_guard) = BgWatcherGuard::try_acquire(&agent_id) else {
+        return;
+    };
     tokio::spawn(async move {
+        let _guard = _guard;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;

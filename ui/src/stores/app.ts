@@ -8891,7 +8891,8 @@ export const useAppStore = defineStore('app', () => {
     const provider = resolveActiveCloudProvider();
     if (!provider || settings.simulatedOffline || cloudSyncing.value) return false;
     const now = Date.now();
-    if (!force && now - lastCloudStatCheckAt < 4000) return false;
+    // Deduplicate concurrent non-forced polls from the 30s App.vue and 45s cloud-peer timers.
+    if (!force && now - lastCloudStatCheckAt < 25_000) return false;
     lastCloudStatCheckAt = now;
 
     if (typeof provider.statRemote === 'function') {

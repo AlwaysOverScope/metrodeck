@@ -5497,16 +5497,22 @@ pub fn spawn_infra_health_watcher(state: AppState) {
         sample_local_and_remote_telemetry_once(&state).await;
 
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip immediate tick since warm-up just ran
         interval.tick().await;
         loop {
             interval.tick().await;
-            // Re-reconcile peer listener & hosted machine endpoints on network/Tailscale changes
-            state.peer_listener.reconcile(&state);
-            let local_cfg = get_local_infra_config(&state);
-            if local_cfg.enabled || !is_loopback_bind_addr_str(&state.config.bind_addr) {
-                let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
-            }
+            // Re-reconcile peer listener & hosted machine endpoints on a blocking thread so
+            // synchronous `ip`/`ifconfig` probes never stall Tokio async workers.
+            let state_bg = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                state_bg.peer_listener.reconcile(&state_bg);
+                let local_cfg = get_local_infra_config(&state_bg);
+                if local_cfg.enabled || !is_loopback_bind_addr_str(&state_bg.config.bind_addr) {
+                    let _ = upsert_local_hosted_infra_records(&state_bg, &local_cfg);
+                }
+            })
+            .await;
             sample_local_and_remote_telemetry_once(&state).await;
         }
     });

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  backgroundPillCompactLabel,
   backgroundPillLabel,
   splitBackgroundActivity,
   type BackgroundShellLike,
@@ -115,4 +116,12 @@ test('the label never mentions finished work', () => {
   // The label is built from the active lists alone, so completed rows cannot leak into it.
   const split = splitBackgroundActivity([DONE, { ...DONE, id: 'done-2' }, LIVE], []);
   assert.equal(backgroundPillLabel(split), '1 subagent');
+});
+
+test('compact mobile badge shows only the active count so narrow headers stay clickable', () => {
+  assert.equal(backgroundPillCompactLabel({ activeSubagents: [], activeShells: [] }), '');
+  assert.equal(backgroundPillCompactLabel({ activeSubagents: [1, 2], activeShells: [] }), '2');
+  assert.equal(backgroundPillCompactLabel({ activeSubagents: [1], activeShells: [1, 2] }), '3');
+  const split = splitBackgroundActivity([DONE, LIVE], [{ id: 'sh-1', status: 'running' }]);
+  assert.equal(backgroundPillCompactLabel(split), '2');
 });

@@ -1144,8 +1144,8 @@ onBeforeUnmount(() => {
 }
 
 .mpm-star {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border: 0;
   border-radius: 7px;
@@ -1187,8 +1187,8 @@ onBeforeUnmount(() => {
 }
 
 .mpm-move-btn {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   border-radius: 7px;
   border: 1px solid var(--ae-border-default);
   background: var(--ae-bg-elevated);
@@ -1270,5 +1270,26 @@ onBeforeUnmount(() => {
   border-color: var(--ae-cyan-border);
   background: var(--ae-cyan-bg);
   color: var(--ae-cyan-fg);
+}
+
+@media (max-width: 400px) {
+  .mobile-topbar__inner {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .mobile-brand {
+    padding: 0 8px;
+    gap: 5px;
+  }
+
+  .mobile-brand__title,
+  .mobile-brand__sep {
+    display: none;
+  }
+
+  .mobile-project-btn {
+    max-width: min(195px, 54vw);
+  }
 }
 </style>
