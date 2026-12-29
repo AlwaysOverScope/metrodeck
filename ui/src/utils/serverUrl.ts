@@ -13,7 +13,9 @@ export function normalizeServerUrl(
   raw: string | null | undefined,
   fallback = DEFAULT_LOCAL_DAEMON_URL
 ): string {
-  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  const rawStr = raw ?? '';
+  if (/[\u0000-\u001f\u007f]/.test(rawStr)) return fallback;
+  const trimmed = rawStr.trim().replace(/\/+$/, '');
   if (!trimmed) return fallback;
   if (DISALLOWED_SCHEMES.test(trimmed)) return fallback;
 
@@ -29,13 +31,20 @@ export function normalizeServerUrl(
     candidate = `http://${trimmed}`;
   }
 
+  if (candidate.includes('?') || candidate.includes('#')) {
+    return fallback;
+  }
+
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return fallback;
     }
     if (!parsed.hostname) return fallback;
-    return candidate.replace(/\/+$/, '');
+    if (parsed.username || parsed.password) return fallback;
+    if (parsed.search || parsed.hash) return fallback;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
   } catch {
     return fallback;
   }
@@ -58,14 +67,22 @@ export interface ResolveAuthTokenForServerSwitchParams {
   currentToken: string;
   targetDeviceAccessToken?: string | null;
   fallbackCloudIdToken?: string | null;
+  /**
+   * Must be explicitly `true` (e.g. target matches a known same-account encrypted/mesh infra)
+   * before attaching `fallbackCloudIdToken` to a different origin.
+   */
+  targetTrustedForCloudOidc?: boolean;
 }
 
 /**
  * Picks the right auth token when the user saves/tests a Daemon URL in Setup.
  *
- * Prevents a per-daemon device session token (`mdk_ds_...`) issued by one machine
- * (e.g. a peer laptop) from being carried onto another daemon (e.g. homelab or localhost)
- * when switching `Daemon URL`.
+ * Security invariants:
+ * - Never carries ANY previous server's credential (`mdk_ds_` device session OR static
+ *   pairing/bearer token) onto a different server origin unless the user explicitly typed
+ *   a new replacement token.
+ * - Never blindly auto-attaches `fallbackCloudIdToken` to an arbitrary unverified third-party
+ *   origin unless `targetTrustedForCloudOidc === true`.
  */
 export function resolveAuthTokenForServerSwitch(
   params: ResolveAuthTokenForServerSwitchParams
@@ -94,10 +111,11 @@ export function resolveAuthTokenForServerSwitch(
   if (targetDev) {
     return targetDev;
   }
-  // 2) Never carry another daemon's `mdk_ds_` device session across servers.
-  if (currentTrimmed.startsWith('mdk_ds_') || inputTrimmed.startsWith('mdk_ds_')) {
+  // 2) Only attach the account's cloud OIDC ID token when the target origin is verified
+  //    as a trusted same-account machine (never to arbitrary third-party origins!).
+  if (params.targetTrustedForCloudOidc === true && cloudId) {
     return cloudId;
   }
-  // 3) Otherwise keep a non-device-session token (or fall back to the cloud OIDC ID token).
-  return inputTrimmed || cloudId;
+  // 3) Clear ALL previous server credentials (both `mdk_ds_` and static pairing/bearer tokens).
+  return '';
 }

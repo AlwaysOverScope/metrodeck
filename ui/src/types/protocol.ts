@@ -527,6 +527,18 @@ export interface UpsTelemetry {
   output_watts?: number | null;
 }
 
+export interface DiskTelemetry {
+  mount_point: string;
+  device?: string | null;
+  fs_type?: string | null;
+  used_gb: number;
+  total_gb: number;
+  read_mb_s?: number | null;
+  write_mb_s?: number | null;
+  io_util_pct?: number | null;
+  is_db_disk?: boolean;
+}
+
 export interface ComputeTelemetry {
   cpu_usage_pct?: number | null;
   memory_used_mb?: number | null;
@@ -536,6 +548,11 @@ export interface ComputeTelemetry {
   temperature_c?: number | null;
   uptime_sec?: number | null;
   active_vms?: number | null;
+  disks?: DiskTelemetry[];
+  io_pressure_avg10_pct?: number | null;
+  db_latency_ms?: number | null;
+  db_size_mb?: number | null;
+  event_loop_stall_ms?: number | null;
 }
 
 export interface InfraTelemetryIngest {
@@ -1703,7 +1720,11 @@ export interface InfraOidcSettings {
 }
 
 export type HostComputeMode = 'active' | 'idle_only' | 'draining' | 'paused';
-export type ComputeAccessTier = 'catalog' | 'isolated_build' | 'direct_ssh';
+export type ComputeAccessTier =
+  | 'catalog'
+  | 'isolated_build'
+  | 'container_engine_setup'
+  | 'direct_ssh';
 export type ComputeIsolationMode = 'auto' | 'vm' | 'container' | 'sandbox_dir' | 'direct_ssh';
 export type ComputeWorkspaceSyncMode = 'none' | 'git_patch' | 'archive';
 export type ComputeJobStatus =
@@ -1726,16 +1747,34 @@ export interface ComputeHostPolicy {
   catalog_visible: boolean;
   catalog_requires_approval: boolean;
   allow_isolated_builds: boolean;
+  isolated_builds_require_approval?: boolean;
   allow_direct_ssh: boolean;
   allow_container_network: boolean;
   max_cpu_pct: number;
   max_memory_mb?: number | null;
   max_concurrent_jobs: number;
+  /** Share of the machine's cores all running jobs together may use; null = no combined limit. */
+  total_cpu_pct?: number | null;
+  /** MiB all running jobs together may use; null = no combined limit. */
+  total_memory_mb?: number | null;
+  /** MiB of disk all running jobs' folders together may use; null = no combined limit. */
+  total_disk_mb?: number | null;
   default_grant_ttl_secs: number;
   max_direct_ssh_ttl_secs: number;
   allowed_toolchains?: string[];
   default_container_image?: string | null;
+  preferred_container_runtime?: string | null;
+  max_cache_mb?: number | null;
   updated_at?: string | null;
+}
+
+export interface ComputeCacheEntry {
+  scope: string;
+  name: string;
+  size_bytes: number;
+  size_mb: number;
+  file_count: number;
+  modified_at?: string | null;
 }
 
 export interface ComputeCapabilities {
@@ -1747,6 +1786,13 @@ export interface ComputeCapabilities {
   gpu_name?: string | null;
   gpu_vram_mb?: number | null;
   docker_available: boolean;
+  container_cli_installed?: boolean;
+  container_engine_running?: boolean;
+  container_runtime?: string | null;
+  container_docker_host?: string | null;
+  container_engine_note?: string | null;
+  bwrap_available?: boolean;
+  seatbelt_available?: boolean;
   proxmox_available: boolean;
   lockai_available: boolean;
   probed_at: string;
@@ -1792,6 +1838,8 @@ export interface ComputeCatalogEntry {
   ssh_configured: boolean;
 }
 
+export type ComputeJobPriority = 'low' | 'normal' | 'high';
+
 export interface ComputeJobRecord {
   job_id: string;
   infra_id: string;
@@ -1813,6 +1861,13 @@ export interface ComputeJobRecord {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  effective_cpus?: number | null;
+  effective_memory_mb?: number | null;
+  effective_disk_mb?: number | null;
+  priority?: ComputeJobPriority | string | null;
+  cache_volume?: string | null;
+  container_runtime?: string | null;
+  host_version?: string | null;
 }
 
 export type InfraSetupState = 'installing' | 'ready' | 'failed';
@@ -1885,6 +1940,11 @@ export interface LocalInfraStatusResponse {
   pairing_url?: string | null;
   pairing_token?: string | null;
   active_sessions?: number;
+  updating?: boolean;
+  update_state?: string | null;
+  update_message?: string | null;
+  update_target_version?: string | null;
+  update_started_at?: string | null;
 }
 
 export interface UpdateLocalInfraRequest {
@@ -3128,6 +3188,201 @@ export interface CollabStatusResponse {
   active_connections: number;
   active_rooms: number;
   peers: CollabActor[];
+}
+
+// ============================================================================
+// Transferable Agent Capsules & Long-Lived Subagent Pool
+// ============================================================================
+
+export type AgentCapsuleKind = 'agent' | 'subagent_pool';
+export type AgentSecurityProfile = 'isolated' | 'guarded' | 'spicy';
+export type CapsuleCompatibilityLevel = 'compatible' | 'warn_harness_skew' | 'incompatible';
+
+export interface CapsuleReplicationState {
+  backend: string;
+  status: string;
+  remote_ref?: string | null;
+  replicated_at?: string | null;
+  last_error?: string | null;
+}
+
+export interface AgentCapsuleSummary {
+  capsule_id: string;
+  kind: AgentCapsuleKind;
+  pool_id?: string | null;
+  source_agent_id?: string | null;
+  project_id?: string | null;
+  label: string;
+  runtime: AgentRuntime;
+  transport: AgentTransport;
+  security_profile: AgentSecurityProfile;
+  harness_version: string;
+  adapter_id: string;
+  adapter_version: number;
+  runtime_cli_version?: string | null;
+  conversation_id?: string | null;
+  notes?: string | null;
+  last_worked_on?: string | null;
+  tags: string[];
+  file_count: number;
+  size_bytes: number;
+  uncompressed_bytes: number;
+  payload_sha256: string;
+  replication: CapsuleReplicationState;
+  created_at: string;
+}
+
+export interface CapsuleCompatibilityReport {
+  level: CapsuleCompatibilityLevel;
+  reasons: string[];
+  source_harness_version: string;
+  current_harness_version: string;
+  source_schema_version: number;
+  current_schema_version: number;
+  source_adapter_id: string;
+  source_adapter_version: number;
+  current_adapter_version: number;
+}
+
+export interface CapsuleReplicationConfig {
+  auto_replicate_on_save: boolean;
+  provider_override?: string | null;
+  external_endpoint_url?: string | null;
+  external_auth_header?: string | null;
+  max_capsule_mb?: number | null;
+}
+
+export interface CreateAgentCapsuleRequest {
+  label?: string;
+  notes?: string;
+  handoff_notes?: string;
+  last_worked_on?: string;
+  tags?: string[];
+  pool_id?: string;
+  replicate?: boolean;
+}
+
+export interface RestoreAgentCapsuleRequest {
+  name?: string;
+  project_id?: string;
+  target_cwd?: string;
+  target_infra_id?: string;
+  integration_id?: string;
+  override_security_profile?: AgentSecurityProfile;
+  override_transport?: AgentTransport;
+  override_model?: string;
+  preserve_conversation_id?: boolean;
+  start_immediately?: boolean;
+}
+
+export interface TransferAgentRequest {
+  target_infra_id: string;
+  target_project_id?: string;
+  target_cwd?: string;
+  target_integration_id?: string;
+  override_security_profile?: AgentSecurityProfile;
+  override_name?: string;
+  pause_source?: boolean;
+  preserve_conversation_id?: boolean;
+  notes?: string;
+  replicate?: boolean;
+}
+
+export type SubagentResidencyMode = 'always_warm' | 'warm_ttl' | 'on_demand';
+export type SubagentPoolState = 'warm_idle' | 'busy' | 'dormant_capsule' | 'recovering';
+export type SubagentResumeMode = 'auto' | 'resume_capsule' | 'fresh_with_notes';
+export type SubagentWorkspaceMode = 'clean_scratch' | 'project_worktree' | 'project_workspace';
+
+export interface SubagentPoolDispatchRecord {
+  dispatch_id: string;
+  requested_by_agent_id?: string | null;
+  prompt_preview: string;
+  resume_mode_used: SubagentResumeMode;
+  workspace_mode: SubagentWorkspaceMode;
+  dispatched_at: string;
+  completed_at?: string | null;
+  summary?: string | null;
+}
+
+export interface SubagentPoolMember {
+  pool_id: string;
+  name: string;
+  role: string;
+  description: string;
+  capabilities: string[];
+  runtime: AgentRuntime;
+  transport: AgentTransport;
+  security_profile: AgentSecurityProfile;
+  model?: string | null;
+  effort?: string | null;
+  project_id?: string | null;
+  infra_id?: string | null;
+  integration_id?: string | null;
+  mcp_ids: string[];
+  residency_mode: SubagentResidencyMode;
+  warm_ttl_secs: number;
+  auto_clear_scratch: boolean;
+  cold_resume_turn_threshold: number;
+  scratch_dir?: string | null;
+  active_agent_id?: string | null;
+  latest_capsule_id?: string | null;
+  state: SubagentPoolState;
+  warm_cache_likely: boolean;
+  last_worked_on?: string | null;
+  handoff_notes?: string | null;
+  learned_facts: string[];
+  dispatch_count: number;
+  estimated_turns_in_capsule: number;
+  last_active_at?: string | null;
+  recent_dispatches: SubagentPoolDispatchRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RegisterSubagentPoolRequest {
+  pool_id?: string;
+  name: string;
+  role: string;
+  description?: string;
+  capabilities?: string[];
+  runtime?: AgentRuntime;
+  transport?: AgentTransport;
+  security_profile?: AgentSecurityProfile;
+  model?: string;
+  effort?: string;
+  project_id?: string;
+  infra_id?: string;
+  integration_id?: string;
+  mcp_ids?: string[];
+  residency_mode?: SubagentResidencyMode;
+  warm_ttl_secs?: number;
+  auto_clear_scratch?: boolean;
+  cold_resume_turn_threshold?: number;
+  initial_handoff_notes?: string;
+  seed_from_agent_id?: string;
+  seed_from_capsule_id?: string;
+}
+
+export interface DispatchSubagentPoolRequest {
+  prompt: string;
+  requested_by_agent_id?: string;
+  project_id?: string;
+  resume_mode?: SubagentResumeMode;
+  workspace_mode?: SubagentWorkspaceMode;
+  clear_scratch_before_dispatch?: boolean;
+  delivery_mode?: 'queue' | 'steer';
+}
+
+export interface SaveSubagentPoolNotesRequest {
+  last_worked_on?: string;
+  handoff_notes?: string;
+  learned_facts?: string[];
+  append_facts?: string[];
+  snapshot_capsule?: boolean;
+  replicate_capsule?: boolean;
+  clear_scratch?: boolean;
+  hibernate_now?: boolean;
+  dispatch_summary?: string;
 }
 
 // Helpers for Rust externally-tagged Custom(String) enums

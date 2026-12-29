@@ -24,9 +24,10 @@
 //!   and trips a hard `stalled` breaker after 2 consecutive zero-progress heartbeats, coordinator
 //!   death, or heartbeat/time cap.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -51,6 +52,7 @@ use crate::specflow::{
     emit_specflow_state_updated, load_specflow_state, read_specflow_context, read_state_from_path,
     save_specflow_state_unlocked, specflow_project_lock, validate_spec_rel_path,
     SpecFlowAutoUpdate, SpecFlowDiffItem, SpecFlowState, SpecFlowTask, SpecFlowTaskAssignment,
+    MAX_ASSIGNMENTS_PER_TASK, MAX_PARTICIPANTS_PER_TASK, MAX_QUEUED_TASKS_PER_PROJECT,
 };
 use crate::state::AppState;
 
@@ -635,7 +637,7 @@ fn compute_progress_fingerprint(
 
     if let Some(pid) = project_id {
         if let Ok(project) = state.store.get_project(pid) {
-            if let Some(git_sig) = quick_git_workspace_signature(&project) {
+            if let Some(git_sig) = quick_git_workspace_signature(state, &project) {
                 hasher.update(b"\0git\0");
                 hasher.update(git_sig.as_bytes());
             }
@@ -645,25 +647,65 @@ fn compute_progress_fingerprint(
     hasher.finish_hex()
 }
 
-fn quick_git_workspace_signature(project: &Project) -> Option<String> {
+fn quick_git_workspace_signature(state: &AppState, project: &Project) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
     let root = project
         .workspace_seed
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    // Security (APP-R7-C1): validate workspace_seed against sensitive directories and disallow
+    // remote URLs or symlinks escaping into sensitive host paths.
+    if root.starts_with("http://")
+        || root.starts_with("https://")
+        || root.starts_with("ssh://")
+        || root.starts_with("git@")
+        || root.starts_with("git://")
+    {
+        return None;
+    }
+    crate::routes::api::validate_workspace_seed(state, root).ok()?;
     let p = Path::new(root);
     if !p.is_dir() {
         return None;
     }
-    let out = std::process::Command::new("git")
+    let canon = std::fs::canonicalize(p).ok()?;
+    crate::routes::api::validate_workspace_seed(state, &canon.to_string_lossy()).ok()?;
+
+    let mut child = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-C",
+        ])
+        .arg(&canon)
         .args(["status", "--porcelain=v1", "-b"])
-        .current_dir(p)
-        .output()
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    const MAX_SIG_STDOUT_BYTES: u64 = 16 * 1024;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(MAX_SIG_STDOUT_BYTES).read_to_end(&mut buf);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&buf);
     Some(text.chars().take(4096).collect())
 }
 
@@ -750,6 +792,37 @@ fn parse_runtime_hint(raw: Option<&str>, state: &AppState) -> AgentRuntime {
     AgentRuntime::Claude
 }
 
+fn is_privileged_specflow_role(role: &str) -> bool {
+    let r = role.trim().to_ascii_lowercase();
+    r == "admin" || r == "global_orchestrator"
+}
+
+/// Security (APP-R7-C2): Validate that a target agent session exists, is live, belongs strictly
+/// to `project_id`, and does NOT hold a privileged global role (`admin` / `global_orchestrator`)
+/// before SpecFlow sends any automated dispatch, heartbeat, or resume prompt to it.
+fn validate_specflow_prompt_target(
+    state: &AppState,
+    project_id: Option<&str>,
+    target_agent_id: &str,
+) -> Option<AgentSessionSpec> {
+    let tid = target_agent_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let normalized_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let session = state.store.get_agent_session(tid).ok()?;
+    if matches!(session.status, EntityStatus::Stopped) {
+        return None;
+    }
+    if session.project_id.as_deref() != normalized_pid {
+        return None;
+    }
+    if is_privileged_specflow_role(&session.role) {
+        return None;
+    }
+    Some(session)
+}
+
 fn find_live_owner_agent(
     sessions: &[AgentSessionSpec],
     project_id: Option<&str>,
@@ -759,19 +832,16 @@ fn find_live_owner_agent(
     if oid.is_empty() {
         return None;
     }
-    // Prefer an exact project match first, then fall back to any live session with that explicit entity_id.
-    if let Some(pid) = project_id {
-        if let Some(found) = sessions.iter().find(|s| {
-            s.entity_id == oid
-                && s.project_id.as_deref() == Some(pid)
-                && !matches!(s.status, EntityStatus::Stopped)
-        }) {
-            return Some(found.clone());
-        }
-    }
+    let normalized_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    // Security (APP-R7-C2): Never fall back across projects, and never target privileged roles.
     sessions
         .iter()
-        .find(|s| s.entity_id == oid && !matches!(s.status, EntityStatus::Stopped))
+        .find(|s| {
+            s.entity_id == oid
+                && s.project_id.as_deref() == normalized_pid
+                && !matches!(s.status, EntityStatus::Stopped)
+                && !is_privileged_specflow_role(&s.role)
+        })
         .cloned()
 }
 
@@ -785,6 +855,7 @@ fn find_live_coordinator(
             s.entity_id == pid
                 && s.project_id.as_deref() == Some(project_id)
                 && !matches!(s.status, EntityStatus::Stopped)
+                && !is_privileged_specflow_role(&s.role)
         }) {
             return Some(found.clone());
         }
@@ -795,19 +866,61 @@ fn find_live_coordinator(
             s.project_id.as_deref() == Some(project_id)
                 && is_specflow_coordinator_role(&s.role)
                 && !matches!(s.status, EntityStatus::Stopped)
+                && !is_privileged_specflow_role(&s.role)
         })
         .cloned()
 }
 
-fn read_repo_instruction_snippet(project: &Project) -> Option<String> {
+fn read_repo_instruction_snippet(state: &AppState, project: &Project) -> Option<String> {
+    use std::io::Read as _;
+
     let root = project
         .workspace_seed
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    if root.starts_with("http://")
+        || root.starts_with("https://")
+        || root.starts_with("ssh://")
+        || root.starts_with("git@")
+        || root.starts_with("git://")
+    {
+        return None;
+    }
+    // Security (APP-R7-C1): validate workspace_seed and reject symlinks/non-regular files.
+    crate::routes::api::validate_workspace_seed(state, root).ok()?;
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    if !canon_root.is_dir() {
+        return None;
+    }
+    crate::routes::api::validate_workspace_seed(state, &canon_root.to_string_lossy()).ok()?;
+
+    const MAX_INSTRUCTION_READ_BYTES: u64 = 32 * 1024;
     for fname in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
-        let p = Path::new(root).join(fname);
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        let p = canon_root.join(fname);
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) || canon_file.parent() != Some(canon_root.as_path())
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canon_file) else {
+            continue;
+        };
+        let mut raw_bytes = Vec::new();
+        if file
+            .take(MAX_INSTRUCTION_READ_BYTES)
+            .read_to_end(&mut raw_bytes)
+            .is_ok()
+        {
+            let raw = String::from_utf8_lossy(&raw_bytes);
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let clipped: String = trimmed.chars().take(2_500).collect();
@@ -929,7 +1042,7 @@ async fn build_coordinator_dispatch_prompt(
             clip_str(&fleet_rules, MAX_RULES_SNIPPET_CHARS)
         ));
     }
-    if let Some(repo_rules) = read_repo_instruction_snippet(project) {
+    if let Some(repo_rules) = read_repo_instruction_snippet(state, project) {
         sync_parts.push(repo_rules);
     }
 
@@ -1248,10 +1361,7 @@ fn send_specflow_notification(
         "warning" => "high",
         _ => "normal",
     };
-    let channel = match level {
-        "attention" | "warning" | "error" => "approvals",
-        _ => "agents",
-    };
+    let channel = "agent_notifications";
     let notif = NotificationRecord {
         id: format!("notif_{}", &Uuid::new_v4().simple().to_string()[..12]),
         channel: channel.into(),
@@ -1296,6 +1406,14 @@ pub async fn launch_exploration_task(
         let mut sf = read_state_from_path(&notes_root)?;
 
         let has_active_task = sf.tasks.iter().any(|t| t.is_active_in_queue());
+        if has_active_task {
+            let queued_count = sf.tasks.iter().filter(|t| t.status == "queued").count();
+            if queued_count >= MAX_QUEUED_TASKS_PER_PROJECT {
+                return Err(format!(
+                    "SpecFlow task queue is full (maximum {MAX_QUEUED_TASKS_PER_PROJECT} queued tasks per project)"
+                ));
+            }
+        }
         let spec_meta = sf.specs.entry(spec_path.clone()).or_default();
         let live_owner = find_live_owner_agent(
             &live_sessions,
@@ -1762,6 +1880,20 @@ pub async fn assign_task_worker(
     if task_snapshot.is_terminal() {
         return Err("cannot assign workers to a completed or cancelled task".to_string());
     }
+    if task_snapshot.assignments.len() >= MAX_ASSIGNMENTS_PER_TASK {
+        return Err(format!(
+            "task '{}' has reached the maximum of {MAX_ASSIGNMENTS_PER_TASK} worker assignments",
+            task_snapshot.id
+        ));
+    }
+    if req.spawn_name.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        && task_snapshot.participant_agent_ids.len() >= MAX_PARTICIPANTS_PER_TASK
+    {
+        return Err(format!(
+            "task '{}' has reached the maximum of {MAX_PARTICIPANTS_PER_TASK} participating workers",
+            task_snapshot.id
+        ));
+    }
 
     let ctx_path = crate::notes::context_path_for_spec(&task_snapshot.spec_path)
         .unwrap_or_else(|_| format!("{}.context", task_snapshot.spec_path));
@@ -1902,6 +2034,9 @@ pub fn append_task_note(
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut sf = read_state_from_path(&notes_root)?;
     let idx = resolve_task_index(&sf, req.task_id.as_deref())?;
+    if sf.tasks[idx].is_terminal() {
+        return Err("cannot update a completed or cancelled task".to_string());
+    }
     let spec_path = sf.tasks[idx].spec_path.clone();
     let tid = sf.tasks[idx].id.clone();
     {
@@ -1962,6 +2097,12 @@ pub async fn complete_exploration_task(
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut sf = read_state_from_path(&notes_root)?;
         let idx = resolve_task_index(&sf, req.task_id.as_deref())?;
+        if sf.tasks[idx].is_terminal() {
+            return Err(format!(
+                "cannot complete task '{}': task is already {}",
+                sf.tasks[idx].id, sf.tasks[idx].status
+            ));
+        }
         let spec_path = sf.tasks[idx].spec_path.clone();
         let tid = sf.tasks[idx].id.clone();
         let now = Utc::now().to_rfc3339();
@@ -2099,6 +2240,12 @@ pub async fn apply_task_operator_action(
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut sf = read_state_from_path(&notes_root)?;
                 let idx = resolve_task_index(&sf, Some(task_id))?;
+                if sf.tasks[idx].is_terminal() {
+                    return Err(format!(
+                        "cannot cancel task '{}': task is already {}",
+                        sf.tasks[idx].id, sf.tasks[idx].status
+                    ));
+                }
                 let spec_path = sf.tasks[idx].spec_path.clone();
                 let now = Utc::now().to_rfc3339();
                 {
@@ -2140,6 +2287,23 @@ pub async fn apply_task_operator_action(
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut sf = read_state_from_path(&notes_root)?;
                 let idx = resolve_task_index(&sf, Some(task_id))?;
+                if sf.tasks[idx].is_terminal() {
+                    return Err(format!(
+                        "cannot resume task '{}': task is already {}",
+                        sf.tasks[idx].id, sf.tasks[idx].status
+                    ));
+                }
+                if sf
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != idx && t.is_active_in_queue())
+                {
+                    return Err(
+                        "cannot resume task while another exploration task is already active in this project"
+                            .to_string(),
+                    );
+                }
                 let spec_path = sf.tasks[idx].spec_path.clone();
                 let now = Utc::now().to_rfc3339();
                 {
@@ -2201,6 +2365,12 @@ async fn send_manual_or_scheduled_heartbeat(
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut sf = read_state_from_path(&notes_root)?;
         let idx = resolve_task_index(&sf, Some(task_id))?;
+        if sf.tasks[idx].is_terminal() {
+            return Err(format!(
+                "cannot send heartbeat for task '{}': task is already {}",
+                sf.tasks[idx].id, sf.tasks[idx].status
+            ));
+        }
         let spec_path = sf.tasks[idx].spec_path.clone();
         let live_content = read_note(state, project_id, &spec_path)
             .map(|f| f.content)
@@ -2250,52 +2420,63 @@ async fn send_manual_or_scheduled_heartbeat(
     };
 
     if let Some(cid) = coord_id {
-        let mut lines = vec![
-            format!(
-                "[SpecFlow Idle Heartbeat {}/{} — Task `{}` (`{}`)]",
-                task_snapshot.heartbeat_count,
-                task_snapshot.max_heartbeats,
-                task_snapshot.id,
-                task_snapshot.spec_path
-            ),
-            "All agents on this exploration task are currently idle, and `specflow_task_complete` has not been called yet.".to_string(),
-        ];
-        if !remaining_boxes.is_empty() {
+        // Security (APP-R7-C2): strictly verify the heartbeat target belongs to this project
+        // and does not hold a privileged global role before prompting it.
+        if validate_specflow_prompt_target(state, project_id, &cid).is_some() {
+            let mut lines = vec![
+                format!(
+                    "[SpecFlow Idle Heartbeat {}/{} — Task `{}` (`{}`)]",
+                    task_snapshot.heartbeat_count,
+                    task_snapshot.max_heartbeats,
+                    task_snapshot.id,
+                    task_snapshot.spec_path
+                ),
+                "All agents on this exploration task are currently idle, and `specflow_task_complete` has not been called yet.".to_string(),
+            ];
+            if !remaining_boxes.is_empty() {
+                lines.push(format!(
+                    "Remaining unchecked boxes ({}):\n{}",
+                    remaining_boxes.len(),
+                    remaining_boxes
+                        .iter()
+                        .take(10)
+                        .map(|b| format!("- [ ] {b}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+            if let Some(delta) = unclaimed_delta {
+                lines.push(format!(
+                    "Note: User also typed {} unclaimed edit(s) since v{} (call `specflow_task_claim_delta` if you want to incorporate them).",
+                    delta.unclaimed_changes_count, delta.claimed_version
+                ));
+            }
             lines.push(format!(
-                "Remaining unchecked boxes ({}):\n{}",
-                remaining_boxes.len(),
-                remaining_boxes
-                    .iter()
-                    .take(10)
-                    .map(|b| format!("- [ ] {b}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                "Action required: either delegate/finish remaining work, open a `needs_user` comment card if you need user input, or call `specflow_task_complete(task_id=\"{}\", outcome=..., summary=...)` to wrap up and advance the queue. (If no progress is observed, stalemate protection will halt this task automatically.)",
+                task_snapshot.id
             ));
-        }
-        if let Some(delta) = unclaimed_delta {
-            lines.push(format!(
-                "Note: User also typed {} unclaimed edit(s) since v{} (call `specflow_task_claim_delta` if you want to incorporate them).",
-                delta.unclaimed_changes_count, delta.claimed_version
-            ));
-        }
-        lines.push(format!(
-            "Action required: either delegate/finish remaining work, open a `needs_user` comment card if you need user input, or call `specflow_task_complete(task_id=\"{}\", outcome=..., summary=...)` to wrap up and advance the queue. (If no progress is observed, stalemate protection will halt this task automatically.)",
-            task_snapshot.id
-        ));
 
-        let mut metadata = BTreeMap::new();
-        metadata.insert("routed_by".into(), "specflow_heartbeat".into());
-        metadata.insert("specflow_task_id".into(), task_snapshot.id.clone());
-        let _ = engine::prompt_agent(
-            state,
-            &cid,
-            PromptAgentRequest {
-                prompt: lines.join("\n\n"),
-                source: Some("specflow_heartbeat".into()),
-                metadata,
-            },
-        )
-        .await;
+            let mut metadata = BTreeMap::new();
+            metadata.insert("routed_by".into(), "specflow_heartbeat".into());
+            metadata.insert("specflow_task_id".into(), task_snapshot.id.clone());
+            let _ = engine::prompt_agent(
+                state,
+                &cid,
+                PromptAgentRequest {
+                    prompt: lines.join("\n\n"),
+                    source: Some("specflow_heartbeat".into()),
+                    metadata,
+                },
+            )
+            .await;
+        } else {
+            tracing::warn!(
+                target_agent_id = %cid,
+                project_id = ?project_id,
+                task_id = %task_snapshot.id,
+                "blocked SpecFlow heartbeat prompt to unauthorized/cross-project/privileged agent"
+            );
+        }
     }
 
     Ok(task_snapshot)
@@ -2318,8 +2499,52 @@ fn is_session_actively_working(status: &EntityStatus) -> bool {
     )
 }
 
+type IdleSpecFlowFileSig = Option<(Option<SystemTime>, u64)>;
+
+fn idle_specflow_state_cache() -> &'static Mutex<HashMap<String, IdleSpecFlowFileSig>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, IdleSpecFlowFileSig>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn supervise_project_specflow_queue(state: &AppState, project_id: &str) {
-    let Ok((notes_root, sf)) = load_specflow_state(state, Some(project_id)) else {
+    let state_bg = state.clone();
+    let project_id_owned = project_id.to_string();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let notes_root = resolve_notes_root(&state_bg, Some(&project_id_owned)).ok()?;
+        let state_path = notes_root.join(".specflow").join("state.json");
+        let sig: IdleSpecFlowFileSig = std::fs::metadata(&state_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Ok(cache) = idle_specflow_state_cache().lock() {
+            if cache.get(&project_id_owned) == Some(&sig) {
+                return None;
+            }
+        }
+        let Ok((root, sf)) = load_specflow_state(&state_bg, Some(&project_id_owned)) else {
+            return None;
+        };
+        let has_work = sf
+            .tasks
+            .iter()
+            .any(|t| t.is_active_in_queue() || t.status == "queued");
+        if let Ok(mut cache) = idle_specflow_state_cache().lock() {
+            if has_work {
+                cache.remove(&project_id_owned);
+            } else {
+                cache.insert(project_id_owned, sig);
+            }
+        }
+        if has_work {
+            Some((root, sf))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((notes_root, sf)) = loaded else {
         return;
     };
 
@@ -2339,7 +2564,17 @@ async fn supervise_project_specflow_queue(state: &AppState, project_id: &str) {
         return;
     }
 
-    let sessions = state.store.list_agent_sessions().unwrap_or_default();
+    // Security (APP-R7-C2): scope session visibility in the supervisor strictly to this project
+    // and exclude privileged global roles.
+    let sessions: Vec<AgentSessionSpec> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            s.project_id.as_deref() == Some(project_id) && !is_privileged_specflow_role(&s.role)
+        })
+        .collect();
     let coord_id = active
         .coordinator_agent_id
         .as_deref()
@@ -2496,22 +2731,33 @@ async fn supervise_project_specflow_queue(state: &AppState, project_id: &str) {
                 cid_opt
             };
             if let Some(cid) = coord_to_nudge {
-                let mut metadata = BTreeMap::new();
-                metadata.insert("routed_by".into(), "specflow_resume".into());
-                metadata.insert("specflow_task_id".into(), active.id.clone());
-                let _ = engine::prompt_agent(
-                    state,
-                    &cid,
-                    PromptAgentRequest {
-                        prompt: format!(
-                            "[SpecFlow Resume — Task `{}` (`{}`)]\nThe user has responded to the pending comment/approval. Re-read `{}` / `specflow_task_read`, continue coordinating remaining work, and call `specflow_task_complete` once finished.",
-                            active.id, active.spec_path, active.spec_path
-                        ),
-                        source: Some("specflow_resume".into()),
-                        metadata,
-                    },
-                )
-                .await;
+                // Security (APP-R7-C2): strictly verify the resume target belongs to this project
+                // and does not hold a privileged global role before prompting it.
+                if validate_specflow_prompt_target(state, Some(project_id), &cid).is_some() {
+                    let mut metadata = BTreeMap::new();
+                    metadata.insert("routed_by".into(), "specflow_resume".into());
+                    metadata.insert("specflow_task_id".into(), active.id.clone());
+                    let _ = engine::prompt_agent(
+                        state,
+                        &cid,
+                        PromptAgentRequest {
+                            prompt: format!(
+                                "[SpecFlow Resume — Task `{}` (`{}`)]\nThe user has responded to the pending comment/approval. Re-read `{}` / `specflow_task_read`, continue coordinating remaining work, and call `specflow_task_complete` once finished.",
+                                active.id, active.spec_path, active.spec_path
+                            ),
+                            source: Some("specflow_resume".into()),
+                            metadata,
+                        },
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        target_agent_id = %cid,
+                        project_id = %project_id,
+                        task_id = %active.id,
+                        "blocked SpecFlow resume prompt to unauthorized/cross-project/privileged agent"
+                    );
+                }
             }
         }
         SupervisionDecision::SendHeartbeat {
@@ -3113,6 +3359,260 @@ mod tests {
         assert!(fallback_prompt.contains("SpecFlow Coordinator"));
         assert!(fallback_prompt.contains("owner-stopped"));
         assert!(fallback_prompt.contains("currently stopped/unavailable"));
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn app_r7_c1_hardened_git_signature_blocks_fsmonitor_and_symlink_instruction_read() {
+        let (state, tmp) = test_state();
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.join("fsmonitor-pwned");
+
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+
+        // Plant malicious core.fsmonitor hook in .git/config
+        let hook_cmd = format!("touch {}", marker.display());
+        let cfg_res = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "core.fsmonitor", &hook_cmd])
+            .status()
+            .unwrap();
+        assert!(cfg_res.success());
+
+        let outside_secret = tmp.join("outside-secret.txt");
+        std::fs::write(&outside_secret, "TOP_SECRET_LEAK").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, repo.join("AGENTS.md")).unwrap();
+        }
+
+        let proj = Project {
+            id: "proj-c1".into(),
+            name: "C1".into(),
+            description: String::new(),
+            category: String::new(),
+            status: Default::default(),
+            workspace_seed: Some(repo.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: BTreeMap::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let sig = quick_git_workspace_signature(&state, &proj);
+        assert!(sig.is_some(), "valid repo should still produce a git signature");
+        assert!(
+            !marker.exists(),
+            "core.fsmonitor must NOT execute when computing quick_git_workspace_signature"
+        );
+
+        #[cfg(unix)]
+        assert!(
+            read_repo_instruction_snippet(&state, &proj).is_none(),
+            "symlinked AGENTS.md must not be read"
+        );
+
+        // Sensitive workspace_seed (/etc) must be rejected completely
+        let mut bad_proj = proj.clone();
+        bad_proj.workspace_seed = Some("/etc".into());
+        assert!(quick_git_workspace_signature(&state, &bad_proj).is_none());
+        assert!(read_repo_instruction_snippet(&state, &bad_proj).is_none());
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn app_r7_c2_blocks_cross_project_and_privileged_owner_and_prompt_targets() {
+        let (state, tmp) = test_state();
+        let mk_session = |id: &str, pid: Option<&str>, role: &str| AgentSessionSpec {
+            entity_id: id.into(),
+            name: id.into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            role: role.into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sb".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: pid.map(String::from),
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: None,
+            worktree_mode: WorktreeMode::Shared,
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Idle,
+            created_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+        };
+
+        let s_a = mk_session("agt-a", Some("proj-a"), "worker");
+        let s_b = mk_session("agt-b", Some("proj-b"), "worker");
+        let s_global = mk_session("agt-global", Some("proj-a"), "global_orchestrator");
+        let s_admin = mk_session("agt-admin", Some("proj-a"), "admin");
+        for s in [&s_a, &s_b, &s_global, &s_admin] {
+            state.store.upsert_agent_session(s.clone()).unwrap();
+        }
+        let all = state.store.list_agent_sessions().unwrap();
+
+        // Same-project regular worker is allowed
+        assert_eq!(
+            find_live_owner_agent(&all, Some("proj-a"), Some("agt-a")).map(|s| s.entity_id),
+            Some("agt-a".into())
+        );
+        assert!(validate_specflow_prompt_target(&state, Some("proj-a"), "agt-a").is_some());
+
+        // Cross-project agent must NEVER resolve or be promptable
+        assert!(find_live_owner_agent(&all, Some("proj-a"), Some("agt-b")).is_none());
+        assert!(validate_specflow_prompt_target(&state, Some("proj-a"), "agt-b").is_none());
+
+        // Privileged roles (global_orchestrator, admin) must NEVER resolve or be promptable
+        assert!(find_live_owner_agent(&all, Some("proj-a"), Some("agt-global")).is_none());
+        assert!(find_live_owner_agent(&all, Some("proj-a"), Some("agt-admin")).is_none());
+        assert!(validate_specflow_prompt_target(&state, Some("proj-a"), "agt-global").is_none());
+        assert!(validate_specflow_prompt_target(&state, Some("proj-a"), "agt-admin").is_none());
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_m3_rejects_terminal_complete_resume_and_concurrent_resume() {
+        let (state, tmp) = test_state();
+        let spec_a = "SpecA.md";
+        let spec_b = "SpecB.md";
+        for sp in [spec_a, spec_b] {
+            write_note_with_meta(
+                &state,
+                &WriteNoteRequest {
+                    project_id: None,
+                    path: sp.into(),
+                    content: "# Spec\n- [ ] Task\n".into(),
+                    author_kind: Some("user".into()),
+                    author_label: Some("You".into()),
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let (t1, _, _) = launch_exploration_task(
+            &state,
+            &LaunchExplorationTaskRequest {
+                project_id: None,
+                spec_path: spec_a.into(),
+                user_instruction: None,
+                max_heartbeats: Some(3),
+                auto_dispatch: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        let (t2, _, _) = launch_exploration_task(
+            &state,
+            &LaunchExplorationTaskRequest {
+                project_id: None,
+                spec_path: spec_b.into(),
+                user_instruction: None,
+                max_heartbeats: Some(3),
+                auto_dispatch: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(t1.status, "running");
+        assert_eq!(t2.status, "queued");
+
+        // Resuming queued t2 while t1 is active must be rejected
+        let concurrent_resume = apply_task_operator_action(
+            &state,
+            &t2.id,
+            &SpecFlowTaskActionRequest {
+                project_id: None,
+                action: "resume".into(),
+                outcome: None,
+                summary: None,
+                actor: None,
+            },
+        )
+        .await;
+        assert!(
+            concurrent_resume.is_err(),
+            "resuming a second task while another is active must fail"
+        );
+
+        // Complete t1 (auto-promotes t2)
+        let (done_t1, _) = complete_exploration_task(
+            &state,
+            &SpecFlowTaskCompleteRequest {
+                project_id: None,
+                task_id: Some(t1.id.clone()),
+                outcome: Some("completed".into()),
+                summary: "done".into(),
+                actor: None,
+                notify_user: Some(false),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done_t1.status, "completed");
+
+        // Re-completing terminal t1 must fail
+        let recompl = complete_exploration_task(
+            &state,
+            &SpecFlowTaskCompleteRequest {
+                project_id: None,
+                task_id: Some(t1.id.clone()),
+                outcome: Some("partial".into()),
+                summary: "overwrite".into(),
+                actor: None,
+                notify_user: Some(false),
+            },
+            false,
+        )
+        .await;
+        assert!(recompl.is_err(), "completing a terminal task must fail");
+
+        // Resuming terminal t1 must fail
+        let resume_term = apply_task_operator_action(
+            &state,
+            &t1.id,
+            &SpecFlowTaskActionRequest {
+                project_id: None,
+                action: "resume".into(),
+                outcome: None,
+                summary: None,
+                actor: None,
+            },
+        )
+        .await;
+        assert!(resume_term.is_err(), "resuming a terminal task must fail");
 
         let _ = std::fs::remove_dir_all(tmp);
     }

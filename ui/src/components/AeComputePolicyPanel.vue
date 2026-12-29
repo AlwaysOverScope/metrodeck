@@ -2,13 +2,23 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import {
+  describeBudgetUsage,
+  gibFieldToMib,
+  mibToGibField,
+  parseOptionalLimit,
+  type HostJobBudget,
+  type HostJobBudgetUsage,
+} from '@/utils/computeBudget';
 import type {
+  ComputeCacheEntry,
   ComputeCapabilities,
   ComputeHostPolicy,
   ComputeIsolationMode,
   ComputeJobRecord,
   ComputeJobStatus,
   HostComputeMode,
+  PermissionRule,
 } from '@/types/protocol';
 
 const props = defineProps<{
@@ -50,15 +60,21 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   catalog_visible: true,
   catalog_requires_approval: true,
   allow_isolated_builds: true,
+  isolated_builds_require_approval: true,
   allow_direct_ssh: false,
   allow_container_network: false,
   max_cpu_pct: 75,
   max_memory_mb: null,
   max_concurrent_jobs: 2,
+  total_cpu_pct: null,
+  total_memory_mb: null,
+  total_disk_mb: null,
   default_grant_ttl_secs: 3600,
   max_direct_ssh_ttl_secs: 1800,
   allowed_toolchains: [],
   default_container_image: null,
+  preferred_container_runtime: null,
+  max_cache_mb: null,
   updated_at: null,
 });
 
@@ -68,17 +84,37 @@ const policy = reactive<ComputeHostPolicy>({
 });
 const capabilities = ref<ComputeCapabilities | null>(null);
 const jobs = ref<ComputeJobRecord[]>([]);
+const caches = ref<ComputeCacheEntry[]>([]);
+const hostGrants = ref<PermissionRule[]>([]);
 const loading = ref(false);
 const busy = ref(false);
 const showAdvanced = ref(false);
 const maxMemoryInput = ref<string>(
   props.initialPolicy?.max_memory_mb != null ? String(props.initialPolicy.max_memory_mb) : ''
 );
+const maxCacheInput = ref<string>(
+  props.initialPolicy?.max_cache_mb != null ? String(props.initialPolicy.max_cache_mb) : ''
+);
+const preferredRuntimeInput = ref<string>(
+  props.initialPolicy?.preferred_container_runtime || 'auto'
+);
+// Limits shared by all builds running at once; blank means no combined limit.
+const totalCpuInput = ref<string>('');
+const totalMemoryGibInput = ref<string>('');
+const totalDiskGibInput = ref<string>('');
+const jobBudget = ref<HostJobBudget | null>(null);
+const jobBudgetInUse = ref<HostJobBudgetUsage | null>(null);
+const budgetUsageLine = computed(() => describeBudgetUsage(jobBudget.value, jobBudgetInUse.value));
 
 function applyPolicy(next: Partial<ComputeHostPolicy> | null | undefined) {
   if (!next) return;
   Object.assign(policy, defaultPolicy(), next);
   maxMemoryInput.value = policy.max_memory_mb != null ? String(policy.max_memory_mb) : '';
+  maxCacheInput.value = policy.max_cache_mb != null ? String(policy.max_cache_mb) : '';
+  preferredRuntimeInput.value = policy.preferred_container_runtime || 'auto';
+  totalCpuInput.value = policy.total_cpu_pct != null ? String(policy.total_cpu_pct) : '';
+  totalMemoryGibInput.value = mibToGibField(policy.total_memory_mb);
+  totalDiskGibInput.value = mibToGibField(policy.total_disk_mb);
 }
 
 watch(
@@ -172,9 +208,13 @@ async function refreshComputeState() {
         const data = (await resp.json()) as {
           policy?: ComputeHostPolicy;
           capabilities?: ComputeCapabilities;
+          job_budget?: HostJobBudget;
+          job_budget_in_use?: HostJobBudgetUsage;
         };
         if (data.policy) applyPolicy(data.policy);
         if (data.capabilities) capabilities.value = data.capabilities;
+        jobBudget.value = data.job_budget ?? null;
+        jobBudgetInUse.value = data.job_budget_in_use ?? null;
       }
     } else {
       const catResp = await fetch(`${apiBase()}/api/v1/compute/catalog?include_paused=true`, {
@@ -196,6 +236,31 @@ async function refreshComputeState() {
     if (jobsResp.ok) {
       const jData = (await jobsResp.json()) as { jobs?: ComputeJobRecord[] };
       jobs.value = Array.isArray(jData.jobs) ? jData.jobs.slice(0, 8) : [];
+    }
+
+    const cachesResp = await fetch(
+      `${apiBase()}/api/v1/compute/caches?infra_id=${encodeURIComponent(props.infraId)}`,
+      { headers: authHeaders() }
+    );
+    if (cachesResp.ok) {
+      const cData = (await cachesResp.json()) as { caches?: ComputeCacheEntry[] };
+      caches.value = Array.isArray(cData.caches) ? cData.caches : [];
+    }
+
+    const permResp = await fetch(`${apiBase()}/api/v1/permissions`, { headers: authHeaders() });
+    if (permResp.ok) {
+      const pData = (await permResp.json()) as { rules?: PermissionRule[] };
+      const nowMs = Date.now();
+      const targetSuffix = `.${props.infraId}`;
+      hostGrants.value = (Array.isArray(pData.rules) ? pData.rules : []).filter((r) => {
+        if (r.effect !== 'allow') return false;
+        if (r.expires_at && Date.parse(r.expires_at) <= nowMs) return false;
+        const cap = r.capability || '';
+        return (
+          cap.startsWith('compute.') &&
+          (cap.endsWith(targetSuffix) || (props.isLocal && cap.endsWith('.local-pc')))
+        );
+      });
     }
   } catch {
     // Non-fatal background refresh
@@ -328,19 +393,103 @@ async function killSingleJob(jobId: string) {
   }
 }
 
+async function clearBuildCache(entry?: ComputeCacheEntry) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const body = entry
+      ? { infra_id: props.infraId, scope: entry.scope, name: entry.name, clear_all: false }
+      : { infra_id: props.infraId, clear_all: true };
+    const resp = await fetch(`${apiBase()}/api/v1/compute/caches/clear`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    app.addToast(
+      'success',
+      entry ? `Cleared build cache '${entry.name}'` : `Cleared ${data.cleared_count ?? 0} build cache(s)`,
+      `Freed ${data.freed_mb ?? 0} MiB.`
+    );
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to clear build cache', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function extendGrant(ruleId: string, extendSecs: number) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const resp = await fetch(`${apiBase()}/api/v1/permissions/${encodeURIComponent(ruleId)}/extend`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ extend_secs: extendSecs }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    const hours = Math.round(extendSecs / 3600);
+    app.addToast('success', `Extended access grant by +${hours}h`, ruleId);
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to extend access grant', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function revokeGrant(ruleId: string) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const resp = await fetch(`${apiBase()}/api/v1/permissions/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    app.addToast('info', 'Revoked access grant', ruleId);
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to revoke access grant', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function formatGrantRemaining(expiresAt?: string | null): string {
+  if (!expiresAt) return 'No expiry';
+  const diffSec = Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000));
+  if (diffSec < 60) return `${diffSec}s left`;
+  if (diffSec < 3600) return `${Math.round(diffSec / 60)}m left`;
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
+}
+
 async function saveAdvancedQuotas() {
   const parsedMem = maxMemoryInput.value.trim() ? Number(maxMemoryInput.value.trim()) : null;
+  const parsedCache = maxCacheInput.value.trim() ? Number(maxCacheInput.value.trim()) : null;
+  const prefRt = preferredRuntimeInput.value === 'auto' ? null : preferredRuntimeInput.value;
   await patchPolicy(
     {
       catalog_visible: policy.catalog_visible,
       catalog_requires_approval: policy.catalog_requires_approval,
       allow_isolated_builds: policy.allow_isolated_builds,
+      isolated_builds_require_approval: policy.isolated_builds_require_approval ?? true,
       allow_direct_ssh: policy.allow_direct_ssh,
       allow_container_network: policy.allow_container_network,
       reclaim_on_owner_active: policy.reclaim_on_owner_active,
       max_cpu_pct: Number(policy.max_cpu_pct) || 75,
       max_concurrent_jobs: Number(policy.max_concurrent_jobs) || 2,
       max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
+      max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
+      preferred_container_runtime: prefRt,
+      total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
+      total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
+      total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
     },
     'Machine access & limits saved'
   );
@@ -483,6 +632,12 @@ onMounted(() => {
       <span v-if="policy.catalog_requires_approval" class="ae-pill">
         Catalog Prompt Required
       </span>
+      <span
+        v-if="policy.allow_isolated_builds && policy.isolated_builds_require_approval === false"
+        class="ae-pill ae-pill--emerald"
+      >
+        Auto-Allow Isolated Builds
+      </span>
       <template v-if="capabilities">
         <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
         <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
@@ -516,6 +671,14 @@ onMounted(() => {
           <span>Allow isolated builds (VM / container — resources only, no host shell)</span>
         </label>
         <label class="compute-check">
+          <input
+            v-model="policy.isolated_builds_require_approval"
+            type="checkbox"
+            :disabled="!policy.allow_isolated_builds"
+          />
+          <span>Ask my permission before agents run isolated builds</span>
+        </label>
+        <label class="compute-check">
           <input v-model="policy.allow_direct_ssh" type="checkbox" />
           <span>Allow elevated Direct SSH requests (time-limited, Vault-brokered — keys stay hidden)</span>
         </label>
@@ -532,7 +695,7 @@ onMounted(() => {
       <div class="overline" style="margin-top: 2px">Keep This Machine Responsive (Limits)</div>
       <div class="compute-quotas-grid">
         <div class="ae-field">
-          <label class="ae-label">Max CPU %</label>
+          <label class="ae-label">CPU % per build</label>
           <input
             v-model.number="policy.max_cpu_pct"
             type="number"
@@ -552,12 +715,74 @@ onMounted(() => {
           />
         </div>
         <div class="ae-field">
-          <label class="ae-label">RAM Cap (MiB, optional)</label>
+          <label class="ae-label">RAM per build (MiB, optional)</label>
           <input
             v-model="maxMemoryInput"
             type="number"
             min="256"
-            placeholder="e.g. 8192"
+            placeholder="e.g. 16384"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Build Cache Limit (MiB)</label>
+          <input
+            v-model="maxCacheInput"
+            type="number"
+            min="256"
+            placeholder="e.g. 16384"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Container Engine</label>
+          <select v-model="preferredRuntimeInput" class="ae-input ae-input--sm">
+            <option value="auto">Auto (recommended)</option>
+            <option value="wsl_docker">WSL 2 Docker</option>
+            <option value="docker_desktop">Docker Desktop / Native</option>
+            <option value="podman">Podman</option>
+            <option value="colima">Colima (macOS)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="overline" style="margin-top: 2px">Shared by All Builds Running at Once</div>
+      <div class="compute-budget-hint">
+        The most this machine gives to all agent builds together. Leave a field blank for no
+        combined limit. A build that asks for more memory or disk than is left waits until one
+        finishes.
+      </div>
+      <div v-if="budgetUsageLine" class="compute-budget-usage mono">In use now: {{ budgetUsageLine }}</div>
+      <div class="compute-quotas-grid">
+        <div class="ae-field">
+          <label class="ae-label">CPU % of this machine</label>
+          <input
+            v-model="totalCpuInput"
+            type="number"
+            min="10"
+            max="100"
+            placeholder="No limit"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Memory (GiB)</label>
+          <input
+            v-model="totalMemoryGibInput"
+            type="number"
+            min="0.5"
+            step="0.5"
+            placeholder="No limit"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Disk (GiB)</label>
+          <input
+            v-model="totalDiskGibInput"
+            type="number"
+            min="1"
+            placeholder="No limit"
             class="ae-input ae-input--sm mono"
           />
         </div>
@@ -569,6 +794,84 @@ onMounted(() => {
             @click="saveAdvancedQuotas"
           >
             Save Machine Policy
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Access Grants (1-tap Extend / Revoke) -->
+    <div v-if="hostGrants.length > 0" class="compute-jobs-list">
+      <div class="compute-jobs-head">
+        <span class="overline">Active Access Grants ({{ hostGrants.length }})</span>
+      </div>
+      <div v-for="grant in hostGrants" :key="grant.id" class="compute-job-row mono">
+        <div class="compute-job-row__main">
+          <span class="ae-pill ae-pill--emerald">{{ formatGrantRemaining(grant.expires_at) }}</span>
+          <span class="compute-job-cmd" :title="grant.capability">
+            {{ grant.capability }}
+            <span v-if="grant.subject" class="muted">· {{ grant.subject }}</span>
+          </span>
+        </div>
+        <div class="compute-job-row__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="extendGrant(grant.id, 7200)"
+          >
+            +2h
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="extendGrant(grant.id, 28800)"
+          >
+            +8h
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--sm compute-kill-btn"
+            :disabled="busy"
+            @click="revokeGrant(grant.id)"
+          >
+            Revoke
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Persistent Build Caches -->
+    <div v-if="caches.length > 0" class="compute-jobs-list">
+      <div class="compute-jobs-head">
+        <span class="overline">
+          Build Caches ({{ caches.length }} ·
+          {{ caches.reduce((acc, c) => acc + c.size_mb, 0) }} MiB total)
+        </span>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="busy"
+          @click="clearBuildCache()"
+        >
+          Clear All
+        </button>
+      </div>
+      <div v-for="c in caches" :key="`${c.scope}/${c.name}`" class="compute-job-row mono">
+        <div class="compute-job-row__main">
+          <span class="ae-pill">{{ c.size_mb }} MiB</span>
+          <span class="compute-job-cmd" :title="`${c.scope}/${c.name}`">
+            {{ c.name }} <span class="muted">({{ c.scope }} · {{ c.file_count }} files)</span>
+          </span>
+        </div>
+        <div class="compute-job-row__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="clearBuildCache(c)"
+          >
+            Clear
           </button>
         </div>
       </div>
@@ -766,6 +1069,17 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 10px;
   align-items: end;
+}
+
+.compute-budget-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+}
+
+.compute-budget-usage {
+  font-size: 12px;
+  color: var(--ae-text-secondary, var(--ae-text-muted));
 }
 
 .compute-jobs-list {

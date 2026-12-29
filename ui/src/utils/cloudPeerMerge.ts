@@ -142,7 +142,9 @@ export function mergeSyncedManagedInfrasList(opts: {
 
   const isTombstoned = (inf: ManagedInfraSpec): boolean => {
     if (selfId && inf.id === selfId) return false;
-    const delAt = tombstones[inf.id];
+    const delAt = Object.prototype.hasOwnProperty.call(tombstones, inf.id)
+      ? tombstones[inf.id]
+      : undefined;
     if (!delAt) return false;
     return !inf.updated_at || delAt >= inf.updated_at;
   };
@@ -280,18 +282,33 @@ export function isLocalSubEnvironmentHost(target: {
     id === 'local-workspace' ||
     id === 'local-pc' ||
     id === 'windows-host' ||
+    id.startsWith('wsl:') ||
     id.startsWith('wsl-')
   ) {
-    return true;
-  }
-  const transport = (target.transport ?? '').trim().toLowerCase();
-  if (transport === 'local_shell' || transport === 'windows_host' || transport === 'wsl_distro') {
     return true;
   }
   const relation = (target.relation ?? '').trim().toLowerCase();
   if (relation === 'local_workspace') return true;
   const driver = (target.default_driver ?? '').trim().toLowerCase();
   if (driver === 'wsl' || driver === 'windows-interop') return true;
+  const transport = (target.transport ?? '').trim().toLowerCase();
+  if (transport === 'windows_host' || transport === 'wsl_distro') {
+    return true;
+  }
+  if (transport === 'local_shell') {
+    // Peer-federated remote infras (e.g. `homelab-*`) also advertise `transport: 'local_shell'`
+    // when connecting over peer federation instead of SSH; only treat `local_shell` as a local
+    // sub-environment when no remote machine ID/relation is present.
+    const isRemoteRelation =
+      relation === 'default_host' ||
+      relation === 'linked_resource' ||
+      relation === 'active_agent' ||
+      relation === 'registered_host' ||
+      relation === 'remote';
+    if (!id && !isRemoteRelation) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -383,7 +400,10 @@ export function dedupeManagedInfrasWithAliases(
   const groups: Array<{ hostSet: Set<string>; items: ManagedInfraSpec[] }> = [];
 
   for (const inf of infras) {
-    const liveUrl = liveEndpoints?.[inf.id]?.url;
+    const liveUrl =
+      liveEndpoints && Object.prototype.hasOwnProperty.call(liveEndpoints, inf.id)
+        ? liveEndpoints[inf.id]?.url
+        : undefined;
     const hosts = extractMachineComparableHosts(inf, liveUrl ? [liveUrl] : undefined);
     if (hosts.length === 0) {
       groups.push({ hostSet: new Set(), items: [inf] });

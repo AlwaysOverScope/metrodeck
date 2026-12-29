@@ -1,11 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  deleteTableColumn,
+  deleteTableRow,
+  duplicateTableRow,
+  escapeMarkdownTableCell,
   findMarkdownTables,
+  insertTableColumn,
+  insertTableRow,
+  moveTableColumn,
+  moveTableRow,
+  parseEditableTable,
   parseTableSeparatorRow,
   renderMarkdownTableHtml,
   renderTableCellHtml,
+  serializeMarkdownTable,
+  setColumnAlignment,
+  sortTableByColumn,
   splitTableRowCells,
+  updateTableCell,
 } from '../src/utils/markdownTables.ts';
 import { renderMarkdown } from '../src/utils/markdown.ts';
 
@@ -95,4 +109,61 @@ test('renderTableCellHtml is XSS-safe and renderMarkdown renders GFM tables clea
   assert.equal(rendered.includes('<table class="md-table">'), true);
   assert.equal(rendered.includes('<th>Data domain</th>'), true);
   assert.equal(rendered.includes('<strong>never MongoDB</strong>'), true);
+});
+
+test('interactive table mutations roundtrip cleanly to canonical GFM markdown', () => {
+  let tbl = parseEditableTable(DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+  assert.deepEqual(tbl.headers, ['Column 1', 'Column 2', 'Column 3']);
+  assert.equal(tbl.rows.length, 1);
+
+  // Header & body cell edits + pipe/newline escaping
+  tbl = updateTableCell(tbl, -1, 0, 'Service');
+  tbl = updateTableCell(tbl, -1, 1, 'Latency (ms)');
+  tbl = updateTableCell(tbl, 0, 0, 'API | Gateway');
+  tbl = updateTableCell(tbl, 0, 1, '20');
+  tbl = updateTableCell(tbl, 0, 2, 'Line 1\nLine 2');
+
+  // Insert, duplicate, reorder, align, sort
+  tbl = insertTableRow(tbl, 1);
+  tbl = updateTableCell(tbl, 1, 0, 'Worker');
+  tbl = updateTableCell(tbl, 1, 1, '5');
+  tbl = duplicateTableRow(tbl, 1);
+  assert.equal(tbl.rows.length, 3);
+  tbl = deleteTableRow(tbl, 2);
+  assert.equal(tbl.rows.length, 2);
+
+  tbl = insertTableColumn(tbl, 3, 'Owner');
+  assert.equal(tbl.headers.length, 4);
+  tbl = setColumnAlignment(tbl, 1, 'right');
+  tbl = setColumnAlignment(tbl, 2, 'center');
+  tbl = moveTableColumn(tbl, 3, 2);
+  assert.equal(tbl.headers[2], 'Owner');
+  tbl = deleteTableColumn(tbl, 2);
+  assert.equal(tbl.headers.length, 3);
+
+  // Numeric-aware ascending sort on column 1 ('5' before '20')
+  tbl = sortTableByColumn(tbl, 1, 'asc');
+  assert.equal(tbl.rows[0][0], 'Worker');
+  assert.equal(tbl.rows[1][0], 'API | Gateway');
+
+  // Move row down swaps back
+  tbl = moveTableRow(tbl, 0, 1);
+  assert.equal(tbl.rows[0][0], 'API | Gateway');
+
+  const md = serializeMarkdownTable(tbl);
+  assert.equal(md.includes('API \\| Gateway'), true);
+  assert.equal(md.includes('Line 1<br>Line 2'), true);
+  assert.equal(md.includes('| --- | ---: | :---: |'), true);
+
+  // Roundtrip parse preserves headers, alignments, and rows
+  const reparsed = parseEditableTable(md);
+  assert.deepEqual(reparsed.headers, ['Service', 'Latency (ms)', 'Column 3']);
+  assert.deepEqual(reparsed.alignments, [null, 'right', 'center']);
+  assert.equal(reparsed.rows[0][0], 'API | Gateway');
+});
+
+test('escapeMarkdownTableCell preserves pipes inside inline code and guards deleting last column', () => {
+  assert.equal(escapeMarkdownTableCell('`a | b` and x | y'), '`a | b` and x \\| y');
+  const singleCol = parseEditableTable('| Only |\n| --- |\n| 1 |');
+  assert.equal(deleteTableColumn(singleCol, 0).headers.length, 1);
 });

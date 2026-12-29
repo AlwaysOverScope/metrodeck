@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  filterDeliverableOutboxEntries,
   filterDismissedQueueItems,
   filterFreshSyncEvents,
+  hasActiveServerAmbiguousOutbox,
+  isOutboxEntryStranded,
   isTerminalApprovalStatus,
   mergeApprovalUpsert,
+  mergeLwwEntitiesWithTombstones,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
+  reconcileApprovalsSnapshot,
   reconcileApprovalsWithTerminalCache,
+  reconcileFederatedPeerAgents,
   shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
   shouldShowOutboxEntryInQueueTray,
@@ -50,6 +56,102 @@ test('reconcileApprovalsWithTerminalCache prevents stale refreshAll from resurre
   );
   assert.equal(afterExpiry[0].status, 'pending');
   assert.equal(cache.has('apr_1'), false);
+});
+
+test('reconcileApprovalsSnapshot retains pending questions across stale/incomplete polls and clears immediately once terminal', () => {
+  const terminalCache = new Map<string, { item: { id: string; status: string }; at: number }>();
+  const pendingSeenAt = new Map<string, number>();
+
+  // 1. Question prompt arrives live over SSE (`approval.created`)
+  let list = mergeApprovalUpsert(
+    [],
+    { id: 'apr_q_1', status: 'pending' },
+    terminalCache,
+    10_000,
+    pendingSeenAt
+  );
+  assert.equal(list.length, 1);
+  assert.equal(pendingSeenAt.get('apr_q_1'), 10_000);
+
+  // 2. An in-flight refreshAll or stale peer SWR poll returns without `apr_q_1` while an action runs ->
+  //    question prompt MUST remain visible (no disappear/reappear blink!)
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_other', status: 'approved' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 11_000,
+  });
+  assert.equal(
+    list.find((a) => a.id === 'apr_q_1')?.status,
+    'pending',
+    'SSE-delivered pending question must survive stale poll omission'
+  );
+
+  // 3. Subsequent poll sees `apr_q_1` as pending (refreshes sighting timestamp)
+  list = reconcileApprovalsSnapshot({
+    incoming: [
+      { id: 'apr_q_1', status: 'pending' },
+      { id: 'apr_other', status: 'approved' },
+    ],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 25_000,
+  });
+  assert.equal(pendingSeenAt.get('apr_q_1'), 25_000);
+
+  // 4. Peer transiently times out for 20s -> still retained within 90s grace window
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_other', status: 'approved' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 45_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'pending');
+
+  // 5. Server reports `apr_q_1` as answered (`approved`) -> immediately transitions to terminal
+  list = reconcileApprovalsSnapshot({
+    incoming: [
+      { id: 'apr_q_1', status: 'approved' },
+      { id: 'apr_other', status: 'approved' },
+    ],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 46_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'approved');
+  assert.equal(pendingSeenAt.has('apr_q_1'), false);
+
+  // 6. A stale pending poll right after answering must NEVER resurrect it
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_q_1', status: 'pending' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 47_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'approved');
+
+  // 7. A genuinely vanished pending item expires cleanly after the 90s absence grace window
+  const ghostList = mergeApprovalUpsert(
+    [],
+    { id: 'apr_ghost', status: 'pending' },
+    terminalCache,
+    100_000,
+    pendingSeenAt
+  );
+  const afterGrace = reconcileApprovalsSnapshot({
+    incoming: [],
+    existing: ghostList,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 200_000,
+  });
+  assert.equal(afterGrace.length, 0);
+  assert.equal(pendingSeenAt.has('apr_ghost'), false);
 });
 
 test('isTerminalApprovalStatus recognizes all terminal states and keeps pending non-terminal', () => {
@@ -205,5 +307,201 @@ test('shouldShowOutboxEntryInQueueTray avoids strobe flicker during mobile synci
       nowMs: now,
     }),
     true
+  );
+});
+
+test('single-home outbox flushes across LAN <-> Tailscale failover for the same logical machine', () => {
+  const knownInfras = [
+    {
+      id: 'homelab',
+      mode: 'control_plane',
+      endpoint: 'http://192.168.77.95:8420',
+      endpoints: [
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 10 },
+        { kind: 'tailscale', url: 'http://100.86.10.5:8420', priority: 20 },
+      ],
+      metadata: {
+        daemon_endpoints: 'http://192.168.77.95:8420,http://100.86.10.5:8420',
+      },
+    },
+    {
+      id: 'macbook-peer',
+      mode: 'host_node',
+      endpoint: 'http://100.86.10.99:8420',
+    },
+  ];
+
+  const lanPrompt = {
+    command: { command_id: 'cmd-lan' },
+    status: 'queued' as const,
+    serverOrigin: 'http://192.168.77.95:8420',
+  };
+  const otherMachinePrompt = {
+    command: { command_id: 'cmd-mac' },
+    status: 'ambiguous_retry' as const,
+    serverOrigin: 'http://100.86.10.99:8420',
+  };
+
+  // After LAN -> Tailscale failover on the SAME homelab, lanPrompt is deliverable (not stranded)!
+  assert.equal(isOutboxEntryStranded(lanPrompt, 'http://100.86.10.5:8420', knownInfras), false);
+  // Prompt from a genuinely different machine stays stranded
+  assert.equal(isOutboxEntryStranded(otherMachinePrompt, 'http://100.86.10.5:8420', knownInfras), true);
+
+  const deliverable = filterDeliverableOutboxEntries(
+    [lanPrompt, otherMachinePrompt],
+    'http://100.86.10.5:8420',
+    knownInfras
+  );
+  assert.deepEqual(
+    deliverable.map((e) => e.command.command_id),
+    ['cmd-lan']
+  );
+  assert.equal(
+    hasActiveServerAmbiguousOutbox([lanPrompt, otherMachinePrompt], 'http://100.86.10.5:8420', knownInfras),
+    false
+  );
+});
+
+test('reconcileFederatedPeerAgents retains offline/wake peer sessions without resurrecting shutdowns', () => {
+  const existing = [
+    { entity_id: 'local-1', infra_id: null, project_id: 'p1' },
+    { entity_id: 'peer-homelab-1', infra_id: 'homelab', project_id: 'p1' },
+    { entity_id: 'peer-homelab-shut', infra_id: 'homelab', project_id: 'p1' },
+    { entity_id: 'peer-homelab-delproj', infra_id: 'homelab', project_id: 'p-deleted' },
+    { entity_id: 'peer-healthy-old', infra_id: 'macbook', project_id: 'p1' },
+  ];
+  const incoming = [{ entity_id: 'local-1', infra_id: null, project_id: 'p1' }];
+  const managedInfras = [
+    { id: 'homelab', health: 'offline' },
+    { id: 'macbook', health: 'healthy' },
+  ];
+
+  const reconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras,
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: false,
+  });
+
+  // Retains offline peer's non-shutdown session, drops shutdown/deleted-project & healthy-peer omissions
+  assert.deepEqual(
+    reconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1']
+  );
+
+  // Within 15s foreground wake grace window, even a peer marked healthy retains omitted sessions
+  // until it returns its fresh list
+  const wakeReconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras,
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: true,
+  });
+  assert.deepEqual(
+    wakeReconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1', 'peer-healthy-old']
+  );
+
+  // While a remote peer is updating/restarting (any active update phase, not only 'updating'),
+  // retain its sessions even if its stored health still says 'healthy'
+  for (const phase of ['updating', 'downloading', 'installing', 'restarting']) {
+    const updatingReconciled = reconcileFederatedPeerAgents({
+      incoming,
+      existing,
+      managedInfras: [
+        { id: 'homelab', health: 'healthy', metadata: { update_state: phase } },
+        { id: 'macbook', health: 'healthy' },
+      ],
+      explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+      explicitlyDeletedProjectIds: new Set(['p-deleted']),
+      inWakeGraceWindow: false,
+      inBootGraceWindow: false,
+    });
+    assert.deepEqual(
+      updatingReconciled.map((a) => a.entity_id),
+      ['local-1', 'peer-homelab-1'],
+      `expected sessions retained during update_state=${phase}`
+    );
+  }
+
+  // Within the initial boot grace window, retain cached peer sessions while cold peer discovery runs
+  const bootReconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [
+      { id: 'homelab', health: 'healthy' },
+      { id: 'macbook', health: 'healthy' },
+    ],
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: false,
+    inBootGraceWindow: true,
+  });
+  assert.deepEqual(
+    bootReconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1', 'peer-healthy-old']
+  );
+});
+
+test('mergeLwwEntitiesWithTombstones merges multi-device projects/tasks and honors deletions', () => {
+  const local = [
+    { id: 'p-local', name: 'Local Boot', updated_at: '2026-05-01T10:00:00Z' },
+    { id: 'p-shared', name: 'Older Local', updated_at: '2026-05-01T09:00:00Z' },
+    { id: 'p-deleted', name: 'Stale Deleted', updated_at: '2026-05-01T08:00:00Z' },
+  ];
+  const remote = [
+    { id: 'p-other-device', name: 'From MacBook', updated_at: '2026-05-01T10:05:00Z' },
+    { id: 'p-shared', name: 'Newer Remote', updated_at: '2026-05-01T11:00:00Z' },
+    { id: 'p-deleted', name: 'Old Copy', updated_at: '2026-05-01T08:30:00Z' },
+  ];
+  const tombstones = {
+    'p-deleted': '2026-05-01T09:00:00Z',
+  };
+
+  const merged = mergeLwwEntitiesWithTombstones(local, remote, tombstones);
+  assert.deepEqual(
+    merged.map((p) => [p.id, p.name]),
+    [
+      ['p-local', 'Local Boot'],
+      ['p-shared', 'Newer Remote'],
+      ['p-other-device', 'From MacBook'],
+    ]
+  );
+});
+
+test('shouldShowOutboxEntryInQueueTray keeps tray-owned prompts pinned during syncing retries', () => {
+  const now = 10_000;
+  // A prompt queued while offline has no localPendingPrompts bubble (`hasLocalPendingBubble: false`).
+  // When reconnect flips syncState from `reconnecting` -> `syncing`, it MUST stay calmly in the
+  // Queue Tray instead of disappearing and teleporting into the chat feed as an orphan.
+  assert.equal(
+    shouldShowOutboxEntryInQueueTray({
+      status: 'in_flight',
+      attempts: 1,
+      queuedAtMs: now - 200,
+      isDisconnected: false,
+      isSyncing: true,
+      nowMs: now,
+      hasLocalPendingBubble: false,
+    }),
+    true
+  );
+  // Conversely, a brand-new online prompt owned by `localPendingPrompts` (`hasLocalPendingBubble: true`)
+  // still stays out of the Queue Tray during a fast online send.
+  assert.equal(
+    shouldShowOutboxEntryInQueueTray({
+      status: 'in_flight',
+      attempts: 1,
+      queuedAtMs: now - 200,
+      isDisconnected: false,
+      isSyncing: true,
+      nowMs: now,
+      hasLocalPendingBubble: true,
+    }),
+    false
   );
 });

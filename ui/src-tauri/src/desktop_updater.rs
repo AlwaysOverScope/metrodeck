@@ -571,7 +571,7 @@ fn verify_staged_installer_signature(path: &Path) -> Result<(), String> {
             .unwrap_or(false);
         if running_in_app_bundle {
             let status = Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
+                .args(["--verify", "--deep", "--strict", "--"])
                 .arg(path)
                 .status()
                 .map_err(|e| format!("Failed running macOS codesign verification: {e}"))?;
@@ -581,6 +581,26 @@ fn verify_staged_installer_signature(path: &Path) -> Result<(), String> {
                     "macOS codesign verification failed for {}; refusing to open unverified installer",
                     path.display()
                 ));
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let info = Command::new("/usr/bin/codesign")
+                    .args(["-dv", "--verbose=2", "--"])
+                    .arg(path)
+                    .output()
+                    .map_err(|e| format!("Failed inspecting macOS codesign authority: {e}"))?;
+                let stderr = String::from_utf8_lossy(&info.stderr);
+                let has_dev_id = info.status.success()
+                    && stderr
+                        .lines()
+                        .any(|line| line.trim().starts_with("Authority=Developer ID Application:"));
+                if !has_dev_id {
+                    let _ = fs::remove_file(path);
+                    return Err(format!(
+                        "macOS installer {} is not signed with an Apple Developer ID Application certificate; refusing to open unverified installer",
+                        path.display()
+                    ));
+                }
             }
         }
         return Ok(());
@@ -943,9 +963,15 @@ pub async fn apply_desktop_app_update(
                     let _ = fs::remove_file(&staged);
                     return Err(format!("Failed replacing AppImage atomically: {e}"));
                 }
-                Command::new(&appimage_path)
-                    .spawn()
-                    .map_err(|e| format!("Replaced AppImage but failed to relaunch: {e}"))?;
+                // Stop the old app-owned daemon synchronously before launching the updated
+                // AppImage and skip exit-time shutdown so the exiting process cannot kill
+                // the incoming AppImage's freshly started daemon.
+                crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
+                crate::daemon_supervisor::shutdown_owned_daemon_before_relaunch();
+                if let Err(e) = Command::new(&appimage_path).spawn() {
+                    crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(false);
+                    return Err(format!("Replaced AppImage but failed to relaunch: {e}"));
+                }
                 schedule_clean_exit(app);
                 return Ok(DesktopAppApplyResult {
                     ok: true,
@@ -986,8 +1012,18 @@ pub async fn apply_desktop_app_update(
             if let Some(dir_arg) = custom_windows_install_dir_arg() {
                 cmd.arg(dir_arg);
             }
-            cmd.spawn()
-                .map_err(|e| format!("Failed launching verified installer {}: {e}", final_path.display()))?;
+            // Stop the old app-owned daemon synchronously before launching the silent
+            // installer (`--launch`) and skip exit-time shutdown so exiting cannot kill
+            // the incoming app's freshly started daemon.
+            crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
+            crate::daemon_supervisor::shutdown_owned_daemon_before_relaunch();
+            if let Err(e) = cmd.spawn() {
+                crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(false);
+                return Err(format!(
+                    "Failed launching verified installer {}: {e}",
+                    final_path.display()
+                ));
+            }
             schedule_clean_exit(app);
             Ok(DesktopAppApplyResult {
                 ok: true,
@@ -1031,7 +1067,8 @@ pub async fn apply_desktop_app_update(
                 }
                 Err(reason) => reason,
             };
-            Command::new("open")
+            Command::new("/usr/bin/open")
+                .arg("--")
                 .arg(&final_path)
                 .spawn()
                 .map_err(|e| format!("Verified v{ver} DMG at {}, but failed to open it: {e}", final_path.display()))?;
@@ -1050,7 +1087,12 @@ pub async fn apply_desktop_app_update(
 
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
-            let _ = Command::new("xdg-open").arg(&staging_dir).spawn();
+            let xdg_open = if Path::new("/usr/bin/xdg-open").is_file() {
+                Path::new("/usr/bin/xdg-open")
+            } else {
+                Path::new("xdg-open")
+            };
+            let _ = Command::new(xdg_open).arg("--").arg(&staging_dir).spawn();
             let _ = app;
             Ok(DesktopAppApplyResult {
                 ok: true,

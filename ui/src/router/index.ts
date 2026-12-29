@@ -9,6 +9,7 @@ const SpecFlowView = () => import('@/views/SpecFlowView.vue');
 const MissionControlView = () => import('@/views/MissionControlView.vue');
 const SetupWizardView = () => import('@/views/SetupWizardView.vue');
 const InfraMonitorView = () => import('@/views/InfraMonitorView.vue');
+const ComputeJobsView = () => import('@/views/ComputeJobsView.vue');
 const ProjectsView = () => import('@/views/ProjectsView.vue');
 const ProjectInfoView = () => import('@/views/ProjectInfoView.vue');
 const ApprovalsView = () => import('@/views/ApprovalsView.vue');
@@ -115,6 +116,13 @@ export const router = createRouter({
       name: 'infra',
       component: InfraMonitorView,
       meta: { title: 'Machines', area: 'config' },
+    },
+    {
+      path: '/infra/jobs',
+      alias: ['/machines/jobs', '/stations/jobs'],
+      name: 'infra-jobs',
+      component: ComputeJobsView,
+      meta: { title: 'Jobs Queue', area: 'config' },
     },
     {
       path: '/config/agents',

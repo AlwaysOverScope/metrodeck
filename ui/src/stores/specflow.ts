@@ -8,15 +8,24 @@ import { ApiHttpError } from '@/services/api';
 import { durableStorage, type NotesOutboxEntry } from '@/services/storage';
 import {
   mergeCanvasBoardJson,
+  mergePresentationDeckJson,
   mergeSpecFlowStateConflict,
   threeWayMergeText,
 } from '@/utils/notesReconcile';
+import {
+  createDefaultDeck,
+  isDeckPath,
+  serializePresentationDeck,
+  type PresentationMode,
+} from '@/utils/presentationDeck';
 import {
   ancestorFolderPaths,
   isInvalidFolderDropTarget,
   remapMovedEntryPath,
   remapMovedRecordKeys,
 } from '@/utils/folderTree';
+import { remapSavedCanvasViewport } from '@/utils/canvasViewport';
+import { remapNoteTreeOrderOnMove } from '@/utils/noteTreeOrder';
 import type {
   AgentRuntime,
   AgentSessionSpec,
@@ -198,6 +207,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       const merged = mergeCanvasBoardJson(base, ours, theirs);
       return { content: merged.merged, hadConflicts: false };
     }
+    if (isDeckPath(path)) {
+      const merged = mergePresentationDeckJson(base, ours, theirs);
+      return { content: merged.merged, hadConflicts: false };
+    }
     const merged = threeWayMergeText(base, ours, theirs);
     return { content: merged.merged, hadConflicts: merged.hasConflict };
   }
@@ -224,10 +237,17 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     return Boolean(path && path.toLowerCase().endsWith('.board.json'));
   }
 
+  function noteKindForPath(path: string | null | undefined): 'note' | 'board' | 'deck' {
+    if (isBoardPath(path)) return 'board';
+    if (isDeckPath(path)) return 'deck';
+    return 'note';
+  }
+
   function displayNameForPath(path: string): string {
     const base = path.split('/').pop() || path;
     return base
       .replace(/\.board\.json$/i, '')
+      .replace(/\.deck\.json$/i, '')
       .replace(/\.context$/i, '')
       .replace(/\.md$/i, '');
   }
@@ -436,13 +456,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   });
 
   const activeDiffEntries = computed<SpecDiffEntry[]>(() => {
-    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return [];
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value) || isDeckPath(activeSpecPath.value)) return [];
     const meta = getSpecMeta(activeSpecPath.value);
     return computeSpecDiff(meta.last_explored_content || '', activeContent.value);
   });
 
   const activeChecklistGroups = computed<SpecChecklistGroup[]>(() => {
-    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return [];
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value) || isDeckPath(activeSpecPath.value)) return [];
     return extractChecklistGroups(activeContent.value);
   });
 
@@ -782,7 +802,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
             void durableStorage.saveCachedNoteEntry({
               projectId: entry.projectId || 'global',
               relPath: entry.relPath,
-              kind: isBoardPath(entry.relPath) ? 'board' : 'note',
+              kind: noteKindForPath(entry.relPath),
               content: entry.content,
               versionCount: ver,
             });
@@ -809,7 +829,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
               void durableStorage.saveCachedNoteEntry({
                 projectId: entry.projectId || 'global',
                 relPath: entry.relPath,
-                kind: isBoardPath(entry.relPath) ? 'board' : 'note',
+                kind: noteKindForPath(entry.relPath),
                 content: merged.content,
                 versionCount: ver,
               });
@@ -842,8 +862,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  let projectLoadSeq = 0;
+
   async function loadProject(pid?: string | null) {
     const targetPid = pid !== undefined ? pid : projectId.value;
+    const seq = ++projectLoadSeq;
     loadingTree.value = true;
     lastError.value = null;
     try {
@@ -853,11 +876,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
         await drainNotesOutbox().catch(() => {});
       }
+      if (seq !== projectLoadSeq || targetPid !== projectId.value) return;
 
       const [treeRes, sfRes] = await Promise.allSettled([
         app.notesList(targetPid),
         app.getSpecFlowState(targetPid),
       ]);
+      if (seq !== projectLoadSeq || targetPid !== projectId.value) return;
 
       let treeLoadedFromServer = false;
       if (treeRes.status === 'fulfilled') {
@@ -922,12 +947,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       const availablePaths = availableFiles.map((f) => f.rel_path);
       const picked = pickActiveNotePath({
         currentPath: activeSpecPath.value,
-        rememberedPath: projectId.value
-          ? settings.lastNoteByProject[projectId.value]
-          : null,
+        rememberedPath: settings.getRememberedProjectNote(targetPid),
         availablePaths,
         treeLoadedFromServer,
       });
+
+      if (seq !== projectLoadSeq || targetPid !== projectId.value) return;
 
       if (picked !== activeSpecPath.value) {
         if (picked) {
@@ -1156,6 +1181,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         app.notesReadFile(relPath, pid),
         loadContextForSpec(relPath, silent),
       ]);
+      if (projectId.value !== pid) return;
       // Optimistic concurrency guard: never let an in-flight read roll versionCountByPath backwards
       // or overwrite edits/writes that started while this GET was in flight.
       const seqUnchanged = getDocMutationSeq(relPath) === startSeq;
@@ -1182,7 +1208,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         void durableStorage.saveCachedNoteEntry({
           projectId: pid || 'global',
           relPath,
-          kind: isBoardPath(relPath) ? 'board' : 'note',
+          kind: noteKindForPath(relPath),
           content: nextContent,
           versionCount: fileRes.version_count ?? 0,
         });
@@ -1241,7 +1267,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     if (path) {
       bumpDocMutationSeq(path);
       const base = historyStacks.value[path] ?? createHistoryStack(activeContent.value);
-      const coalesceMs = isBoardPath(path) || opts?.discrete ? 0 : 800;
+      const coalesceMs = isBoardPath(path) || isDeckPath(path) || opts?.discrete ? 0 : 800;
       historyStacks.value[path] = recordHistoryEdit(base, next, { coalesceMs });
     }
     activeContent.value = next;
@@ -1255,7 +1281,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const sent = activeContent.value;
     const baseVersion = versionCountByPath.value[path];
     const baseContent = baseContentByPath.value[path] ?? '';
-    const noteKind = isBoardPath(path) ? 'board' : 'note';
+    const noteKind = noteKindForPath(path);
     bumpDocMutationSeq(path);
     void durableStorage.saveCachedNoteEntry({
       projectId: pid || 'global',
@@ -1649,23 +1675,40 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   async function createSpecFile(
     rawName: string,
-    opts?: { folder?: string | null; isBoard?: boolean; initialContent?: string }
+    opts?: {
+      folder?: string | null;
+      isBoard?: boolean;
+      isDeck?: boolean;
+      deckMode?: PresentationMode;
+      initialContent?: string;
+    }
   ): Promise<string | null> {
     const cleaned = rawName
       .trim()
       .replace(/\.board\.json$/i, '')
+      .replace(/\.deck\.json$/i, '')
       .replace(/\.md$/i, '')
       .replace(/[\\:*?"<>|]/g, '-')
       .trim();
-    const base = cleaned || (opts?.isBoard ? `Canvas-${Date.now()}` : `Spec-${Date.now()}`);
-    const ext = opts?.isBoard ? '.board.json' : '.md';
+    const base =
+      cleaned ||
+      (opts?.isBoard
+        ? `Canvas-${Date.now()}`
+        : opts?.isDeck
+          ? `Presentation-${Date.now()}`
+          : `Spec-${Date.now()}`);
+    const ext = opts?.isBoard ? '.board.json' : opts?.isDeck ? '.deck.json' : '.md';
     const folderPrefix = opts?.folder ? `${opts.folder.replace(/^\/+|\/+$/g, '')}/` : '';
     const relPath = `${folderPrefix}${base}${ext}`;
     const content =
       opts?.initialContent ??
       (opts?.isBoard
         ? JSON.stringify({ version: 1, viewport: { x: 24, y: 24, zoom: 1 }, nodes: [], connectors: [], strokes: [] }, null, 2)
-        : `# ${base}\n\n`);
+        : opts?.isDeck
+          ? serializePresentationDeck(
+              createDefaultDeck({ title: base, mode: opts?.deckMode ?? 'slides' })
+            )
+          : `# ${base}\n\n`);
 
     const created = await app.notesWriteFile(relPath, content, projectId.value);
     if (typeof created?.version_count === 'number') {
@@ -1700,11 +1743,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     notesTree.value = tree.entries ?? [];
   }
 
-  async function moveSpecToFolder(fromPath: string, toFolder: string) {
+  async function moveSpecToFolder(fromPath: string, toFolder: string): Promise<string | null> {
     const existing = notesTree.value.find((e) => e.rel_path === fromPath);
     const isFolder = existing?.kind === 'folder';
     if (isInvalidFolderDropTarget(fromPath, isFolder ? 'folder' : 'file', toFolder)) {
-      return;
+      return null;
     }
     const res = await app.notesMoveEntry(fromPath, toFolder, projectId.value);
     const nextPath =
@@ -1732,6 +1775,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeContentLoadedPath.value = nextActive;
         }
       }
+      remapSavedCanvasViewport(projectId.value, fromPath, nextPath, isFolder);
+      remapNoteTreeOrderOnMove(projectId.value, fromPath, nextPath, isFolder);
+      settings.remapRememberedProjectNote(projectId.value, fromPath, nextPath, isFolder);
     }
     for (const anc of ancestorFolderPaths(nextPath)) {
       collapsedFolders.value[anc] = false;
@@ -1746,6 +1792,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       isFolder ? 'Moved folder' : 'Moved spec',
       `${isFolder ? fromPath.split('/').pop() || fromPath : displayNameForPath(fromPath)} → ${toFolder || 'Root'}`
     );
+    return nextPath;
   }
 
   async function deleteSpecEntry(relPath: string) {
@@ -1804,7 +1851,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const existing = notesTree.value.find((e) => e.rel_path === fromPath);
     if (!existing || existing.kind === 'folder') return null;
     const isBoard = isBoardPath(fromPath);
-    const ext = isBoard ? '.board.json' : '.md';
+    const isDeck = isDeckPath(fromPath);
+    const ext = isBoard ? '.board.json' : isDeck ? '.deck.json' : '.md';
     const slashIdx = fromPath.lastIndexOf('/');
     const folder = slashIdx >= 0 ? fromPath.slice(0, slashIdx) : '';
     const fileName = slashIdx >= 0 ? fromPath.slice(slashIdx + 1) : fromPath;
@@ -1831,7 +1879,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     ensureSpecMeta(candidate);
     scheduleSaveState();
     await openSpec(candidate);
-    app.addToast('success', isBoard ? 'Duplicated canvas board' : 'Duplicated spec', displayNameForPath(candidate));
+    app.addToast(
+      'success',
+      isBoard ? 'Duplicated canvas board' : isDeck ? 'Duplicated presentation' : 'Duplicated spec',
+      displayNameForPath(candidate)
+    );
     return candidate;
   }
 
@@ -1852,12 +1904,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   async function refreshNotesTree() {
-    const tree = await app.notesList(projectId.value);
+    const pid = projectId.value;
+    const tree = await app.notesList(pid);
+    if (projectId.value !== pid) return;
     notesTree.value = tree.entries ?? [];
   }
 
   function toggleCheckboxLine(lineIndex: number) {
-    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return;
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value) || isDeckPath(activeSpecPath.value)) return;
     const next = toggleMarkdownCheckbox(activeContent.value, lineIndex);
     updateActiveContent(next, { discrete: true });
   }
@@ -2094,7 +2148,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       agent: spawnedAgent,
       reason:
         eligible.length === 0
-          ? `Cold start — spawned "${agentDisplayName(spawnedAgent)}" (${runtime} · ${settings.useAcpMode ? 'ACP' : 'Tmux'})`
+          ? `Cold start — spawned "${agentDisplayName(spawnedAgent)}" (${runtime} · ${settings.useAcpMode ? 'ACP' : 'Terminal'})`
           : `Spawned fresh worker "${agentDisplayName(spawnedAgent)}"`,
       spawned: true,
     };
@@ -2433,7 +2487,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     scheduleSaveState();
   }
 
+  const inFlightTranscriptRefreshes = new Set<string>();
+  const lastSeenTranscriptVersion = new Map<string, number>();
+  let backgroundSyncActive = false;
+  let diskPollSseSkipCounter = 0;
+
   async function refreshAgentTranscript(agentId: string) {
+    if (inFlightTranscriptRefreshes.has(agentId)) return;
     const startQueueSeq = app.getQueueMutationSeq(agentId);
     if (isDaemonOfflineNow()) {
       const pre = app.prefetchedTranscripts[agentId] ?? (await durableStorage.loadTranscriptSnapshot(agentId));
@@ -2449,6 +2509,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       }
       return;
     }
+    inFlightTranscriptRefreshes.add(agentId);
     try {
       const res = await app.getAgentTranscript(agentId, { limit: 60 });
       transcriptsByAgent.value[agentId] = res;
@@ -2477,6 +2538,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           };
         }
       }
+    } finally {
+      inFlightTranscriptRefreshes.delete(agentId);
     }
   }
 
@@ -2536,6 +2599,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (detail.from_path && detail.to_path && activeSpecPath.value === detail.from_path) {
           activeSpecPath.value = detail.to_path;
           activeContentLoadedPath.value = detail.to_path;
+          remapSavedCanvasViewport(projectId.value, detail.from_path, detail.to_path, false);
+          remapNoteTreeOrderOnMove(projectId.value, detail.from_path, detail.to_path, false);
+          settings.remapRememberedProjectNote(projectId.value, detail.from_path, detail.to_path, false);
         }
         const stillExists = Boolean(
           activeSpecPath.value &&
@@ -2608,6 +2674,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     versionCountByPath.value = {};
     baseContentByPath.value = {};
     transcriptsByAgent.value = {};
+    lastSeenTranscriptVersion.clear();
     quickAskHistory.value = [];
     lastRouteBySpec.value = {};
     pendingOutboxCount.value = 0;
@@ -2624,11 +2691,33 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   function startBackgroundSync() {
     bindGlobalEvents();
+    backgroundSyncActive = true;
+    diskPollSseSkipCounter = 0;
+    // Catch up any linked agent whose transcript bumped while SpecFlowView was inactive
+    const spec = activeSpecPath.value;
+    if (spec && !isDaemonOfflineNow()) {
+      const versions = app.transcriptVersions;
+      for (const ag of getLinkedAgentsForSpec(spec)) {
+        const v = versions[ag.entity_id] ?? 0;
+        if (v > 0 && lastSeenTranscriptVersion.get(ag.entity_id) !== v) {
+          lastSeenTranscriptVersion.set(ag.entity_id, v);
+          void refreshAgentTranscript(ag.entity_id);
+        }
+      }
+    }
     if (diskPollTimer) return;
     diskPollTimer = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (isOfflineNow()) return;
       if (!activeSpecPath.value) return;
+      // Live SSE already pushes `ae-notes-updated` and `ae-specflow-updated`; widen the fallback
+      // disk safety-net poll from 5s to ~45s while SSE is healthy.
+      if (app.syncState === 'live_sse' && app.syncTransportMode === 'sse') {
+        diskPollSseSkipCounter = (diskPollSseSkipCounter + 1) % 9;
+        if (diskPollSseSkipCounter !== 0) return;
+      } else {
+        diskPollSseSkipCounter = 0;
+      }
       try {
         await refreshStateFromServerIfIdle(projectId.value, false);
         if (!contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight() && activeSpecPath.value) {
@@ -2655,7 +2744,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
               void durableStorage.saveCachedNoteEntry({
                 projectId: projectId.value || 'global',
                 relPath: curPath,
-                kind: isBoardPath(curPath) ? 'board' : 'note',
+                kind: noteKindForPath(curPath),
                 content: file.content,
                 versionCount: file.version_count ?? 0,
               });
@@ -2684,6 +2773,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   function stopBackgroundSync() {
+    backgroundSyncActive = false;
     if (diskPollTimer) {
       clearInterval(diskPollTimer);
       diskPollTimer = null;
@@ -2692,15 +2782,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   bindGlobalEvents();
 
-  // Watch SSE transcript version bumps to refresh transcripts live
+  // Watch SSE transcript version bumps to refresh ONLY linked agents whose version actually
+  // changed, and only while SpecFlowView is active & visible.
   watch(
     () => app.transcriptVersions,
     (versions) => {
+      if (!backgroundSyncActive) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       const spec = activeSpecPath.value;
       if (!spec) return;
       const linked = getLinkedAgentsForSpec(spec);
       for (const ag of linked) {
-        if (versions[ag.entity_id]) {
+        const nextVer = versions[ag.entity_id] ?? 0;
+        if (nextVer > 0 && lastSeenTranscriptVersion.get(ag.entity_id) !== nextVer) {
+          lastSeenTranscriptVersion.set(ag.entity_id, nextVer);
           void refreshAgentTranscript(ag.entity_id);
         }
       }
@@ -2714,6 +2809,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     (nextPid, prevPid) => {
       if (nextPid !== prevPid) {
         activeSpecPath.value = null;
+        activeContentLoadedPath.value = null;
+        activeContent.value = '';
+        notesTree.value = [];
         historyStacks.value = {};
         versionHistoryByPath.value = {};
         versionCountByPath.value = {};
@@ -2765,6 +2863,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     activeDiffEntries,
     activeChecklistGroups,
     isBoardPath,
+    isDeckPath,
     isContextPath,
     contextPathForSpec,
     hasContextForSpec,

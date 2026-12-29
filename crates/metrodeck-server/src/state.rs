@@ -182,8 +182,9 @@ pub struct AppState {
     /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
     /// Persistent daemon HMAC-SHA256 signing key for per-session MCP tokens (survives restarts
-    /// so long-lived detached tmux/ACP agent sessions keep valid MCP tokens across upgrades).
-    pub mcp_signing_key: Arc<[u8; 32]>,
+    /// so long-lived detached tmux/ACP agent sessions keep valid MCP tokens across upgrades,
+    /// while supporting live atomic rotation if a token is ever exposed).
+    pub mcp_signing_key: Arc<std::sync::RwLock<[u8; 32]>>,
     /// Provider-agnostic cloud sync vault & in-memory notes/SpecFlow cache (zero daemon disk notes in cloud mode).
     pub cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
     /// Optional WebSocket realtime collaboration hub (presence, live prompt drafts, live note overlay).
@@ -197,6 +198,10 @@ pub struct AppState {
     /// streaks for agents missing from `store`: two states sharing one global would have every
     /// pass wipe the other's agents, and the supervisor would never reach its settle threshold.
     pub queue_idle_streaks: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Per-daemon cached effective OIDC audiences keyed by `store.system_settings_version()`.
+    /// Eliminates synchronous SQLite locks and disk vault reads on `GET /health` and every
+    /// authenticated request in `daemon_auth_middleware`.
+    pub oidc_audiences_cache: Arc<std::sync::RwLock<Option<(u64, Vec<String>)>>>,
 }
 
 fn generate_random_32_bytes() -> [u8; 32] {
@@ -211,13 +216,7 @@ fn generate_random_32_bytes() -> [u8; 32] {
     key
 }
 
-/// Load the daemon's persisted 32-byte MCP HMAC signing key from `credentials_dir/.mcp_signing_key`,
-/// or generate and atomically persist a new `0600` key on first boot.
-/// Persisting this key ensures detached tmux/ACP agent sessions that survive a daemon restart or
-/// update do not get rejected with `"invalid or tampered MCP session token"`.
-fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<[u8; 32]> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-
+fn mcp_signing_key_path(credentials_dir: &std::path::Path) -> PathBuf {
     let abs_dir = if credentials_dir.is_absolute() {
         credentials_dir.to_path_buf()
     } else {
@@ -225,7 +224,17 @@ fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<[u8;
             .map(|cwd| cwd.join(credentials_dir))
             .unwrap_or_else(|_| credentials_dir.to_path_buf())
     };
-    let key_path = abs_dir.join(".mcp_signing_key");
+    abs_dir.join(".mcp_signing_key")
+}
+
+/// Load the daemon's persisted 32-byte MCP HMAC signing key from `credentials_dir/.mcp_signing_key`,
+/// or generate and atomically persist a new `0600` key on first boot.
+/// Persisting this key ensures detached tmux/ACP agent sessions that survive a daemon restart or
+/// update do not get rejected with `"invalid or tampered MCP session token"`.
+fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<std::sync::RwLock<[u8; 32]>> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let key_path = mcp_signing_key_path(credentials_dir);
     if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
         if meta.file_type().is_file() {
             if let Ok(raw) = std::fs::read_to_string(&key_path) {
@@ -233,7 +242,7 @@ fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<[u8;
                     if bytes.len() == 32 {
                         let mut key = [0u8; 32];
                         key.copy_from_slice(&bytes);
-                        return Arc::new(key);
+                        return Arc::new(std::sync::RwLock::new(key));
                     }
                 }
             }
@@ -243,7 +252,33 @@ fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<[u8;
     let key = generate_random_32_bytes();
     let encoded = URL_SAFE_NO_PAD.encode(key);
     let _ = crate::net_security::write_secret_file_atomic(&key_path, encoded.as_bytes());
-    Arc::new(key)
+    Arc::new(std::sync::RwLock::new(key))
+}
+
+impl AppState {
+    pub fn mcp_signing_key_bytes(&self) -> [u8; 32] {
+        *self
+            .mcp_signing_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Atomically rotate the daemon's MCP HMAC signing key on disk (`0600`) and in memory,
+    /// immediately invalidating every previously minted MCP session token.
+    pub fn rotate_mcp_signing_key(&self) -> Result<(), String> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let next_key = generate_random_32_bytes();
+        let encoded = URL_SAFE_NO_PAD.encode(next_key);
+        let key_path = mcp_signing_key_path(&self.config.credentials_dir);
+        crate::net_security::write_secret_file_atomic(&key_path, encoded.as_bytes())
+            .map_err(|e| format!("failed to persist rotated MCP signing key: {e}"))?;
+        let mut guard = self
+            .mcp_signing_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = next_key;
+        Ok(())
+    }
 }
 
 impl AppState {
@@ -307,6 +342,7 @@ impl AppState {
         let app = Self {
             instance_id: format!("mdt-{}", uuid::Uuid::now_v7()),
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
             config,
             store,
             hosts,
@@ -342,7 +378,7 @@ struct GitBuiltinToolDelegate {
     acp: Arc<crate::acp::AcpManager>,
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
-    mcp_signing_key: Arc<[u8; 32]>,
+    mcp_signing_key: Arc<std::sync::RwLock<[u8; 32]>>,
     cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
     collab: Arc<crate::collab::CollabHub>,
     peer_listener: Arc<crate::peer_listener::PeerListenerManager>,
@@ -385,6 +421,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         queue_idle_streaks: Arc::new(std::sync::Mutex::new(
                             std::collections::HashMap::new(),
                         )),
+                        oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
                         config: self.config.clone(),
                         store: self.store.clone(),
                         hosts: self.hosts.clone(),
@@ -444,6 +481,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             instance_id: crate::peer_federation::daemon_instance_id().to_string(),
             // Short-lived and never swept by the queue supervisor, so an empty map.
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
             config: self.config.clone(),
             store: self.store.clone(),
             hosts: self.hosts.clone(),

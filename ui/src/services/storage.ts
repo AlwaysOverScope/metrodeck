@@ -31,7 +31,7 @@ export interface PersistedNoteEntry {
   serverScope: string;
   projectId: string;
   relPath: string;
-  kind: 'note' | 'board' | 'context' | 'tree' | 'specflow';
+  kind: 'note' | 'board' | 'deck' | 'context' | 'tree' | 'specflow';
   content: string;
   versionCount?: number;
   baseVersion?: number;
@@ -45,7 +45,7 @@ export interface NotesOutboxEntry {
   serverScope: string;
   projectId: string | null;
   relPath: string;
-  kind: 'note' | 'board' | 'context' | 'specflow_state';
+  kind: 'note' | 'board' | 'deck' | 'context' | 'specflow_state';
   content: string;
   baseVersion?: number | null;
   baseContent?: string;
@@ -82,6 +82,8 @@ export interface WorkspaceOfflineSnapshot {
   hosts?: unknown[];
   localInfra?: unknown;
   integrations?: unknown[];
+  agentQueues?: Record<string, unknown[]>;
+  vmTerminals?: unknown[];
 }
 
 export interface PersistedTranscriptSnapshot {
@@ -415,19 +417,24 @@ class DurableStorage {
             event: JSON.parse(JSON.stringify(ev)),
           });
         }
-        // Keep each server's cached events independently bounded to 250 so switching between
-        // a high-seq homelab and a low-seq local daemon never prunes the new server's events!
+        // Keep each server's cached events independently bounded to 250 without reading/sorting
+        // the entire store on every flush when already at or under the cap.
         const idx = store.index('by_server');
-        const rowsReq = idx.getAll(IDBKeyRange.only(scope));
-        rowsReq.onsuccess = () => {
-          const rows = (rowsReq.result as Array<{ key: string; seq: number }>) ?? [];
-          if (rows.length > 250) {
-            rows.sort((a, b) => a.seq - b.seq);
-            const excess = rows.length - 250;
-            for (let i = 0; i < excess; i++) {
-              store.delete(rows[i].key);
+        const range = IDBKeyRange.only(scope);
+        const countReq = idx.count(range);
+        countReq.onsuccess = () => {
+          if ((countReq.result ?? 0) <= 250) return;
+          const rowsReq = idx.getAll(range);
+          rowsReq.onsuccess = () => {
+            const rows = (rowsReq.result as Array<{ key: string; seq: number }>) ?? [];
+            if (rows.length > 250) {
+              rows.sort((a, b) => a.seq - b.seq);
+              const excess = rows.length - 250;
+              for (let i = 0; i < excess; i++) {
+                store.delete(rows[i].key);
+              }
             }
-          }
+          };
         };
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
@@ -818,9 +825,7 @@ class DurableStorage {
     const incoming: PersistedTranscriptSnapshot = trimTranscriptSnapshotForPersistence(
       {
         source: snap.source,
-        messages: Array.isArray(snap.messages)
-          ? (JSON.parse(JSON.stringify(snap.messages)) as unknown[])
-          : [],
+        messages: Array.isArray(snap.messages) ? snap.messages : [],
         fingerprint: snap.fingerprint,
         updatedAt: now,
         totalCount: snap.totalCount,
@@ -859,7 +864,12 @@ class DurableStorage {
             incoming,
             MAX_TRANSCRIPT_MESSAGES
           );
-          store.put({ key: snapKey, value: merged });
+          try {
+            store.put({ key: snapKey, value: merged });
+          } catch {
+            // Fallback for callers that passed a Vue reactive Proxy (which IndexedDB cannot clone directly).
+            store.put({ key: snapKey, value: JSON.parse(JSON.stringify(merged)) });
+          }
         };
 
         const idxReq = store.get(indexKey);

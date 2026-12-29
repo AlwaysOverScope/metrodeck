@@ -10,13 +10,25 @@ import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
 import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AePresentationDeck from '@/components/AePresentationDeck.vue';
 import {
   exportBoardJsonToPdf,
   exportBoardJsonToPng,
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
+import { buildCanvasViewportKey } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
+import {
+  parsePresentationDeck,
+  type PresentationMode,
+} from '@/utils/presentationDeck';
+import {
+  exportPresentationToHtml,
+  exportPresentationToPdf,
+  exportPresentationToPptx,
+  type DeckExportResult,
+} from '@/utils/presentationExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
@@ -71,6 +83,8 @@ const fullscreenMenuOpen = ref(false);
 const overflowOpen = ref(false);
 const ownerMenuOpen = ref(false);
 const ownerMenuWrapEl = ref<HTMLElement | null>(null);
+const exportMenuOpen = ref(false);
+const exportMenuWrapEl = ref<HTMLElement | null>(null);
 const isSpecFlowActive = ref(true);
 
 const activeSpecOwnerId = computed(() => sf.getSpecOwnerId(sf.activeSpecPath));
@@ -184,7 +198,7 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
     return;
   }
 
-  // Ctrl/Cmd+Enter sends past a running turn (composer text or newest queued prompt); plain Enter sends; Shift+Enter is a newline.
+  // Ctrl/Cmd+Enter sends past a running turn (composer text or first queued prompt); plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     if (isRecalling.value) return void saveQueueRecallEdit();
@@ -238,6 +252,8 @@ async function handleExportActiveMarkdownPdf() {
       : ((specEditorRef.value?.$el as HTMLElement | undefined) ?? null);
     const res = await exportMarkdownToPdf(content, {
       title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       editorContainerEl: editorEl,
     });
     app.notifyExportLanded('PDF', res, 'Note');
@@ -252,15 +268,63 @@ async function handleExportActiveMarkdownPdf() {
   }
 }
 
+const canvasSelectionCount = ref(0);
+const presentationDeckRef = ref<InstanceType<typeof AePresentationDeck> | null>(null);
+const activeBoardViewportKey = computed(() =>
+  buildCanvasViewportKey(sf.projectId, sf.activeSpecPath)
+);
+const activeBoardModelValue = computed(() =>
+  sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
+);
+const activeDeckModelValue = computed(() =>
+  sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
+);
+
+async function handleExportActiveBoardSelectedPdf() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPdf();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportActiveBoardSelectedPng() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPng();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 async function handleExportActiveBoardPdf() {
   overflowOpen.value = false;
+  exportMenuOpen.value = false;
   if (!activeSpecPath.value || !activeIsBoard.value) return;
   try {
     if (canvasBoardRef.value) {
       await canvasBoardRef.value.exportToPdf();
       return;
     }
-    const res = await exportBoardJsonToPdf(sf.activeContent, activeBreadcrumb.value.title);
+    const res = await exportBoardJsonToPdf(
+      sf.activeContent,
+      activeBreadcrumb.value.title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PDF', res);
   } catch (err) {
     app.addToast(
@@ -273,6 +337,20 @@ async function handleExportActiveBoardPdf() {
 
 async function handleExportEntryPdf(entry: NoteTreeEntry) {
   try {
+    if (sf.isDeckPath(entry.rel_path)) {
+      if (sf.activeSpecPath === entry.rel_path && presentationDeckRef.value) {
+        await presentationDeckRef.value.exportToPdf();
+        return;
+      }
+      const raw =
+        sf.activeSpecPath === entry.rel_path
+          ? sf.activeContent
+          : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+      const deck = parsePresentationDeck(raw, sf.displayNameForPath(entry.rel_path));
+      const res = await exportPresentationToPdf(deck);
+      app.notifyExportLanded('PDF', res, 'Presentation');
+      return;
+    }
     if (sf.isBoardPath(entry.rel_path)) {
       if (sf.activeSpecPath === entry.rel_path && canvasBoardRef.value) {
         await canvasBoardRef.value.exportToPdf();
@@ -282,7 +360,12 @@ async function handleExportEntryPdf(entry: NoteTreeEntry) {
         sf.activeSpecPath === entry.rel_path
           ? sf.activeContent
           : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
-      const res = await exportBoardJsonToPdf(raw, sf.displayNameForPath(entry.rel_path));
+      const res = await exportBoardJsonToPdf(
+        raw,
+        sf.displayNameForPath(entry.rel_path),
+        settings.resolvedExportThemeMode,
+        settings.exportThemePreset
+      );
       app.notifyExportLanded('PDF', res);
       return;
     }
@@ -296,6 +379,8 @@ async function handleExportEntryPdf(entry: NoteTreeEntry) {
         : null;
     const res = await exportMarkdownToPdf(raw, {
       title: sf.displayNameForPath(entry.rel_path),
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       editorContainerEl: editorEl,
     });
     app.notifyExportLanded('PDF', res, 'Note');
@@ -314,13 +399,19 @@ function handleBoardExportedPdf(payload: BoardPdfExportResult) {
 
 async function handleExportActiveBoardPng() {
   overflowOpen.value = false;
+  exportMenuOpen.value = false;
   if (!activeSpecPath.value || !activeIsBoard.value) return;
   try {
     if (canvasBoardRef.value) {
       await canvasBoardRef.value.exportToPng();
       return;
     }
-    const res = await exportBoardJsonToPng(sf.activeContent, activeBreadcrumb.value.title);
+    const res = await exportBoardJsonToPng(
+      sf.activeContent,
+      activeBreadcrumb.value.title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
@@ -342,7 +433,12 @@ async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
       sf.activeSpecPath === entry.rel_path
         ? sf.activeContent
         : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
-    const res = await exportBoardJsonToPng(raw, sf.displayNameForPath(entry.rel_path));
+    const res = await exportBoardJsonToPng(
+      raw,
+      sf.displayNameForPath(entry.rel_path),
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
@@ -355,6 +451,68 @@ async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
 
 function handleBoardExportedPng(payload: BoardPngExportResult) {
   app.notifyExportLanded('PNG', payload);
+}
+
+function handleDeckExported(payload: {
+  format: 'PPTX' | 'PDF' | 'HTML';
+  result: DeckExportResult;
+}) {
+  app.notifyExportLanded(payload.format, payload.result, 'Presentation');
+}
+
+async function handleExportActiveDeck(format: 'pptx' | 'pdf' | 'html') {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsDeck.value) return;
+  try {
+    if (presentationDeckRef.value) {
+      if (format === 'pptx') await presentationDeckRef.value.exportToPptx();
+      else if (format === 'pdf') await presentationDeckRef.value.exportToPdf();
+      else await presentationDeckRef.value.exportToHtml();
+      return;
+    }
+    const deck = parsePresentationDeck(sf.activeContent, activeBreadcrumb.value.title);
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else if (format === 'pdf') {
+      app.notifyExportLanded('PDF', await exportPresentationToPdf(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportDeckEntry(entry: NoteTreeEntry, format: 'pptx' | 'html') {
+  if (!sf.isDeckPath(entry.rel_path)) return;
+  try {
+    if (sf.activeSpecPath === entry.rel_path && presentationDeckRef.value) {
+      if (format === 'pptx') await presentationDeckRef.value.exportToPptx();
+      else await presentationDeckRef.value.exportToHtml();
+      return;
+    }
+    const raw =
+      sf.activeSpecPath === entry.rel_path
+        ? sf.activeContent
+        : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+    const deck = parsePresentationDeck(raw, sf.displayNameForPath(entry.rel_path));
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 }
 
 function handleInsertInlineCanvas() {
@@ -396,9 +554,10 @@ const quickAskOpen = ref(false);
 const quickAskQuery = ref('');
 
 const createModal = ref<{
-  kind: 'note' | 'board' | 'folder' | 'comment';
+  kind: 'note' | 'board' | 'deck' | 'folder' | 'comment';
   folder: string | null;
   value: string;
+  deckMode?: PresentationMode;
 } | null>(null);
 
 const moveModalOpen = ref(false);
@@ -423,6 +582,7 @@ const activeSpecPath = computed(() => sf.activeSpecPath);
 const activeContextPath = computed(() => sf.activeContextPath);
 const activeHasContext = computed(() => sf.hasContextForSpec(activeSpecPath.value));
 const activeIsBoard = computed(() => sf.isBoardPath(activeSpecPath.value));
+const activeIsDeck = computed(() => sf.isDeckPath(activeSpecPath.value));
 const historyTarget = computed<'doc' | 'context'>(() =>
   activeSubView.value === 'context' ? 'context' : 'doc'
 );
@@ -821,13 +981,16 @@ watch(activeSpecPath, () => {
   activeCommentId.value = null;
   overflowOpen.value = false;
   ownerMenuOpen.value = false;
+  exportMenuOpen.value = false;
 });
 
 function handleOwnerOutsidePointer(ev: MouseEvent) {
-  if (!ownerMenuOpen.value) return;
   const target = ev.target as Node | null;
-  if (ownerMenuWrapEl.value && target && !ownerMenuWrapEl.value.contains(target)) {
+  if (ownerMenuOpen.value && ownerMenuWrapEl.value && target && !ownerMenuWrapEl.value.contains(target)) {
     ownerMenuOpen.value = false;
+  }
+  if (exportMenuOpen.value && exportMenuWrapEl.value && target && !exportMenuWrapEl.value.contains(target)) {
+    exportMenuOpen.value = false;
   }
 }
 
@@ -931,6 +1094,7 @@ function handleKeydown(ev: KeyboardEvent) {
     else if (shipModal.value) shipModal.value = null;
     else if (newAgentModal.value) newAgentModal.value = null;
     else if (ownerMenuOpen.value) ownerMenuOpen.value = false;
+    else if (exportMenuOpen.value) exportMenuOpen.value = false;
     else if (overflowOpen.value) overflowOpen.value = false;
     else if (fullscreenCommentId.value) fullscreenCommentId.value = null;
     else if (activeDrawer.value) activeDrawer.value = null;
@@ -976,10 +1140,30 @@ onMounted(async () => {
   }
 });
 
+watch(
+  () => sf.projectId,
+  (nextPid, prevPid) => {
+    if (nextPid !== prevPid) {
+      activeSubView.value = 'doc';
+    }
+  }
+);
+
 onActivated(() => {
   isSpecFlowActive.value = true;
   sf.startBackgroundSync();
-  void sf.refreshNotesTree();
+  const remembered = settings.getRememberedProjectNote(sf.projectId);
+  if (sf.notesTree.length === 0 || !sf.activeSpecPath) {
+    void sf.loadProject();
+  } else if (
+    remembered &&
+    remembered !== sf.activeSpecPath &&
+    sf.notesTree.some((e) => e.kind === 'file' && e.rel_path === remembered)
+  ) {
+    void sf.openSpec(remembered);
+  } else {
+    void sf.refreshNotesTree();
+  }
   if (selectedAgent.value) {
     void sf.refreshAgentTranscript(selectedAgent.value.entity_id);
   }
@@ -1078,6 +1262,14 @@ async function handleCreateSubmit() {
     activeSubView.value = 'doc';
   } else if (m.kind === 'board') {
     await sf.createSpecFile(val, { folder: m.folder, isBoard: true });
+    sidebarMode.value = 'specs';
+    activeSubView.value = 'doc';
+  } else if (m.kind === 'deck') {
+    await sf.createSpecFile(val, {
+      folder: m.folder,
+      isDeck: true,
+      deckMode: m.deckMode ?? 'slides',
+    });
     sidebarMode.value = 'specs';
     activeSubView.value = 'doc';
   } else if (m.kind === 'folder') {
@@ -1385,6 +1577,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
   }
   const path = activeSpecPath.value;
   const isBoard = activeIsBoard.value;
+  const isDeck = activeIsDeck.value;
   const items: ContextMenuItem[] = [
     {
       id: 'sf-hdr-explore',
@@ -1402,7 +1595,14 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-context',
-      label: activeSubView.value === 'context' ? (isBoard ? 'Back to Canvas' : 'Back to Note') : 'Open Twin .context',
+      label:
+        activeSubView.value === 'context'
+          ? isBoard
+            ? 'Back to Canvas'
+            : isDeck
+              ? 'Back to Presentation'
+              : 'Back to Note'
+          : 'Open Twin .context',
       icon: 'split',
       action: () => {
         activeSubView.value = activeSubView.value === 'context' ? 'doc' : 'context';
@@ -1410,7 +1610,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-duplicate',
-      label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+      label: isBoard ? 'Duplicate Board' : isDeck ? 'Duplicate Presentation' : 'Duplicate Spec',
       icon: 'copy',
       separatorBefore: true,
       action: async () => {
@@ -1434,7 +1634,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
       action: () => copyTextWithToast(path, 'path', app.addToast),
     },
   ];
-  if (!isBoard || activeSubView.value === 'context') {
+  if ((!isBoard && !isDeck) || activeSubView.value === 'context') {
     items.push({
       id: 'sf-hdr-raw',
       label: rawSourceMode.value ? 'Switch to Live Editor' : 'View Raw Markdown',
@@ -1454,7 +1654,7 @@ function openTopbarContextMenu(ev: MouseEvent) {
     },
     {
       id: 'sf-hdr-delete',
-      label: isBoard ? 'Delete Board' : 'Delete Spec',
+      label: isBoard ? 'Delete Board' : isDeck ? 'Delete Presentation' : 'Delete Spec',
       icon: 'trash',
       danger: true,
       separatorBefore: true,
@@ -1486,6 +1686,14 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         icon: 'plus',
         action: () => {
           createModal.value = { kind: 'board', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-deck',
+        label: 'New Presentation',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'deck', folder: '', value: '', deckMode: 'slides' };
         },
       },
       {
@@ -1523,6 +1731,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @open-quick-ask="quickAskOpen = true"
         @open-new-note="(folder) => (createModal = { kind: 'note', folder: folder ?? '', value: '' })"
         @open-new-board="(folder) => (createModal = { kind: 'board', folder: folder ?? '', value: '' })"
+        @open-new-deck="(folder) => (createModal = { kind: 'deck', folder: folder ?? '', value: '', deckMode: 'slides' })"
         @open-new-folder="(folder) => (createModal = { kind: 'folder', folder: folder ?? '', value: '' })"
         @move-entry="openMoveEntryModal"
         @delete-entry="handleRequestDeleteEntry"
@@ -1531,6 +1740,8 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @history-entry="handleHistoryEntry"
         @export-pdf-entry="handleExportEntryPdf"
         @export-png-entry="handleExportBoardEntryPng"
+        @export-pptx-entry="(entry) => void handleExportDeckEntry(entry, 'pptx')"
+        @export-html-entry="(entry) => void handleExportDeckEntry(entry, 'html')"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -1843,7 +2054,10 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   :aria-expanded="ownerMenuOpen"
                   @click="
                     ownerMenuOpen = !ownerMenuOpen;
-                    if (ownerMenuOpen) overflowOpen = false;
+                    if (ownerMenuOpen) {
+                      overflowOpen = false;
+                      exportMenuOpen = false;
+                    }
                   "
                 >
                   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1973,15 +2187,206 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   +{{ activeSpecTask.unclaimed_user_delta.unclaimed_changes_count }}
                 </span>
                 <span
-                  v-else-if="!activeIsBoard && !activeSpecTask && sf.activeDiffEntries.length > 0"
+                  v-else-if="!activeIsBoard && !activeIsDeck && !activeSpecTask && sf.activeDiffEntries.length > 0"
                   class="sf-diff-pill"
                 >
                   {{ sf.activeDiffEntries.length }}
                 </span>
               </button>
 
+              <div
+                v-if="activeIsBoard && activeSubView !== 'context'"
+                ref="exportMenuWrapEl"
+                class="sf-menu-wrap"
+              >
+                <button
+                  type="button"
+                  class="sf-icon-square sf-export-pdf-btn"
+                  data-testid="sf-export-board-btn"
+                  title="Export diagram (PDF / PNG)"
+                  aria-label="Export diagram"
+                  aria-haspopup="menu"
+                  :aria-expanded="exportMenuOpen"
+                  @click.stop="
+                    exportMenuOpen = !exportMenuOpen;
+                    if (exportMenuOpen) {
+                      overflowOpen = false;
+                      ownerMenuOpen = false;
+                    }
+                  "
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                    <path
+                      d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <template v-if="canvasSelectionCount > 0">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-pdf-btn"
+                      @click="void handleExportActiveBoardSelectedPdf()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <path d="M8 5.2v5.4m0 0-2-2m2 2 2-2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PDF ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-png-btn"
+                      @click="void handleExportActiveBoardSelectedPng()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <circle cx="5.8" cy="6" r="1.05" stroke="currentColor" stroke-width="1.15" />
+                        <path d="M3.4 11.4 6.4 8.6l2 1.9 1.8-2 2.2 2.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PNG ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <div class="sf-pop-divider" role="separator" />
+                  </template>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="board-export-pdf-btn"
+                    @click="void handleExportActiveBoardPdf()"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <path
+                        d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                        stroke="currentColor"
+                        stroke-width="1.35"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                        stroke="currentColor"
+                        stroke-width="1.3"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span>Export as PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="board-export-png-btn"
+                    @click="void handleExportActiveBoardPng()"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <rect
+                        x="2.2"
+                        y="2.6"
+                        width="11.6"
+                        height="10.8"
+                        rx="1.6"
+                        stroke="currentColor"
+                        stroke-width="1.35"
+                      />
+                      <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+                      <path
+                        d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2"
+                        stroke="currentColor"
+                        stroke-width="1.25"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span>Export as PNG (2x)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                v-else-if="activeIsDeck && activeSubView !== 'context'"
+                ref="exportMenuWrapEl"
+                class="sf-menu-wrap"
+              >
+                <button
+                  type="button"
+                  class="sf-icon-square sf-export-pdf-btn"
+                  data-testid="sf-export-deck-btn"
+                  title="Export presentation (.pptx / PDF / HTML)"
+                  aria-label="Export presentation"
+                  aria-haspopup="menu"
+                  :aria-expanded="exportMenuOpen"
+                  @click.stop="
+                    exportMenuOpen = !exportMenuOpen;
+                    if (exportMenuOpen) {
+                      overflowOpen = false;
+                      ownerMenuOpen = false;
+                    }
+                  "
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                    <path
+                      d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-pptx-btn"
+                    @click="void handleExportActiveDeck('pptx')"
+                  >
+                    <span>Export PowerPoint (.pptx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-pdf-btn"
+                    @click="void handleExportActiveDeck('pdf')"
+                  >
+                    <span>Export as PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="sf-deck-export-html-btn"
+                    @click="void handleExportActiveDeck('html')"
+                  >
+                    <span>Export Standalone HTML</span>
+                  </button>
+                </div>
+              </div>
+
               <button
-                v-if="!activeIsBoard || activeSubView === 'context'"
+                v-else
                 type="button"
                 class="sf-icon-square sf-export-pdf-btn"
                 data-testid="sf-export-md-pdf-btn"
@@ -2012,13 +2417,19 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   type="button"
                   class="sf-icon-square"
                   aria-label="Spec actions"
-                  @click="overflowOpen = !overflowOpen"
+                  @click="
+                    overflowOpen = !overflowOpen;
+                    if (overflowOpen) {
+                      ownerMenuOpen = false;
+                      exportMenuOpen = false;
+                    }
+                  "
                 >
                   ···
                 </button>
                 <div v-if="overflowOpen" class="sf-pop-menu">
                   <button
-                    v-if="!activeIsBoard"
+                    v-if="!activeIsBoard && !activeIsDeck"
                     type="button"
                     class="sf-pop-item"
                     @click="
@@ -2071,7 +2482,34 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     Export Diagram as PNG
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-pptx"
+                    @click="void handleExportActiveDeck('pptx')"
+                  >
+                    Export Presentation as PowerPoint (.pptx)
+                  </button>
+                  <button
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-deck-pdf"
+                    @click="void handleExportActiveDeck('pdf')"
+                  >
+                    Export Presentation as PDF
+                  </button>
+                  <button
+                    v-if="activeIsDeck"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-deck-html"
+                    @click="void handleExportActiveDeck('html')"
+                  >
+                    Export Presentation as HTML
+                  </button>
+                  <button
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     data-testid="sf-overflow-export-md-pdf"
@@ -2081,7 +2519,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     Export as PDF
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="handleInsertInlineCanvas"
@@ -2089,7 +2527,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     + Insert Inline Canvas
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="handleInsertMermaidDiagram"
@@ -2097,7 +2535,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     + Insert Mermaid Diagram
                   </button>
                   <button
-                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    v-if="(!activeIsBoard && !activeIsDeck) || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="
@@ -2277,7 +2715,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     class="sf-strip-btn"
                     @click="activeSubView = 'doc'"
                   >
-                    Back to {{ activeIsBoard ? 'Canvas' : 'Spec' }}
+                    Back to {{ activeIsBoard ? 'Canvas' : activeIsDeck ? 'Presentation' : 'Spec' }}
                   </button>
                   <button
                     v-if="sf.activeContextContent.trim().length > 0"
@@ -2315,18 +2753,37 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
                 ref="canvasBoardRef"
-                :key="sf.activeSpecPath || 'empty'"
-                :model-value="sf.activeContent"
+                :key="activeBoardViewportKey || sf.activeSpecPath || 'empty'"
+                :viewport-key="activeBoardViewportKey"
+                :model-value="activeBoardModelValue"
                 :board-title="activeBreadcrumb.title"
+                :controlled-history="true"
+                :can-undo="sf.canUndoPath(activeSpecPath)"
+                :can-redo="sf.canRedoPath(activeSpecPath)"
+                @update:model-value="sf.updateActiveContent"
+                @selection-change="canvasSelectionCount = $event"
+                @undo="handleUndoActive"
+                @redo="handleRedoActive"
+                @dispatch-selection="handleCanvasDispatch"
+                @exported-pdf="handleBoardExportedPdf"
+                @exported-png="handleBoardExportedPng"
+              />
+            </div>
+
+            <div v-else-if="activeIsDeck" class="sf-canvas-wrap">
+              <AePresentationDeck
+                ref="presentationDeckRef"
+                :key="sf.activeSpecPath || 'empty-deck'"
+                :model-value="activeDeckModelValue"
+                :deck-title="activeBreadcrumb.title"
                 :controlled-history="true"
                 :can-undo="sf.canUndoPath(activeSpecPath)"
                 :can-redo="sf.canRedoPath(activeSpecPath)"
                 @update:model-value="sf.updateActiveContent"
                 @undo="handleUndoActive"
                 @redo="handleRedoActive"
+                @exported="handleDeckExported"
                 @dispatch-selection="handleCanvasDispatch"
-                @exported-pdf="handleBoardExportedPdf"
-                @exported-png="handleBoardExportedPng"
               />
             </div>
 
@@ -3037,12 +3494,39 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 ? 'New Spec Note'
                 : createModal.kind === 'board'
                   ? 'New Spatial Canvas Board'
-                  : createModal.kind === 'folder'
-                    ? 'New Folder'
-                    : 'New General Comment'
+                  : createModal.kind === 'deck'
+                    ? 'New Presentation'
+                    : createModal.kind === 'folder'
+                      ? 'New Folder'
+                      : 'New General Comment'
             }}
           </strong>
           <button type="button" class="sf-icon-square" @click="createModal = null">×</button>
+        </div>
+        <div v-if="createModal.kind === 'deck'" class="sf-field">
+          <span>Presentation Mode</span>
+          <div class="sf-deck-mode-picker">
+            <button
+              type="button"
+              class="sf-deck-mode-opt"
+              :class="{ 'is-active': (createModal.deckMode ?? 'slides') === 'slides' }"
+              data-testid="sf-deck-mode-slides"
+              @click="createModal.deckMode = 'slides'"
+            >
+              <strong>Slide Builder</strong>
+              <span>PowerPoint-style structured slides &amp; layouts</span>
+            </button>
+            <button
+              type="button"
+              class="sf-deck-mode-opt"
+              :class="{ 'is-active': createModal.deckMode === 'html' }"
+              data-testid="sf-deck-mode-html"
+              @click="createModal.deckMode = 'html'"
+            >
+              <strong>HTML-Driven</strong>
+              <span>Custom HTML / CSS / JS slides for rich agent visuals</span>
+            </button>
+          </div>
         </div>
         <label v-if="createModal.kind !== 'comment'" class="sf-field">
           <span>Parent Folder</span>
@@ -3066,7 +3550,9 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
               ? 'Ask the team a question about this spec…'
               : createModal.kind === 'folder'
                 ? 'Folder name or nested path (e.g. Mobile/Auth)'
-                : 'Title (e.g. Auth-Session-Refresh)'
+                : createModal.kind === 'deck'
+                  ? 'Deck title (e.g. Q3-Architecture-Review)'
+                  : 'Title (e.g. Auth-Session-Refresh)'
           "
         />
         <div class="sf-modal__foot">
@@ -3161,7 +3647,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <span>Transport</span>
             <select v-model="newAgentModal.transport" class="sf-select">
               <option value="acp">ACP</option>
-              <option value="tmux">Tmux</option>
+              <option value="tmux">Terminal (PTY)</option>
             </select>
           </label>
         </div>
@@ -3719,7 +4205,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 .sf-stage-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   display: flex;
   flex-direction: column;
 }
@@ -3727,6 +4213,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 .sf-canvas-wrap {
   flex: 1 1 auto;
   min-height: 0;
+  overflow: clip;
   display: flex;
 }
 
@@ -4391,6 +4878,43 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+
+.sf-deck-mode-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.sf-deck-mode-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  background: var(--ae-bg-base, #0b0d12);
+  color: var(--ae-text-secondary, #c7cee0);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.sf-deck-mode-opt strong {
+  font-size: 12.5px;
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-deck-mode-opt span {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ae-text-muted, #8e96aa);
+}
+
+.sf-deck-mode-opt.is-active {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, var(--ae-bg-base, #0b0d12));
 }
 
 .sf-input,

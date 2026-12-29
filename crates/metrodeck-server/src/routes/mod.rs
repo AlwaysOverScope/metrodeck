@@ -20,6 +20,14 @@ pub fn router(state: AppState) -> Router {
             get(crate::interop::api_system_environments),
         )
         .route(
+            "/api/v1/system/terminal/status",
+            get(crate::pty_migration::api_terminal_status),
+        )
+        .route(
+            "/api/v1/system/terminal/migrate",
+            post(crate::pty_migration::api_terminal_migrate),
+        )
+        .route(
             "/api/v1/internal/git-credential",
             post(crate::integrations::api_internal_git_credential),
         )
@@ -196,8 +204,18 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{id}/orchestrator/spawn-worker",
             post(api::project_orchestrator_spawn_worker),
         )
-        // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
-        .route("/mcp", post(crate::mcp::api_mcp_http))
+        // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge).
+        // Match the 80 MiB compute exec body limit so workspace archives up to 50 MiB (base64 ~67 MiB)
+        // never fail at Axum's 2 MiB default body cap.
+        .route(
+            "/mcp",
+            post(crate::mcp::api_mcp_http_with_headers)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/mcp/tokens/revoke",
+            post(crate::mcp::api_revoke_mcp_tokens),
+        )
         // Rotating Device-Bound Mobile/Client Sessions (24h access + 30d single-use rotating refresh)
         .route(
             "/api/v1/auth/device-session",
@@ -299,6 +317,78 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/agents/{id}/shutdown", post(api::shutdown_agent))
         .route("/api/v1/agents/{id}/fork", post(api::fork_agent))
+        .route(
+            "/api/v1/agents/{id}/capsules",
+            post(crate::capsules::api_create_agent_capsule),
+        )
+        .route(
+            "/api/v1/agents/{id}/transfer",
+            post(crate::capsules::api_transfer_agent),
+        )
+        // Transferable Agent Capsules (SQLite + Portable .mdk-agent + External DB/Cloud Sync)
+        .route(
+            "/api/v1/capsules",
+            get(crate::capsules::api_list_capsules),
+        )
+        .route(
+            "/api/v1/capsules/config",
+            get(crate::capsules::api_get_capsule_config)
+                .put(crate::capsules::api_put_capsule_config),
+        )
+        .route(
+            "/api/v1/capsules/sync",
+            post(crate::capsules::api_sync_capsules),
+        )
+        .route(
+            "/api/v1/capsules/import",
+            post(crate::capsules::api_import_capsule)
+                .layer(DefaultBodyLimit::max(180 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/capsules/{capsule_id}",
+            get(crate::capsules::api_get_capsule)
+                .delete(crate::capsules::api_delete_capsule),
+        )
+        .route(
+            "/api/v1/capsules/{capsule_id}/export",
+            get(crate::capsules::api_export_capsule),
+        )
+        .route(
+            "/api/v1/capsules/{capsule_id}/restore",
+            post(crate::capsules::api_restore_capsule),
+        )
+        .route(
+            "/api/v1/capsules/{capsule_id}/replicate",
+            post(crate::capsules::api_replicate_capsule),
+        )
+        // Long-Lived Subagent Pool (Capsule-backed specialist catalog with warm/dormant residency)
+        .route(
+            "/api/v1/subagent-pool",
+            get(crate::subagent_pool::api_list_subagent_pool)
+                .post(crate::subagent_pool::api_register_subagent_pool),
+        )
+        .route(
+            "/api/v1/subagent-pool/{pool_id}",
+            get(crate::subagent_pool::api_get_subagent_pool_member)
+                .patch(crate::subagent_pool::api_update_subagent_pool_member)
+                .delete(crate::subagent_pool::api_delete_subagent_pool_member),
+        )
+        .route(
+            "/api/v1/subagent-pool/{pool_id}/dispatch",
+            post(crate::subagent_pool::api_dispatch_subagent_pool),
+        )
+        .route(
+            "/api/v1/subagent-pool/{pool_id}/notes",
+            post(crate::subagent_pool::api_save_subagent_pool_notes),
+        )
+        .route(
+            "/api/v1/subagent-pool/{pool_id}/hibernate",
+            post(crate::subagent_pool::api_hibernate_subagent_pool),
+        )
+        .route(
+            "/api/v1/subagent-pool/{pool_id}/clear-scratch",
+            post(crate::subagent_pool::api_clear_subagent_pool_scratch),
+        )
         .route("/api/v1/agents/{id}/interrupt", post(api::interrupt_agent))
         .route("/api/v1/agents/{id}/prompt", post(api::prompt_agent))
         .route("/api/v1/agents/{id}/queue", get(api::list_agent_queue))
@@ -357,6 +447,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::recovery::api_tmux_recover_one),
         )
         .route(
+            "/api/v1/agents/{id}/mcp/reconnect",
+            post(crate::recovery::api_reconnect_agent_mcp),
+        )
+        .route(
             "/api/v1/agents/{id}/tmux/capture",
             get(crate::tmux::api_tmux_capture),
         )
@@ -407,15 +501,29 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/compute/jobs",
-            get(crate::compute::api_list_compute_jobs).post(crate::compute::api_start_compute_job),
+            get(crate::compute::api_list_compute_jobs)
+                .post(crate::compute::api_start_compute_job)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
         )
         .route(
             "/api/v1/compute/jobs/{id}",
             get(crate::compute::api_get_compute_job).delete(crate::compute::api_cancel_compute_job),
         )
         .route(
+            "/api/v1/compute/caches",
+            get(crate::compute::api_list_compute_caches),
+        )
+        .route(
+            "/api/v1/compute/caches/clear",
+            post(crate::compute::api_clear_compute_caches),
+        )
+        .route(
             "/api/v1/compute/audit",
             get(crate::compute::api_compute_audit),
+        )
+        .route(
+            "/api/v1/compute/container-engine",
+            post(crate::compute::api_manage_container_engine),
         )
         .route(
             "/api/v1/local-infra/compute-policy",
@@ -519,11 +627,32 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/infra/v1/compute/exec",
-            post(crate::compute::infra_v1_compute_exec),
+            post(crate::compute::infra_v1_compute_exec)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
+        .route(
+            "/infra/v1/compute/policy",
+            put(crate::compute::infra_v1_compute_update_policy),
+        )
+        .route(
+            "/infra/v1/compute/caches",
+            get(crate::compute::infra_v1_compute_caches),
+        )
+        .route(
+            "/infra/v1/compute/caches/clear",
+            post(crate::compute::infra_v1_compute_clear_caches),
         )
         .route(
             "/infra/v1/compute/kill-switch",
             post(crate::compute::infra_v1_compute_kill_switch),
+        )
+        .route(
+            "/infra/v1/compute/grants/revoke",
+            post(crate::compute::infra_v1_compute_revoke_grant),
+        )
+        .route(
+            "/infra/v1/compute/container-engine",
+            post(crate::compute::infra_v1_compute_container_engine),
         )
         // Pluggable Secret-Free Portable Storage & Private GitHub Sync
         .route(
@@ -806,6 +935,10 @@ pub fn router(state: AppState) -> Router {
             get(api::list_permissions).post(api::upsert_permission),
         )
         .route("/api/v1/permissions/{id}", delete(api::delete_permission))
+        .route(
+            "/api/v1/permissions/{id}/extend",
+            post(api::extend_permission),
+        )
         .route(
             "/api/v1/tool-permissions",
             get(api::list_tool_permissions).post(api::create_tool_permission),

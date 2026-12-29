@@ -146,6 +146,8 @@ fn save_account_vault_bundle(
     .map_err(|e| e.to_string())?;
     crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
         .map_err(|e| format!("write account vault: {e}"))?;
+    // Explicit user sign-in / vault save clears any transient refresh failure cooldown.
+    clear_google_refresh_failure_cooldown();
     Ok(())
 }
 
@@ -674,6 +676,61 @@ pub fn has_linked_google_account(state: &AppState) -> bool {
         .any(|a| a.provider == SyncIdentityProvider::Google)
 }
 
+const GOOGLE_REFRESH_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn google_refresh_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn google_refresh_failure_cooldown() -> &'static Mutex<Option<std::time::Instant>> {
+    static COOLDOWN: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_google_refresh_failure_cooldown() {
+    if let Ok(mut guard) = google_refresh_failure_cooldown().lock() {
+        *guard = None;
+    }
+}
+
+fn record_google_refresh_failure() {
+    if let Ok(mut guard) = google_refresh_failure_cooldown().lock() {
+        *guard = Some(std::time::Instant::now());
+    }
+}
+
+fn google_refresh_in_failure_cooldown() -> bool {
+    google_refresh_failure_cooldown()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|at| at.elapsed() < GOOGLE_REFRESH_FAILURE_COOLDOWN)
+}
+
+fn build_google_refresh_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(
+            crate::net_security::SsrfBlockingResolver::remote(),
+        ))
+        .build()
+        .map_err(|e| format!("google refresh http client build failed: {e}"))
+}
+
+fn vault_token_age_secs(val: &Value) -> Option<i64> {
+    val.get("saved_at")
+        .and_then(|s| s.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|saved_at| {
+            Utc::now()
+                .signed_duration_since(saved_at.with_timezone(&Utc))
+                .num_seconds()
+        })
+}
+
 /// Returns a fresh Google Drive `access_token`, automatically refreshing via the vaulted
 /// `refresh_token` if the token is older than 50 minutes or `force_refresh` is true!
 pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool) -> Option<String> {
@@ -690,11 +747,45 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
 
     // 2. Linked Google Setup Account Vault bundle (with automatic refresh_token renewal!)
     let profile = get_or_init_profile(state);
-    for acct in &profile.linked_accounts {
-        if acct.provider != SyncIdentityProvider::Google {
-            continue;
+    let google_account_ids: Vec<String> = profile
+        .linked_accounts
+        .iter()
+        .filter(|a| a.provider == SyncIdentityProvider::Google)
+        .map(|a| a.id.clone())
+        .collect();
+    if google_account_ids.is_empty() {
+        return None;
+    }
+
+    // Fast path without acquiring the network single-flight gate when a fresh vault token exists.
+    if !force_refresh {
+        for acct_id in &google_account_ids {
+            let vault_path = account_vault_path(state, acct_id);
+            let Ok(raw) = std::fs::read_to_string(&vault_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let existing_access = val
+                .get("access_token")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let (_has_refresh, token_is_stale, token_is_expired) = vault_token_expiry_state(&val);
+            if !token_is_stale && !token_is_expired && existing_access.is_some() {
+                return existing_access;
+            }
         }
-        let vault_path = account_vault_path(state, &acct.id);
+    }
+
+    // Process-wide single-flight gate: prevents concurrent requests from stampeding Google/broker
+    // refresh endpoints when an OAuth token approaches expiry or returns 401.
+    let _gate = google_refresh_gate().lock().await;
+
+    for acct_id in &google_account_ids {
+        let vault_path = account_vault_path(state, acct_id);
         let Ok(raw) = std::fs::read_to_string(&vault_path) else {
             continue;
         };
@@ -716,120 +807,142 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
             .map(String::from);
 
         let (_has_refresh, token_is_stale, token_is_expired) = vault_token_expiry_state(&val);
+        // Double-check under single-flight gate: if another task just refreshed this token
+        // within the last 5 seconds, reuse it immediately even for a forced refresh.
+        if !token_is_stale && !token_is_expired && existing_access.is_some() {
+            if !force_refresh || vault_token_age_secs(&val).is_some_and(|age| age < 5) {
+                return existing_access;
+            }
+        }
+
         let is_stale = force_refresh || token_is_stale || token_is_expired;
 
         if is_stale {
             if let Some(ref_tok) = refresh_token.as_deref() {
-                if let Ok(client) = crate::net_security::build_remote_http_client(
-                    std::time::Duration::from_secs(12),
-                ) {
-                    let refresh_resp = if let Some(cid) =
-                        resolve_provider_client_id(state, SyncIdentityProvider::Google, None)
-                    {
-                        let csec = resolve_provider_client_secret(
-                            state,
-                            SyncIdentityProvider::Google,
-                            None,
-                        );
-                        let mut form: Vec<(&str, String)> = vec![
-                            ("grant_type", "refresh_token".into()),
-                            ("refresh_token", ref_tok.to_string()),
-                            ("client_id", cid),
-                        ];
-                        if let Some(sec) = csec {
-                            form.push(("client_secret", sec));
-                        }
-                        client
-                            .post("https://oauth2.googleapis.com/token")
-                            .header("Accept", "application/json")
-                            .form(&form)
-                            .send()
-                            .await
-                            .ok()
-                    } else if let Some(broker) = resolve_auth_broker_url(state) {
-                        if validate_oauth_endpoint_url("auth_broker_url", &broker, false).is_ok() {
+                if !google_refresh_in_failure_cooldown() {
+                    let mut transient_failure = true;
+                    if let Ok(client) = build_google_refresh_http_client() {
+                        let refresh_resp = if let Some(cid) =
+                            resolve_provider_client_id(state, SyncIdentityProvider::Google, None)
+                        {
+                            let csec = resolve_provider_client_secret(
+                                state,
+                                SyncIdentityProvider::Google,
+                                None,
+                            );
+                            let mut form: Vec<(&str, String)> = vec![
+                                ("grant_type", "refresh_token".into()),
+                                ("refresh_token", ref_tok.to_string()),
+                                ("client_id", cid),
+                            ];
+                            if let Some(sec) = csec {
+                                form.push(("client_secret", sec));
+                            }
                             client
-                                .post(format!("{broker}/v1/oauth/google/refresh"))
-                                .json(&json!({ "refresh_token": ref_tok }))
+                                .post("https://oauth2.googleapis.com/token")
+                                .header("Accept", "application/json")
+                                .form(&form)
                                 .send()
                                 .await
                                 .ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Some(resp) = refresh_resp {
-                        let status = resp.status();
-                        if status.is_success() {
-                            if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
-                                resp,
-                                256 * 1024,
-                            )
-                            .await
+                        } else if let Some(broker) = resolve_auth_broker_url(state) {
+                            if validate_oauth_endpoint_url("auth_broker_url", &broker, false).is_ok()
                             {
-                                if let Ok(tok_val) = serde_json::from_slice::<Value>(&bytes) {
-                                    if let Some(new_access) = tok_val
-                                        .get("access_token")
-                                        .and_then(|s| s.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        if let Some(obj) = val.as_object_mut() {
-                                            obj.insert("access_token".into(), json!(new_access));
-                                            obj.insert(
-                                                "saved_at".into(),
-                                                json!(Utc::now().to_rfc3339()),
-                                            );
-                                            if let Some(exp) =
-                                                tok_val.get("expires_in").and_then(|n| n.as_u64())
-                                            {
-                                                obj.insert("expires_in".into(), json!(exp));
+                                client
+                                    .post(format!("{broker}/v1/oauth/google/refresh"))
+                                    .json(&json!({ "refresh_token": ref_tok }))
+                                    .send()
+                                    .await
+                                    .ok()
+                            } else {
+                                transient_failure = false;
+                                None
+                            }
+                        } else {
+                            transient_failure = false;
+                            None
+                        };
+
+                        if let Some(resp) = refresh_resp {
+                            let status = resp.status();
+                            if status.is_success() {
+                                if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
+                                    resp,
+                                    256 * 1024,
+                                )
+                                .await
+                                {
+                                    if let Ok(tok_val) = serde_json::from_slice::<Value>(&bytes) {
+                                        if let Some(new_access) = tok_val
+                                            .get("access_token")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            if let Some(obj) = val.as_object_mut() {
+                                                obj.insert("access_token".into(), json!(new_access));
+                                                obj.insert(
+                                                    "saved_at".into(),
+                                                    json!(Utc::now().to_rfc3339()),
+                                                );
+                                                if let Some(exp) = tok_val
+                                                    .get("expires_in")
+                                                    .and_then(|n| n.as_u64())
+                                                {
+                                                    obj.insert("expires_in".into(), json!(exp));
+                                                }
+                                                if let Some(id_t) = tok_val
+                                                    .get("id_token")
+                                                    .and_then(|s| s.as_str())
+                                                {
+                                                    obj.insert("id_token".into(), json!(id_t));
+                                                }
+                                                if let Some(new_ref) = tok_val
+                                                    .get("refresh_token")
+                                                    .and_then(|s| s.as_str())
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    obj.insert(
+                                                        "refresh_token".into(),
+                                                        json!(new_ref),
+                                                    );
+                                                }
                                             }
-                                            if let Some(id_t) =
-                                                tok_val.get("id_token").and_then(|s| s.as_str())
-                                            {
-                                                obj.insert("id_token".into(), json!(id_t));
+                                            if let Ok(updated) = serde_json::to_string_pretty(&val) {
+                                                let _ =
+                                                    crate::net_security::write_secret_file_atomic(
+                                                        &vault_path,
+                                                        updated.as_bytes(),
+                                                    );
                                             }
-                                            if let Some(new_ref) = tok_val
-                                                .get("refresh_token")
-                                                .and_then(|s| s.as_str())
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                obj.insert("refresh_token".into(), json!(new_ref));
-                                            }
+                                            clear_google_refresh_failure_cooldown();
+                                            return Some(new_access.to_string());
                                         }
-                                        if let Ok(updated) = serde_json::to_string_pretty(&val) {
-                                            let _ = crate::net_security::write_secret_file_atomic(
-                                                &vault_path,
-                                                updated.as_bytes(),
-                                            );
-                                        }
-                                        return Some(new_access.to_string());
                                     }
                                 }
-                            }
-                        } else if status == reqwest::StatusCode::BAD_REQUEST
-                            || status == reqwest::StatusCode::UNAUTHORIZED
-                        {
-                            let err_bytes = crate::net_security::read_bounded_response_bytes(
-                                resp,
-                                64 * 1024,
-                            )
-                            .await
-                            .unwrap_or_default();
-                            let err_body = String::from_utf8_lossy(&err_bytes);
-                            if is_permanent_oauth_refresh_rejection(status, &err_body) {
-                                invalidate_google_drive_vault_token(
-                                    state,
-                                    "Google OAuth refresh token was revoked or expired",
-                                );
-                                return None;
+                            } else if status == reqwest::StatusCode::BAD_REQUEST
+                                || status == reqwest::StatusCode::UNAUTHORIZED
+                            {
+                                let err_bytes = crate::net_security::read_bounded_response_bytes(
+                                    resp,
+                                    64 * 1024,
+                                )
+                                .await
+                                .unwrap_or_default();
+                                let err_body = String::from_utf8_lossy(&err_bytes);
+                                if is_permanent_oauth_refresh_rejection(status, &err_body) {
+                                    invalidate_google_drive_vault_token(
+                                        state,
+                                        "Google OAuth refresh token was revoked or expired",
+                                    );
+                                    return None;
+                                }
                             }
                         }
+                    }
+                    if transient_failure {
+                        record_google_refresh_failure();
                     }
                 }
             } else if force_refresh || token_is_expired {
@@ -1031,7 +1144,7 @@ fn upsert_linked_account_on_profile(
     let acct_id = if let Some(idx) = existing_idx {
         profile.linked_accounts[idx].id.clone()
     } else {
-        format!("acct_{}_{}", req.provider.as_str(), &Uuid::now_v7().simple().to_string()[..10])
+        format!("acct_{}_{}", req.provider.as_str(), &crate::short_id::random_hex(10))
     };
 
     if let Some(tok) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1222,7 +1335,9 @@ pub(crate) fn collect_disk_notes_readonly(
                 walk(base, &path, out, meta_out);
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
-                let max_bytes = if low.ends_with(".board.json") || low.ends_with(".context") {
+                let max_bytes = if low.ends_with(".deck.json") {
+                    1024 * 1024
+                } else if low.ends_with(".board.json") || low.ends_with(".context") {
                     512 * 1024
                 } else if low.ends_with(".md") || low.ends_with(".txt") {
                     256 * 1024
@@ -2748,6 +2863,10 @@ pub(crate) fn detect_advertisable_collab_endpoints(state: &AppState) -> Vec<Stri
     urls
 }
 
+const MAX_CLOUD_MERGE_INFRAS: usize = 256;
+const MAX_CLOUD_MERGE_DEVICES: usize = 128;
+const MAX_CLOUD_MERGE_TOMBSTONES: usize = 2048;
+
 #[derive(Debug, Deserialize)]
 pub struct MergeCloudPeerBundleRequest {
     #[serde(default)]
@@ -2763,8 +2882,62 @@ pub struct MergeCloudPeerBundleRequest {
 /// storage (Google Drive, iCloud, OneDrive) into this local daemon's store.
 pub async fn api_merge_cloud_bundle(
     State(state): State<AppState>,
-    Json(req): Json<MergeCloudPeerBundleRequest>,
+    oidc: Option<axum::Extension<crate::auth::VerifiedOidcIdentity>>,
+    verified_op: Option<axum::Extension<crate::auth::VerifiedOperatorAuth>>,
+    Json(mut req): Json<MergeCloudPeerBundleRequest>,
 ) -> ApiResult<Value> {
+    // Security (FED-R8-C1): Enforce Owner/Admin authorization when daemon auth is enabled.
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+        if verified_op.is_none() {
+            return Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "verified authentication is required to merge cloud peer bundles",
+            ));
+        }
+        let collab_cfg = crate::collab::get_collab_config(&state);
+        let scope = crate::collab::resolve_daemon_collab_scope(&state, &collab_cfg);
+        let role = crate::collab::resolve_actor_role(
+            &state,
+            &scope,
+            oidc.as_ref().map(|e| &e.0),
+            verified_op.as_ref().map(|e| &e.0),
+        );
+        if !matches!(
+            role,
+            metrodeck_protocol::CollabRole::Owner | metrodeck_protocol::CollabRole::Admin
+        ) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "owner or admin role is required to merge cloud peer bundles",
+            ));
+        }
+    }
+
+    if req.managed_infras.len() > MAX_CLOUD_MERGE_INFRAS {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("managed_infras exceeds maximum batch size of {MAX_CLOUD_MERGE_INFRAS}"),
+        ));
+    }
+    if req.devices.len() > MAX_CLOUD_MERGE_DEVICES {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("devices exceeds maximum batch size of {MAX_CLOUD_MERGE_DEVICES}"),
+        ));
+    }
+    if req.tombstones.len() > MAX_CLOUD_MERGE_TOMBSTONES {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("tombstones exceeds maximum batch size of {MAX_CLOUD_MERGE_TOMBSTONES}"),
+        ));
+    }
+
+    // Validate & sanitize every device's collab_endpoints via validate_outbound_http_url.
+    for dev in &mut req.devices {
+        dev.collab_endpoints =
+            crate::storage_sync::sanitize_device_collab_endpoints(&dev.collab_endpoints);
+    }
+
     let (merged_infras, merged_devices) = crate::storage_sync::merge_cloud_peer_state(
         &state,
         req.managed_infras,
@@ -3502,6 +3675,105 @@ mod tests {
             bundle.notes.is_empty(),
             "completed legacy migration must prevent build_sync_bundle_async from re-reading disk"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_merge_cloud_bundle_enforces_owner_admin_role_caps_and_url_validation() {
+        let tmp = std::env::temp_dir().join(format!("ae-merge-auth-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let mut profile = get_or_init_profile(&state);
+        profile.primary_email = Some("owner@example.com".into());
+        save_profile(&state, &mut profile).unwrap();
+
+        // 1. Viewer OIDC caller is rejected with 403 FORBIDDEN
+        let viewer_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let op = crate::auth::VerifiedOperatorAuth { method: "oidc_jwt" };
+        let err = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(viewer_id)),
+            Some(axum::Extension(op.clone())),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![],
+                tombstones: Default::default(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 2. Owner caller exceeding tombstone cap is rejected with 400 BAD_REQUEST
+        let owner_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-owner".into(),
+            email: Some("owner@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let mut too_many_tombs = std::collections::BTreeMap::new();
+        for i in 0..=MAX_CLOUD_MERGE_TOMBSTONES {
+            too_many_tombs.insert(format!("item-{i}"), Utc::now());
+        }
+        let cap_err = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(owner_id.clone())),
+            Some(axum::Extension(op.clone())),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![],
+                tombstones: too_many_tombs,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cap_err.0, StatusCode::BAD_REQUEST);
+
+        // 3. Owner caller succeeds and invalid/metadata collab_endpoints are stripped
+        let ok = api_merge_cloud_bundle(
+            State(state.clone()),
+            Some(axum::Extension(owner_id)),
+            Some(axum::Extension(op)),
+            Json(MergeCloudPeerBundleRequest {
+                managed_infras: vec![],
+                devices: vec![SyncedDeviceRecord {
+                    client_id: "dev-test-1".into(),
+                    device_name: "Laptop".into(),
+                    platform: "desktop".into(),
+                    last_sync_at: Utc::now(),
+                    collab_endpoints: vec![
+                        "http://169.254.169.254:8420".into(),
+                        "javascript:alert(1)".into(),
+                        "http://100.86.10.5:8420".into(),
+                    ],
+                }],
+                tombstones: Default::default(),
+            }),
+        )
+        .await
+        .expect("owner merge should succeed");
+        assert_eq!(ok.0["ok"], true);
+        let updated = get_or_init_profile(&state);
+        let dev = updated
+            .devices
+            .iter()
+            .find(|d| d.client_id == "dev-test-1")
+            .unwrap();
+        assert_eq!(dev.collab_endpoints, vec!["http://100.86.10.5:8420"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

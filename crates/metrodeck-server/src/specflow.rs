@@ -36,8 +36,17 @@ const MAX_COMMENTS_PER_SPEC: usize = 500;
 const MAX_MESSAGES_PER_COMMENT: usize = 500;
 const MAX_PREV_CONTENT_BYTES: usize = 128 * 1024;
 const MAX_TASKS_PER_PROJECT: usize = 80;
+pub(crate) const MAX_QUEUED_TASKS_PER_PROJECT: usize = 32;
 const MAX_EVENTS_PER_TASK: usize = 120;
 const MAX_TASK_CONTENT_BYTES: usize = 128 * 1024;
+const MAX_DIFF_ITEMS_PER_TASK: usize = 200;
+pub(crate) const MAX_ASSIGNMENTS_PER_TASK: usize = 32;
+pub(crate) const MAX_PARTICIPANTS_PER_TASK: usize = 32;
+const MAX_TASK_STRING_BYTES: usize = 8 * 1024;
+const MAX_DIFF_ITEM_TEXT_BYTES: usize = 2 * 1024;
+const MAX_COMMENT_TEXT_BYTES: usize = 8 * 1024;
+const MAX_MEMORY_ITEM_BYTES: usize = 4 * 1024;
+const MAX_LINKED_AGENTS_PER_SPEC: usize = 64;
 
 pub(crate) fn specflow_project_lock(key: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -128,6 +137,7 @@ pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
         || low.ends_with(".txt")
         || low.ends_with(".context")
         || low.ends_with(".board.json")
+        || low.ends_with(".deck.json")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1081,6 +1091,11 @@ fn clamp_state_limits(sf: &mut SpecFlowState) {
         if mem.items.len() > MAX_MEMORY_ITEMS_PER_DOMAIN {
             mem.items.truncate(MAX_MEMORY_ITEMS_PER_DOMAIN);
         }
+        for item in &mut mem.items {
+            if item.len() > MAX_MEMORY_ITEM_BYTES {
+                *item = truncate_utf8_bytes(item, MAX_MEMORY_ITEM_BYTES);
+            }
+        }
     }
     if sf.specs.len() > MAX_SPECS {
         let excess = sf.specs.len() - MAX_SPECS;
@@ -1090,10 +1105,23 @@ fn clamp_state_limits(sf: &mut SpecFlowState) {
         }
     }
     for spec in sf.specs.values_mut() {
+        if spec.last_explored_content.len() > MAX_TASK_CONTENT_BYTES {
+            spec.last_explored_content =
+                truncate_utf8_bytes(&spec.last_explored_content, MAX_TASK_CONTENT_BYTES);
+        }
+        if spec.linked_agent_ids.len() > MAX_LINKED_AGENTS_PER_SPEC {
+            spec.linked_agent_ids.truncate(MAX_LINKED_AGENTS_PER_SPEC);
+        }
         if spec.auto_updates.len() > MAX_AUTO_UPDATES_PER_SPEC {
             spec.auto_updates.truncate(MAX_AUTO_UPDATES_PER_SPEC);
         }
         for au in &mut spec.auto_updates {
+            if au.summary.len() > MAX_TASK_STRING_BYTES {
+                au.summary = truncate_utf8_bytes(&au.summary, MAX_TASK_STRING_BYTES);
+            }
+            if au.detail.len() > MAX_TASK_STRING_BYTES {
+                au.detail = truncate_utf8_bytes(&au.detail, MAX_TASK_STRING_BYTES);
+            }
             if let Some(ref prev) = au.prev_content {
                 if prev.len() > MAX_PREV_CONTENT_BYTES {
                     au.prev_content = Some(truncate_utf8_bytes(prev, MAX_PREV_CONTENT_BYTES));
@@ -1108,6 +1136,11 @@ fn clamp_state_limits(sf: &mut SpecFlowState) {
                 let keep_from = comment.messages.len() - MAX_MESSAGES_PER_COMMENT;
                 comment.messages.drain(0..keep_from);
             }
+            for msg in &mut comment.messages {
+                if msg.text.len() > MAX_COMMENT_TEXT_BYTES {
+                    msg.text = truncate_utf8_bytes(&msg.text, MAX_COMMENT_TEXT_BYTES);
+                }
+            }
         }
     }
     for task in &mut sf.tasks {
@@ -1118,28 +1151,93 @@ fn clamp_state_limits(sf: &mut SpecFlowState) {
             task.claimed_content =
                 truncate_utf8_bytes(&task.claimed_content, MAX_TASK_CONTENT_BYTES);
         }
+        if task.diff_summary.len() > MAX_TASK_STRING_BYTES {
+            task.diff_summary = truncate_utf8_bytes(&task.diff_summary, MAX_TASK_STRING_BYTES);
+        }
+        if let Some(ref instr) = task.user_instruction {
+            if instr.len() > MAX_TASK_STRING_BYTES {
+                task.user_instruction = Some(truncate_utf8_bytes(instr, MAX_TASK_STRING_BYTES));
+            }
+        }
+        if let Some(ref cs) = task.completion_summary {
+            if cs.len() > MAX_TASK_STRING_BYTES {
+                task.completion_summary = Some(truncate_utf8_bytes(cs, MAX_TASK_STRING_BYTES));
+            }
+        }
+        if let Some(ref sr) = task.stalled_reason {
+            if sr.len() > MAX_TASK_STRING_BYTES {
+                task.stalled_reason = Some(truncate_utf8_bytes(sr, MAX_TASK_STRING_BYTES));
+            }
+        }
+        if task.diff_items.len() > MAX_DIFF_ITEMS_PER_TASK {
+            task.diff_items.truncate(MAX_DIFF_ITEMS_PER_TASK);
+        }
+        for item in &mut task.diff_items {
+            if item.text.len() > MAX_DIFF_ITEM_TEXT_BYTES {
+                item.text = truncate_utf8_bytes(&item.text, MAX_DIFF_ITEM_TEXT_BYTES);
+            }
+            if item.raw.len() > MAX_DIFF_ITEM_TEXT_BYTES {
+                item.raw = truncate_utf8_bytes(&item.raw, MAX_DIFF_ITEM_TEXT_BYTES);
+            }
+        }
+        if task.participant_agent_ids.len() > MAX_PARTICIPANTS_PER_TASK {
+            task.participant_agent_ids.truncate(MAX_PARTICIPANTS_PER_TASK);
+        }
+        if task.assignments.len() > MAX_ASSIGNMENTS_PER_TASK {
+            let keep_from = task.assignments.len() - MAX_ASSIGNMENTS_PER_TASK;
+            task.assignments.drain(0..keep_from);
+        }
+        for asgn in &mut task.assignments {
+            if asgn.summary.len() > MAX_TASK_STRING_BYTES {
+                asgn.summary = truncate_utf8_bytes(&asgn.summary, MAX_TASK_STRING_BYTES);
+            }
+            if let Some(ref ds) = asgn.diff_slice {
+                if ds.len() > MAX_TASK_STRING_BYTES {
+                    asgn.diff_slice = Some(truncate_utf8_bytes(ds, MAX_TASK_STRING_BYTES));
+                }
+            }
+        }
         if task.events.len() > MAX_EVENTS_PER_TASK {
             let keep_from = task.events.len() - MAX_EVENTS_PER_TASK;
             task.events.drain(0..keep_from);
         }
-    }
-    if sf.tasks.len() > MAX_TASKS_PER_PROJECT {
-        // Keep all non-terminal tasks plus the most recent terminal tasks up to MAX_TASKS_PER_PROJECT
-        let mut active: Vec<SpecFlowTask> = Vec::new();
-        let mut terminal: Vec<SpecFlowTask> = Vec::new();
-        for t in sf.tasks.drain(..) {
-            if t.is_terminal() {
-                terminal.push(t);
-            } else {
-                active.push(t);
+        for ev in &mut task.events {
+            if ev.summary.len() > MAX_TASK_STRING_BYTES {
+                ev.summary = truncate_utf8_bytes(&ev.summary, MAX_TASK_STRING_BYTES);
+            }
+            if let Some(ref d) = ev.detail {
+                if d.len() > MAX_TASK_STRING_BYTES {
+                    ev.detail = Some(truncate_utf8_bytes(d, MAX_TASK_STRING_BYTES));
+                }
             }
         }
-        terminal.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let keep_terminal = MAX_TASKS_PER_PROJECT.saturating_sub(active.len());
-        terminal.truncate(keep_terminal);
-        active.extend(terminal);
-        sf.tasks = active;
     }
+    // Always enforce strict bounds on queued tasks AND overall task count (APP-R7-M3).
+    let mut active: Vec<SpecFlowTask> = Vec::new();
+    let mut queued: Vec<SpecFlowTask> = Vec::new();
+    let mut terminal: Vec<SpecFlowTask> = Vec::new();
+    for t in sf.tasks.drain(..) {
+        if t.is_terminal() {
+            terminal.push(t);
+        } else if t.is_active_in_queue() {
+            active.push(t);
+        } else {
+            queued.push(t);
+        }
+    }
+    if active.len() > MAX_TASKS_PER_PROJECT {
+        active.truncate(MAX_TASKS_PER_PROJECT);
+    }
+    let max_queued = MAX_QUEUED_TASKS_PER_PROJECT.min(MAX_TASKS_PER_PROJECT.saturating_sub(active.len()));
+    if queued.len() > max_queued {
+        queued.truncate(max_queued);
+    }
+    terminal.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let keep_terminal = MAX_TASKS_PER_PROJECT.saturating_sub(active.len() + queued.len());
+    terminal.truncate(keep_terminal);
+    active.extend(queued);
+    active.extend(terminal);
+    sf.tasks = active;
 }
 
 pub(crate) fn save_specflow_state_unlocked(
@@ -2470,5 +2568,54 @@ mod tests {
         assert!(is_syncable_notes_rel_path("Scratch.txt"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_state_limits_caps_queued_tasks_and_nested_arrays_and_strings() {
+        let mut sf = SpecFlowState::default();
+        // Push 100 queued tasks — previously unbounded because non-terminal tasks were never capped!
+        for i in 0..100 {
+            let mut t = SpecFlowTask {
+                id: format!("sft-q-{i}"),
+                spec_path: "Plan.md".into(),
+                status: "queued".into(),
+                diff_summary: "x".repeat(MAX_TASK_STRING_BYTES + 500),
+                user_instruction: Some("u".repeat(MAX_TASK_STRING_BYTES + 500)),
+                ..SpecFlowTask::default()
+            };
+            for j in 0..(MAX_DIFF_ITEMS_PER_TASK + 25) {
+                t.diff_items.push(SpecFlowDiffItem {
+                    kind: "added".into(),
+                    text: format!("item-{j}-{}", "a".repeat(MAX_DIFF_ITEM_TEXT_BYTES + 100)),
+                    raw: "r".repeat(MAX_DIFF_ITEM_TEXT_BYTES + 100),
+                    goal_check_box: false,
+                });
+            }
+            for j in 0..(MAX_ASSIGNMENTS_PER_TASK + 10) {
+                t.assignments.push(SpecFlowTaskAssignment {
+                    id: format!("asgn-{j}"),
+                    agent_id: format!("agt-{j}"),
+                    agent_name: "w".into(),
+                    summary: "s".repeat(MAX_TASK_STRING_BYTES + 200),
+                    diff_slice: Some("d".repeat(MAX_TASK_STRING_BYTES + 200)),
+                    assigned_at: Utc::now().to_rfc3339(),
+                });
+            }
+            for j in 0..(MAX_PARTICIPANTS_PER_TASK + 10) {
+                t.participant_agent_ids.push(format!("p-{j}"));
+            }
+            sf.tasks.push(t);
+        }
+        clamp_state_limits(&mut sf);
+        assert!(sf.tasks.len() <= MAX_QUEUED_TASKS_PER_PROJECT);
+        assert_eq!(sf.tasks.len(), MAX_QUEUED_TASKS_PER_PROJECT);
+        let first = &sf.tasks[0];
+        assert!(first.diff_summary.len() <= MAX_TASK_STRING_BYTES);
+        assert!(first.user_instruction.as_ref().unwrap().len() <= MAX_TASK_STRING_BYTES);
+        assert_eq!(first.diff_items.len(), MAX_DIFF_ITEMS_PER_TASK);
+        assert!(first.diff_items[0].text.len() <= MAX_DIFF_ITEM_TEXT_BYTES);
+        assert_eq!(first.assignments.len(), MAX_ASSIGNMENTS_PER_TASK);
+        assert!(first.assignments[0].summary.len() <= MAX_TASK_STRING_BYTES);
+        assert_eq!(first.participant_agent_ids.len(), MAX_PARTICIPANTS_PER_TASK);
     }
 }

@@ -137,25 +137,9 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             .map(|(s, seq)| (serde_json::to_value(s).unwrap_or(Value::Null), Some(seq))),
 
         CommandAction::PromptAgent { agent_id, request } => {
-            // Remember which command carried this text before handing the request over. The
-            // client holds an optimistic copy of the prompt until a durable one appears, and this
-            // receipt is what lets the transcript tell it which message is its own — rather than
-            // leaving it to match on prompt text inside a sliding window, which is how a sent
-            // message ended up rendered twice, or reported as never acknowledged.
-            let prompt_for_receipt = request.prompt.clone();
-            let res = prompt_agent(state, &agent_id, request).await;
-            if let Ok((_, event_seq)) = &res {
-                // The seq is the `agent.prompted` event this prompt produced, which is what lets
-                // the transcript overlay tell "already echoed" from "still pending" by identity.
-                crate::transcript::record_prompt_receipt(
-                    &state.store,
-                    &agent_id,
-                    &command_id,
-                    &prompt_for_receipt,
-                    Some(*event_seq),
-                );
-            }
-            res.map(|(v, seq)| (v, Some(seq)))
+            prompt_agent_with_command_id(state, &agent_id, request, Some(command_id))
+                .await
+                .map(|(v, seq)| (v, Some(seq)))
         }
 
         CommandAction::DecideApproval {
@@ -1095,8 +1079,14 @@ pub async fn spawn_agent(
         shared_worktree_agent_id: resolved_shared_agent_id,
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
-        model: req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        effort: req.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        model: match req.model.as_deref() {
+            Some(raw) => crate::routes::api::validate_agent_model_or_effort("model", raw)?,
+            None => None,
+        },
+        effort: match req.effort.as_deref() {
+            Some(raw) => crate::routes::api::validate_agent_model_or_effort("effort", raw)?,
+            None => None,
+        },
         yolo: req.yolo,
         permission_mode: req
             .permission_mode
@@ -1159,7 +1149,141 @@ pub struct QueuedPromptItem {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_infra: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_entity_id: Option<String>,
     pub created_at: chrono::DateTime<Utc>,
+}
+
+/// Extract the canonical sender `entity_id` from a formatted inter-session message header
+/// (`[From <name> (<role>, id=<entity_id>...)]: ...`) so delivery failures can always notify
+/// the originating session even across queue drains and daemon restarts.
+pub(crate) fn extract_sender_entity_id_from_prompt(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with("[From ") {
+        return None;
+    }
+    let header_end = trimmed.find("]:")?;
+    let header = &trimmed[..header_end];
+    let id_pos = header.find("id=")?;
+    let rest = &header[id_pos + 3..];
+    let end = rest
+        .find(|c: char| matches!(c, ',' | ')' | ' ' | ']'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim();
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+/// Persist a durable in-flight delivery checkpoint row in SQLite `agent_prompt_queue` (at
+/// position `-1`) BEFORE returning `ok: true` on a direct prompt send. Deleted as soon as
+/// tmux / ACP confirms delivery; if the daemon crashes or restarts before delivery succeeds,
+/// `rehydrate_prompt_queues_from_store` restores it at the front of the target's queue.
+pub(crate) fn persist_inflight_delivery_checkpoint(
+    state: &AppState,
+    agent_id: &str,
+    prompt: &str,
+    source: &str,
+    command_id: Option<String>,
+    sender_entity_id: Option<String>,
+) -> String {
+    let id = format!("inflight_{}", uuid::Uuid::now_v7().simple());
+    let now = Utc::now();
+    let item = QueuedPromptItem {
+        id: id.clone(),
+        agent_id: agent_id.to_string(),
+        prompt: prompt.to_string(),
+        source: source.to_string(),
+        waiting_for_infra: None,
+        command_id,
+        sender_entity_id: sender_entity_id.or_else(|| extract_sender_entity_id_from_prompt(prompt)),
+        created_at: now,
+    };
+    let payload = serde_json::to_value(&item).unwrap_or(Value::Null);
+    let _ = state.store.upsert_agent_prompt_queue_item(
+        &id,
+        agent_id,
+        -1,
+        &payload,
+        &now.to_rfc3339(),
+    );
+    id
+}
+
+pub(crate) fn ack_inflight_delivery_checkpoint(state: &AppState, inflight_id: Option<&str>) {
+    if let Some(id) = inflight_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = state.store.delete_agent_prompt_queue_item(id);
+    }
+}
+
+/// Notify the originating session when an inter-session `send_message` fails to deliver
+/// (e.g. target tmux session died/errored or ACP transport failed before accepting the prompt).
+/// Never bounces on its own notices or self-sends.
+pub(crate) fn notify_sender_of_delivery_failure<'a>(
+    state: &'a AppState,
+    target_spec: &'a AgentSessionSpec,
+    prompt: &'a str,
+    explicit_sender_id: Option<&'a str>,
+    err_msg: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if prompt.trim_start().starts_with("[MetroDeck Delivery Failed]") {
+            return;
+        }
+        let sender_id = explicit_sender_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| extract_sender_entity_id_from_prompt(prompt));
+        let Some(sender_id) = sender_id else {
+            return;
+        };
+        if sender_id.eq_ignore_ascii_case(&target_spec.entity_id) {
+            return;
+        }
+
+        let preview: String = prompt.chars().take(160).collect();
+        let _ = state.store.append_event(
+            "orchestrator.delivery_failed",
+            Some(sender_id.clone()),
+            target_spec.project_id.clone(),
+            json!({
+                "from_entity_id": sender_id,
+                "target_entity_id": target_spec.entity_id,
+                "target_name": target_spec.name,
+                "error": err_msg,
+                "prompt_preview": preview,
+            }),
+        );
+
+        let Ok(sender_spec) = state.store.get_agent_session(&sender_id) else {
+            return;
+        };
+        if matches!(sender_spec.status, EntityStatus::Stopped) {
+            return;
+        }
+
+        let notice = format!(
+            "[MetroDeck Delivery Failed] Your message to '{}' ({}) was NOT delivered: {}. Use list_sessions or peek_session to check the target session before retrying.",
+            target_spec.name, target_spec.entity_id, err_msg
+        );
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("delivery_failure_for".into(), target_spec.entity_id.clone());
+        let _ = prompt_agent(
+            state,
+            &sender_id,
+            PromptAgentRequest {
+                prompt: notice,
+                source: Some("delivery_failure_notice".into()),
+                metadata: meta,
+            },
+        )
+        .await;
+    })
 }
 
 fn prompt_queue_map(
@@ -1190,10 +1314,42 @@ fn current_prompt_queue_store() -> Option<metrodeck_store::Store> {
         .clone()
 }
 
+fn maybe_record_prompt_receipt(
+    state: &AppState,
+    agent_id: &str,
+    command_id: Option<&str>,
+    prompt: &str,
+    event_seq: Option<i64>,
+) {
+    if let Some(cid) = command_id.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::transcript::record_prompt_receipt(&state.store, agent_id, cid, prompt, event_seq);
+    }
+}
+
+fn emit_prompt_retracted(
+    state: &AppState,
+    agent_id: &str,
+    project_id: Option<String>,
+    retracted_seq: Option<i64>,
+) {
+    let Some(seq) = retracted_seq.filter(|&s| s > 0) else {
+        return;
+    };
+    let _ = state.store.append_event(
+        "agent.prompt_retracted",
+        Some(agent_id.to_string()),
+        project_id,
+        json!({
+            "agent_id": agent_id,
+            "retracted_seq": seq,
+        }),
+    );
+}
+
 fn hydrate_agent_queue_from_store_if_missing(store: &metrodeck_store::Store, agent_id: &str) {
     let needs_hydrate = {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(agent_id).map(|v| v.is_empty()).unwrap_or(true)
+        !guard.contains_key(agent_id)
     };
     if !needs_hydrate {
         return;
@@ -1203,13 +1359,8 @@ fn hydrate_agent_queue_from_store_if_missing(store: &metrodeck_store::Store, age
             .into_iter()
             .filter_map(|v| serde_json::from_value::<QueuedPromptItem>(v).ok())
             .collect();
-        if !items.is_empty() {
-            let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(agent_id.to_string()).or_default();
-            if entry.is_empty() {
-                *entry = items;
-            }
-        }
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(agent_id.to_string()).or_insert(items);
     }
 }
 
@@ -1266,9 +1417,7 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
     {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(items) = guard.get(agent_id) {
-            if !items.is_empty() {
-                return items.clone();
-            }
+            return items.clone();
         }
     }
     if let Some(store) = current_prompt_queue_store() {
@@ -1279,10 +1428,29 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
     Vec::new()
 }
 
+/// Fast lock-only check for whether ANY agent currently has a runnable queued prompt
+/// (`waiting_for_infra.is_none()`), avoiding periodic SQLite session scans when all queues are empty.
+pub fn has_any_runnable_queued_prompts() -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .values()
+        .any(|items| items.iter().any(|item| item.waiting_for_infra.is_none()))
+}
+
+/// Fast lock-only check for whether ANY agent has a queued prompt parked waiting for `infra_id`.
+pub fn has_any_waiting_for_infra_prompts(infra_id: &str) -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.values().any(|items| {
+        items
+            .iter()
+            .any(|item| item.waiting_for_infra.as_deref() == Some(infra_id))
+    })
+}
+
 pub fn clear_prompt_queue(agent_id: &str) {
     {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(agent_id);
+        guard.insert(agent_id.to_string(), Vec::new());
     }
     if let Some(store) = current_prompt_queue_store() {
         let _ = store.clear_agent_prompt_queue(agent_id);
@@ -1383,9 +1551,6 @@ fn remove_matching_recent_queued_prompt(
         })?;
         let removed = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (removed.id, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&removed_id);
@@ -1393,6 +1558,7 @@ fn remove_matching_recent_queued_prompt(
     Some(remaining)
 }
 
+#[cfg(test)]
 fn push_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -1400,14 +1566,37 @@ fn push_queued_prompt(
     source: String,
     waiting_for_infra: Option<String>,
 ) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
+    push_queued_prompt_with_command_id(state, agent_id, prompt, source, waiting_for_infra, None)
+}
+
+fn push_queued_prompt_with_command_id(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+    waiting_for_infra: Option<String>,
+    command_id: Option<String>,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
     hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
     let norm = normalize_prompt_for_dedup(&prompt);
+    let clean_cmd_id = command_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let now = Utc::now();
     {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        if !norm.is_empty() {
-            if let Some(list) = guard.get(agent_id) {
+        if let Some(list) = guard.get(agent_id) {
+            // Strict idempotent dedup by `command_id` regardless of elapsed time.
+            if let Some(ref cid) = clean_cmd_id {
+                if let Some(existing) = list
+                    .iter()
+                    .find(|it| it.command_id.as_deref() == Some(cid.as_str()))
+                {
+                    return (existing.clone(), list.clone());
+                }
+            }
+            if !norm.is_empty() {
                 if let Some(existing) = list.iter().rev().find(|it| {
                     it.waiting_for_infra == waiting_for_infra
                         && is_accidental_duplicate_prompt(&it.prompt, it.created_at, &prompt, now)
@@ -1417,12 +1606,15 @@ fn push_queued_prompt(
             }
         }
     }
+    let sender_entity_id = extract_sender_entity_id_from_prompt(&prompt);
     let item = QueuedPromptItem {
         id: format!("q_{}", uuid::Uuid::now_v7().simple()),
         agent_id: agent_id.to_string(),
         prompt,
         source,
         waiting_for_infra,
+        command_id: clean_cmd_id,
+        sender_entity_id,
         created_at: now,
     };
     let (position, snapshot) = {
@@ -1442,54 +1634,414 @@ fn push_queued_prompt(
     (item, snapshot)
 }
 
-/// Automatically drains queued prompts held for an Infra as soon as it transitions back to Healthy.
-pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -> usize {
+/// Re-insert a prompt at the FRONT (position 0) of an agent's queue so a prompt deferred because
+/// AGY's executor was still finishing the previous input keeps strict FIFO ordering ahead of any
+/// later queued follow-ups. Persists updated queue positions to SQLite.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn push_front_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
+    push_front_queued_prompt_with_command_id(state, agent_id, prompt, source, None)
+}
+
+pub(crate) fn push_front_queued_prompt_with_command_id(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+    command_id: Option<String>,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
-    let touched_agents: Vec<(String, Vec<QueuedPromptItem>)> = {
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let norm = normalize_prompt_for_dedup(&prompt);
+    let clean_cmd_id = command_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let now = Utc::now();
+    {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        let mut ready = Vec::new();
-        for (aid, items) in guard.iter_mut() {
-            let mut touched = false;
-            for it in items.iter_mut() {
-                if it.waiting_for_infra.as_deref() == Some(infra_id) {
-                    it.waiting_for_infra = None;
-                    touched = true;
+        if let Some(list) = guard.get_mut(agent_id) {
+            if let Some(first) = list.first_mut() {
+                let same_cmd = clean_cmd_id.is_some() && first.command_id == clean_cmd_id;
+                let same_text = !norm.is_empty() && normalize_prompt_for_dedup(&first.prompt) == norm;
+                if same_cmd || same_text {
+                    if first.command_id.is_none() && clean_cmd_id.is_some() {
+                        first.command_id = clean_cmd_id;
+                    }
+                    let first_clone = first.clone();
+                    let snapshot = list.clone();
+                    drop(guard);
+                    persist_queue_positions_to_store(&state.store, agent_id, &snapshot);
+                    return (first_clone, snapshot);
                 }
             }
-            if touched {
-                ready.push((aid.clone(), items.clone()));
-            }
         }
-        ready
+    }
+    let sender_entity_id = extract_sender_entity_id_from_prompt(&prompt);
+    let item = QueuedPromptItem {
+        id: format!("q_{}", uuid::Uuid::now_v7().simple()),
+        agent_id: agent_id.to_string(),
+        prompt,
+        source,
+        waiting_for_infra: None,
+        command_id: clean_cmd_id,
+        sender_entity_id,
+        created_at: now,
+    };
+    let snapshot = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.entry(agent_id.to_string()).or_default();
+        list.insert(0, item.clone());
+        list.clone()
+    };
+    persist_queue_positions_to_store(&state.store, agent_id, &snapshot);
+    (item, snapshot)
+}
+
+pub(crate) fn agent_prompt_dispatch_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 2048 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(agent_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerPromptForwardError {
+    /// Peer unreachable, timed out, or returned 5xx/408/429 — safe to hold in `waiting_for_infra`.
+    Transient(String),
+    /// Peer explicitly rejected the prompt (`CommandAck { ok: false }` or permanent 4xx) —
+    /// MUST NOT be re-queued into `waiting_for_infra` or it causes an infinite poison loop.
+    Permanent(String),
+}
+
+fn is_explicit_transient_peer_error(lower: &str) -> bool {
+    lower.contains(" post failed:")
+        || lower.contains(" get failed:")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("elapsed")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("unreachable")
+        || lower.contains("dns error")
+        || lower.contains("error sending request")
+        || lower.contains("closed before message completed")
+        || lower.contains("channel closed")
+        || lower.contains("unexpected eof")
+        || lower.contains("http 5")
+        || lower.contains("http 408")
+        || lower.contains("http 429")
+        || lower.contains("too many requests")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("overloaded")
+        || lower.contains("database is locked")
+        || lower.contains("database is busy")
+        || lower.contains("restarting")
+}
+
+fn classify_peer_proxy_error(err: &str) -> PeerPromptForwardError {
+    let lower = err.to_ascii_lowercase();
+    if is_explicit_transient_peer_error(&lower) {
+        return PeerPromptForwardError::Transient(err.to_string());
+    }
+    let is_permanent_4xx = [
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 405",
+        "http 409",
+        "http 410",
+        "http 413",
+        "http 415",
+        "http 422",
+        "not found",
+        "does not exist",
+        "unauthorized",
+        "forbidden",
+        "invalid token",
+        "bad request",
+        "invalid request",
+        "cannot be empty",
+        "unprocessable",
+        "payload too large",
+        "permission denied",
+        "access denied",
+        "no paused /goal",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_permanent_4xx {
+        PeerPromptForwardError::Permanent(err.to_string())
+    } else {
+        PeerPromptForwardError::Transient(err.to_string())
+    }
+}
+
+/// Bounded per-attempt timeout when forwarding a prompt to a remote peer VM.
+/// Must stay strictly below the client's 10s `/api/v1/sync` timeout so an overloaded VM
+/// falls back cleanly into the server-side `waiting_for_infra` queue instead of aborting
+/// the client's sync request and dropping the whole UI into a reconnecting loop.
+const PEER_PROMPT_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Forward a prompt to a remote peer daemon idempotently via `POST /api/v1/sync` carrying the
+/// client's `command_id` so retries across reconnects/timeouts can never double-queue or
+/// double-send on the remote machine, and the remote machine records the exact prompt receipt.
+async fn forward_prompt_to_peer_idempotent(
+    state: &AppState,
+    peer: &crate::peer_federation::PeerDaemon,
+    agent_id: &str,
+    req: &PromptAgentRequest,
+    command_id: &str,
+) -> Result<Value, PeerPromptForwardError> {
+    let sync_req = metrodeck_protocol::SyncRequest {
+        client_id: format!("peer-fwd-{}", state.instance_id),
+        after_seq: i64::MAX,
+        limit: 0,
+        commands: vec![ClientCommand {
+            command_id: command_id.to_string(),
+            client_id: format!("peer-fwd-{}", state.instance_id),
+            action: CommandAction::PromptAgent {
+                agent_id: agent_id.to_string(),
+                request: req.clone(),
+            },
+            queued_at: Utc::now(),
+        }],
+    };
+    let sync_payload = serde_json::to_value(&sync_req).unwrap_or(Value::Null);
+    match crate::peer_federation::proxy_peer_post_with_timeout(
+        state,
+        peer,
+        "/api/v1/sync",
+        Some(&sync_payload),
+        PEER_PROMPT_FORWARD_TIMEOUT,
+    )
+    .await
+    {
+        Ok(res) => {
+            if let Some(ack_val) = res
+                .get("acks")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+            {
+                if let Ok(ack) = serde_json::from_value::<CommandAck>(ack_val.clone()) {
+                    if ack.ok {
+                        return Ok(ack.result.unwrap_or_else(|| json!({ "ok": true })));
+                    }
+                    let err_msg = ack
+                        .error
+                        .unwrap_or_else(|| "peer rejected prompt command".to_string());
+                    // Only treat explicit overload/lock/downstream-peer failures inside a
+                    // `CommandAck { ok: false }` as transient; genuine rejections stay Permanent
+                    // so they are never trapped in an infinite `waiting_for_infra` poison loop.
+                    if is_explicit_transient_peer_error(&err_msg.to_ascii_lowercase()) {
+                        return Err(PeerPromptForwardError::Transient(err_msg));
+                    }
+                    return Err(PeerPromptForwardError::Permanent(err_msg));
+                }
+            }
+            Ok(res)
+        }
+        Err(sync_err) => {
+            // Backwards-compatible fallback only when talking to a legacy peer without `/api/v1/sync`.
+            if sync_err.contains("404") || sync_err.contains("405") {
+                let payload = serde_json::to_value(req).unwrap_or(Value::Null);
+                let res = crate::peer_federation::proxy_peer_post_with_timeout(
+                    state,
+                    peer,
+                    &format!("/api/v1/agents/{agent_id}/prompt"),
+                    Some(&payload),
+                    PEER_PROMPT_FORWARD_TIMEOUT,
+                )
+                .await
+                .map_err(|e| classify_peer_proxy_error(&e))?;
+                return Ok(res.get("result").cloned().unwrap_or(res));
+            }
+            Err(classify_peer_proxy_error(&sync_err))
+        }
+    }
+}
+
+/// Automatically drains queued prompts held for an Infra as soon as it transitions back to Healthy.
+/// For remote peer agents, forwards ALL waiting items in FIFO order with their stored `command_id`
+/// and only deletes each local SQLite copy AFTER the remote machine confirms receipt.
+pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -> usize {
+    bind_prompt_queue_store(&state.store);
+    let candidates: Vec<(String, Vec<QueuedPromptItem>)> = {
+        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter_map(|(aid, items)| {
+                let waiting: Vec<QueuedPromptItem> = items
+                    .iter()
+                    .filter(|it| it.waiting_for_infra.as_deref() == Some(infra_id))
+                    .cloned()
+                    .collect();
+                if waiting.is_empty() {
+                    None
+                } else {
+                    Some((aid.clone(), waiting))
+                }
+            })
+            .collect()
     };
 
-    for (aid, items) in &touched_agents {
-        persist_queue_positions_to_store(&state.store, aid, items);
-    }
-
     let mut drained = 0usize;
-    for (aid, _) in touched_agents {
-        if let Some((next, remaining)) = pop_next_queued_prompt(state, &aid) {
-            let pid = state
-                .store
-                .get_agent_session(&aid)
-                .ok()
-                .and_then(|s| s.project_id);
-            let _ = emit_queue_updated(state, &aid, pid, &remaining);
-            let _ = prompt_agent(
-                state,
-                &aid,
-                PromptAgentRequest {
-                    prompt: next.prompt,
-                    source: Some(format!("{}:infra_reconnected", next.source)),
+    for (aid, waiting_items) in candidates {
+        let is_local_agent = state.store.get_agent_session(&aid).is_ok();
+        if !is_local_agent {
+            let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(state, &aid).await
+            else {
+                continue;
+            };
+            // Deliver every queued item for this remote peer in strict FIFO order,
+            // confirming receipt via idempotent `command_id` BEFORE removing the local copy.
+            for item in waiting_items {
+                let cmd_id = item
+                    .command_id
+                    .clone()
+                    .unwrap_or_else(|| format!("drain_{}", item.id));
+                let req = PromptAgentRequest {
+                    prompt: item.prompt.clone(),
+                    source: Some(format!("{}:infra_reconnected", item.source)),
                     metadata: Default::default(),
-                },
-            )
-            .await;
-            drained += 1;
+                };
+                match forward_prompt_to_peer_idempotent(state, &peer, &aid, &req, &cmd_id).await {
+                    Ok(_) => {
+                        if let Some((_, remaining)) = take_queued_prompt_by_id(state, &aid, &item.id)
+                        {
+                            let _ = emit_queue_updated(state, &aid, None, &remaining);
+                        }
+                        drained += 1;
+                    }
+                    Err(PeerPromptForwardError::Transient(e)) => {
+                        tracing::warn!(
+                            agent_id = %aid,
+                            infra_id = %infra_id,
+                            queue_id = %item.id,
+                            error = %e,
+                            "remote peer transiently failed to confirm queued prompt during reconnect drain; keeping local copy in FIFO order"
+                        );
+                        break;
+                    }
+                    Err(PeerPromptForwardError::Permanent(e)) => {
+                        tracing::error!(
+                            agent_id = %aid,
+                            infra_id = %infra_id,
+                            queue_id = %item.id,
+                            error = %e,
+                            "remote peer permanently rejected queued prompt during reconnect drain; evicting item to prevent poison loop"
+                        );
+                        if let Some((_, remaining)) = take_queued_prompt_by_id(state, &aid, &item.id)
+                        {
+                            let _ = emit_queue_updated(state, &aid, None, &remaining);
+                        }
+                        let _ = state.store.append_event(
+                            "agent.output",
+                            Some(aid.clone()),
+                            None,
+                            json!({
+                                "agent_id": aid,
+                                "output": format!("Remote peer rejected queued prompt: {e}"),
+                                "ok": false,
+                                "mode": "federated",
+                                "queue_id": item.id,
+                            }),
+                        );
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Local agent waiting on an external infra: clear `waiting_for_infra` in place to preserve
+        // strict FIFO order `[Q1, Q2]` (never pop Q1 and re-push it behind Q2), persist, and kick
+        // `dispatch_next_queued_prompt` cleanly when the agent is ready.
+        let updated_snapshot = {
+            let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(items) = guard.get_mut(&aid) {
+                for it in items.iter_mut() {
+                    if it.waiting_for_infra.as_deref() == Some(infra_id) {
+                        it.waiting_for_infra = None;
+                    }
+                }
+                Some(items.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(items) = updated_snapshot {
+            persist_queue_positions_to_store(&state.store, &aid, &items);
+            let spec_opt = state.store.get_agent_session(&aid).ok();
+            let pid = spec_opt.as_ref().and_then(|s| s.project_id.clone());
+            let _ = emit_queue_updated(state, &aid, pid, &items);
+            if let Some(spec) = spec_opt {
+                if state.config.enable_local_agent_exec {
+                    let ready_now = if spec.status == EntityStatus::WaitingOnSubagents {
+                        !is_turn_watcher_active(&aid)
+                            && is_waiting_on_subagents_parent_turn_ready(state, &spec)
+                                .await
+                                .0
+                    } else {
+                        !spec.status.is_busy() && spec.status != EntityStatus::NeedsInput
+                    };
+                    if ready_now && dispatch_next_queued_prompt(state, &spec) {
+                        drained += 1;
+                    } else if !is_turn_watcher_active(&aid) {
+                        spawn_orphan_queue_drain_watcher(state.clone(), aid.clone());
+                    }
+                }
+            }
         }
     }
     drained
+}
+
+/// Pop the next runnable queued prompt from RAM while keeping its SQLite row alive at
+/// position `-1` until delivery to tmux/ACP actually succeeds (prevents silent loss if the
+/// daemon restarts mid-delivery).
+fn pop_next_runnable_queued_prompt_deferred_ack(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let (next, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let next = list.remove(pos);
+        let remaining = list.clone();
+        (next, remaining)
+    };
+    let payload = serde_json::to_value(&next).unwrap_or(Value::Null);
+    let _ = state.store.upsert_agent_prompt_queue_item(
+        &next.id,
+        agent_id,
+        -1,
+        &payload,
+        &next.created_at.to_rfc3339(),
+    );
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some((next, remaining))
 }
 
 fn pop_next_runnable_queued_prompt(
@@ -1504,9 +2056,6 @@ fn pop_next_runnable_queued_prompt(
         let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
         let next = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (next, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&next.id);
@@ -1523,10 +2072,15 @@ fn pop_next_runnable_queued_prompt(
 /// nothing running it, which is the disappearing-message failure this whole area exists to fix —
 /// only worse, because the queue would look correctly empty.
 pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionSpec) -> bool {
+    let dispatch_lock = agent_prompt_dispatch_lock(&spec.entity_id);
+    let Ok(_dispatch_guard) = dispatch_lock.try_lock() else {
+        return false;
+    };
     let Some(turn_claim) = ActiveWatcherGuard::try_enter_exclusive(&spec.entity_id) else {
         return false;
     };
-    let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(state, &spec.entity_id)
+    let Some((next_item, remaining)) =
+        pop_next_runnable_queued_prompt_deferred_ack(state, &spec.entity_id)
     else {
         return false;
     };
@@ -1535,55 +2089,63 @@ pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionS
     let _ = state
         .store
         .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
+    let _ = state
+        .store
+        .update_entity_status(&spec.entity_id, EntityStatus::Working);
     let _ = state.store.append_event(
-        "agent.prompted",
+        "agent.status_changed",
         Some(spec.entity_id.clone()),
         spec.project_id.clone(),
-        json!({
-            "agent_id": spec.entity_id,
-            "sandbox_id": spec.sandbox_id,
-            "prompt": next_item.prompt,
-            "source": next_item.source,
-            "forwarded_to_lockai": false,
-            "local_exec_spawned": true,
-            "dequeued_id": next_item.id,
-        }),
+        json!({ "agent_id": spec.entity_id, "status": EntityStatus::Working }),
+    );
+    let ev_seq = state
+        .store
+        .append_event(
+            "agent.prompted",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": spec.entity_id,
+                "sandbox_id": spec.sandbox_id,
+                "prompt": next_item.prompt,
+                "source": next_item.source,
+                "forwarded_to_lockai": false,
+                "local_exec_spawned": true,
+                "dequeued_id": next_item.id,
+            }),
+        )
+        .ok()
+        .map(|ev| ev.seq);
+    maybe_record_prompt_receipt(
+        state,
+        &spec.entity_id,
+        next_item.command_id.as_deref(),
+        &next_item.prompt,
+        ev_seq,
     );
     let state_bg = state.clone();
     let aid_bg = spec.entity_id.clone();
     let next_prompt = next_item.prompt;
+    let next_cmd_id = next_item.command_id;
+    let inflight_id = next_item.id;
+    let sender_id = next_item.sender_entity_id;
     tokio::spawn(async move {
         // Held for the whole turn, so no other driver can claim this agent until it finishes.
         // `run_unified_agent_turn` takes its own guard on top; the count simply reads 2 for the
         // duration and unwinds to 0 when both drop.
         let _turn_claim = turn_claim;
-        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
+        run_unified_agent_turn_with_checkpoint(
+            state_bg,
+            aid_bg,
+            next_prompt,
+            next_cmd_id,
+            ev_seq,
+            Some(inflight_id),
+            sender_id,
+        )
+        .await;
     });
     true
-}
-
-fn pop_next_queued_prompt(
-    state: &AppState,
-    agent_id: &str,
-) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
-    bind_prompt_queue_store(&state.store);
-    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
-    let (next, remaining) = {
-        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        let list = guard.get_mut(agent_id)?;
-        if list.is_empty() {
-            return None;
-        }
-        let next = list.remove(0);
-        let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
-        (next, remaining)
-    };
-    let _ = state.store.delete_agent_prompt_queue_item(&next.id);
-    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
-    Some((next, remaining))
 }
 
 fn take_queued_prompt_by_id(
@@ -1599,9 +2161,6 @@ fn take_queued_prompt_by_id(
         let pos = list.iter().position(|item| item.id == queue_id)?;
         let taken = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (taken, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&taken.id);
@@ -1692,9 +2251,32 @@ pub fn remove_queued_prompt(
     Ok((remaining, seq))
 }
 
-/// Quick-send a queued prompt immediately: interrupts the in-flight turn if the agent is working,
-/// removes the item from the queue, and dispatches it right away.
+/// Quick-send a queued prompt immediately: removes the item from the queue and dispatches it
+/// right away. For busy ACP sessions, steers directly into the active turn without interrupting
+/// (falling back to interrupt only if the backend rejects mid-turn steering). For busy tmux
+/// sessions, interrupts the in-flight turn first.
+/// Deliver one queued prompt immediately (the queue's "Send now").
+///
+/// Delivery runs on its own task. Delivering can take a while (it interrupts the agent's running
+/// turn first), and an HTTP handler's future is dropped when the caller disconnects, e.g. a peer
+/// daemon proxying this request gives up after its timeout. Dropped between taking the item off
+/// the queue and prompting the agent, the message was gone: neither queued nor delivered. On its
+/// own task it always finishes, and if delivery fails the item goes back to the front of the
+/// queue so nothing is lost.
 pub async fn send_queued_prompt_now(
+    state: &AppState,
+    agent_id: &str,
+    queue_id: &str,
+) -> Result<(QueuedPromptItem, Vec<QueuedPromptItem>, i64), String> {
+    let state = state.clone();
+    let agent_id = agent_id.to_string();
+    let queue_id = queue_id.to_string();
+    tokio::spawn(async move { deliver_queued_prompt_now(&state, &agent_id, &queue_id).await })
+        .await
+        .map_err(|e| format!("send-now task failed: {e}"))?
+}
+
+async fn deliver_queued_prompt_now(
     state: &AppState,
     agent_id: &str,
     queue_id: &str,
@@ -1707,13 +2289,13 @@ pub async fn send_queued_prompt_now(
     let Some((item, remaining)) = take_queued_prompt_by_id(state, agent_id, queue_id) else {
         return Err(format!("queued prompt '{queue_id}' not found"));
     };
-    let _ = emit_queue_updated(state, agent_id, project_id, &remaining);
+    let _ = emit_queue_updated(state, agent_id, project_id.clone(), &remaining);
 
     let mut meta = BTreeMap::new();
     meta.insert("immediate".into(), "true".into());
     meta.insert("from_queue_id".into(), item.id.clone());
 
-    let (_, seq) = prompt_agent(
+    let delivered = prompt_agent_with_command_id(
         state,
         agent_id,
         PromptAgentRequest {
@@ -1721,10 +2303,26 @@ pub async fn send_queued_prompt_now(
             source: Some(item.source.clone()),
             metadata: meta,
         },
+        item.command_id.clone(),
     )
-    .await?;
+    .await;
 
-    Ok((item, remaining, seq))
+    match delivered {
+        Ok((_, seq)) => Ok((item, remaining, seq)),
+        Err(e) => {
+            // Not delivered: put it back where "Send now" took it from (the front), so the
+            // message is still there to retry instead of silently disappearing.
+            let (_, restored) = push_front_queued_prompt_with_command_id(
+                state,
+                agent_id,
+                item.prompt.clone(),
+                item.source.clone(),
+                item.command_id.clone(),
+            );
+            let _ = emit_queue_updated(state, agent_id, project_id, &restored);
+            Err(format!("{e} (the message is back in the queue)"))
+        }
+    }
 }
 
 /// Persist and activate an autonomous `/goal` loop on an agent session.
@@ -1916,34 +2514,53 @@ fn summarize_goal_turn(delta: &str) -> Option<String> {
 pub async fn prompt_agent(
     state: &AppState,
     agent_id: &str,
+    req: PromptAgentRequest,
+) -> Result<(Value, i64), String> {
+    prompt_agent_with_command_id(state, agent_id, req, None).await
+}
+
+pub async fn prompt_agent_with_command_id(
+    state: &AppState,
+    agent_id: &str,
     mut req: PromptAgentRequest,
+    command_id: Option<String>,
 ) -> Result<(Value, i64), String> {
     if state.store.get_agent_session(agent_id).is_err() {
         if let Some(peer) =
             crate::peer_federation::resolve_remote_agent_peer(state, agent_id).await
         {
-            let payload = serde_json::to_value(&req).unwrap_or(Value::Null);
-            match crate::peer_federation::proxy_peer_post(
-                state,
-                &peer,
-                &format!("/api/v1/agents/{agent_id}/prompt"),
-                Some(&payload),
-            )
-            .await
+            let effective_cmd_id = command_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("fwd_{}", uuid::Uuid::now_v7().simple()));
+            match forward_prompt_to_peer_idempotent(state, &peer, agent_id, &req, &effective_cmd_id)
+                .await
             {
                 Ok(res) => {
                     let seq = state.store.latest_seq().unwrap_or(0);
-                    return Ok((res.get("result").cloned().unwrap_or(res), seq));
+                    return Ok((res, seq));
                 }
-                Err(peer_err) => {
-                    // Peer daemon temporarily unreachable: queue locally waiting for reconnect!
+                Err(PeerPromptForwardError::Permanent(peer_err)) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        infra_id = %peer.infra_id,
+                        error = %peer_err,
+                        "remote peer permanently rejected prompt; returning error without queueing into waiting_for_infra"
+                    );
+                    return Err(peer_err);
+                }
+                Err(PeerPromptForwardError::Transient(peer_err)) => {
+                    // Peer daemon temporarily unreachable: persist locally with the exact
+                    // `command_id` so reconnect drain delivers it idempotently once and only
+                    // removes the local copy after the remote machine confirms receipt.
                     let source = req.source.clone().unwrap_or_else(|| "api".into());
-                    let (queued_item, items) = push_queued_prompt(
+                    let (queued_item, items) = push_queued_prompt_with_command_id(
                         state,
                         agent_id,
                         req.prompt.clone(),
                         source,
                         Some(peer.infra_id.clone()),
+                        Some(effective_cmd_id),
                     );
                     let seq = emit_queue_updated(state, agent_id, None, &items);
                     return Ok((
@@ -1951,7 +2568,10 @@ pub async fn prompt_agent(
                             "agent_id": agent_id,
                             "queued": true,
                             "waiting_for_infra": peer.infra_id,
+                            "infra_name": peer.infra_name,
                             "queue_item": queued_item,
+                            "items": items,
+                            "count": items.len(),
                             "queue_length": items.len(),
                             "reason": peer_err,
                         }),
@@ -1961,6 +2581,12 @@ pub async fn prompt_agent(
             }
         }
     }
+
+    // Serialize local prompt dispatch checks + status/watcher transitions per agent so rapid
+    // back-to-back sends (or `/api/v1/sync` outbox batches) cannot race past `spec.status == Idle`
+    // and spawn two concurrent `run_unified_agent_turn` tasks against the same tmux session.
+    let _dispatch_lock = agent_prompt_dispatch_lock(agent_id);
+    let _dispatch_guard = _dispatch_lock.lock().await;
 
     let mut spec = state
         .store
@@ -2066,15 +2692,17 @@ pub async fn prompt_agent(
         if infra_id != "local-pc" {
             if let Ok(infra) = state.store.get_managed_infra(infra_id) {
                 if infra.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted
+                    && !crate::infra_registry::is_self_machine_infra(state, &infra)
                     && infra.health == metrodeck_protocol::HealthState::Offline
                 {
                     let trimmed = req.prompt.trim();
-                    let (item, items) = push_queued_prompt(
+                    let (item, items) = push_queued_prompt_with_command_id(
                         state,
                         agent_id,
                         trimmed.to_string(),
                         source,
                         Some(infra.id.clone()),
+                        command_id.clone(),
                     );
                     let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
                     return Ok((
@@ -2095,23 +2723,41 @@ pub async fn prompt_agent(
         }
     }
 
-    // `WaitingOnSubagents` is busy. The agent is mid-turn with background work still running —
-    // its TUI is executing, not sitting at a prompt — so pasting into it drops the text on the
-    // floor: the TUI discards keystrokes it is not accepting, the paste leaves no trace in the
-    // pane, and nothing here can tell, because `send-keys` itself succeeded. The operator sees
-    // the prompt in chat and the session never receives it.
-    //
-    // Every other status check in this file already pairs it with `Working` (see
-    // `reconcile_status_and_prompt_from_tmux`); this was the one place it was missing. Queue it
-    // instead and let the drain watcher deliver it once the pane is genuinely ready. A session
-    // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
-    // when the pane actually looks idle.
-    let mut is_busy = spec.status.is_busy();
+    // `WaitingOnSubagents` means the parent turn has finished and only background subagents or
+    // detached shells remain running. Unlike `Working`, the CLI is sitting at its input prompt
+    // (tmux) or has no active parent turn (ACP), so it CAN answer incoming user and inter-agent
+    // messages immediately without cancelling its background subagents — UNLESS a live turn
+    // watcher is still running or the live tmux pane / ACP handle shows the parent turn woke up.
+    let watcher_active = is_turn_watcher_active(agent_id);
+    let mut is_busy = spec.status.is_busy() || watcher_active;
+    let mut live_needs_input = spec.status == EntityStatus::NeedsInput;
+    if !forwarded
+        && state.config.enable_local_agent_exec
+        && spec.status == EntityStatus::WaitingOnSubagents
+        && !watcher_active
+    {
+        let (ready, needs_input) =
+            is_waiting_on_subagents_parent_turn_ready(state, &spec).await;
+        if needs_input {
+            live_needs_input = true;
+            is_busy = false;
+        } else if ready {
+            is_busy = false;
+        }
+    }
     // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
     // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
-    // already-queued prompts waiting for the supervisor to drain in FIFO order.
-    let hold_for_input_dialog = explicit_queue_mode && spec.status == EntityStatus::NeedsInput;
-    let has_pending_queue = explicit_queue_mode && !list_queued_prompts(agent_id).is_empty();
+    // any already-queued prompts. For ordinary non-immediate prompts, still never jump ahead of
+    // runnable queued prompts waiting in FIFO order.
+    let hold_for_input_dialog = explicit_queue_mode && live_needs_input;
+    let queued_snapshot = list_queued_prompts(agent_id);
+    let has_pending_queue = if explicit_queue_mode {
+        !queued_snapshot.is_empty()
+    } else {
+        queued_snapshot
+            .iter()
+            .any(|q| q.waiting_for_infra.is_none())
+    };
     let mut should_queue = is_busy || hold_for_input_dialog || has_pending_queue;
     if !forwarded && state.config.enable_local_agent_exec && should_queue && !immediate {
         let trimmed = req.prompt.trim();
@@ -2136,8 +2782,12 @@ pub async fn prompt_agent(
         }
         // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
         // verify whether the agent is actually idle so prompts never deadlock in the queue.
-        // Never override `NeedsInput` or jump ahead of already-queued items.
+        // Never override `NeedsInput`, jump ahead of already-queued items, or override a freshly
+        // started turn (`settled_secs < 5`) before its TUI/JSONL has had time to show activity.
         if is_busy && !hold_for_input_dialog && !has_pending_queue && !is_turn_watcher_active(agent_id) {
+            let settled_secs = Utc::now()
+                .signed_duration_since(spec.updated_at)
+                .num_seconds();
             if spec.transport == metrodeck_protocol::AgentTransport::Acp {
                 // ACP agents have no pane to scrape: `AcpManager` is the only source of truth,
                 // and it keeps an idle child alive between turns, so trust its live status.
@@ -2145,12 +2795,9 @@ pub async fn prompt_agent(
                 // Live state lags the store by the moment between a prompt flipping the session
                 // to `Working` and the spawned turn actually starting, so only trust an "idle"
                 // reading once that window has passed — otherwise two turns race onto one child.
-                let settled_secs = Utc::now()
-                    .signed_duration_since(spec.updated_at)
-                    .num_seconds();
                 let acp_busy = state
                     .acp
-                    .live_snapshot(agent_id)
+                    .live_meta(agent_id)
                     .await
                     .and_then(|s| s.status)
                     .map(|st| matches!(st, EntityStatus::Working | EntityStatus::NeedsInput))
@@ -2158,18 +2805,23 @@ pub async fn prompt_agent(
                 if !acp_busy && settled_secs >= 5 {
                     is_busy = false;
                 }
-            } else {
-                let sess_name =
-                    crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
-                if let Ok(pane) = crate::tmux::capture_pane_plain_for(
-                    &sess_name,
-                    spec.execution_target,
-                    spec.execution_distro.as_deref(),
-                )
-                .await
-                {
-                    if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
-                        is_busy = false;
+            } else if settled_secs >= 5 {
+                let jsonl_busy = crate::transcript::runtime_jsonl_turn_state_async(state, &spec)
+                    .await
+                    .is_some_and(|ct| ct.awaiting_tool_result && ct.mtime_age_ms < 25_000);
+                if !jsonl_busy {
+                    let sess_name =
+                        crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+                    if let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                        &sess_name,
+                        spec.execution_target,
+                        spec.execution_distro.as_deref(),
+                    )
+                    .await
+                    {
+                        if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                            is_busy = false;
+                        }
                     }
                 }
             }
@@ -2185,7 +2837,14 @@ pub async fn prompt_agent(
         } else {
             "agent_busy"
         };
-        let (item, items) = push_queued_prompt(state, agent_id, trimmed.to_string(), source, None);
+        let (item, items) = push_queued_prompt_with_command_id(
+            state,
+            agent_id,
+            trimmed.to_string(),
+            source,
+            None,
+            command_id.clone(),
+        );
         let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
         // Ensure a watcher exists to auto-drain this queue once the live tmux turn finishes.
         if !is_turn_watcher_active(agent_id) {
@@ -2207,7 +2866,9 @@ pub async fn prompt_agent(
 
     // If sending immediately (e.g. "Send now" on an optimistic queue item before SSE replaced its ID),
     // strip any matching recently-queued copy so the same prompt isn't sent now AND left in the queue.
-    if immediate {
+    // Skip when `from_queue_id` is set because `deliver_queued_prompt_now` already removed the exact
+    // queue item by ID (stripping again would delete a second legitimate identical queued prompt).
+    if immediate && !req.metadata.contains_key("from_queue_id") {
         if let Some(remaining) =
             remove_matching_recent_queued_prompt(state, agent_id, req.prompt.trim(), 30)
         {
@@ -2215,16 +2876,144 @@ pub async fn prompt_agent(
         }
     }
 
+    let force_interrupt = req
+        .metadata
+        .get("force_interrupt")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    // For busy ACP sessions, steer/push immediate prompts directly into the running ACP turn
+    // WITHOUT cancelling/interrupting it first (`agy acp` concurrent `session/prompt`, Claude
+    // `stream-json` mid-turn user frame, Codex `turn/steer`). Only fall back to `cancel_turn`
+    // when `force_interrupt` is explicitly set or the backend rejects mid-turn steering (e.g.
+    // blocked on a permission prompt or a strict ACP v1 adapter).
+    if !forwarded
+        && state.config.enable_local_agent_exec
+        && is_busy
+        && immediate
+        && !force_interrupt
+        && spec.transport == metrodeck_protocol::AgentTransport::Acp
+    {
+        match state
+            .acp
+            .steer_active_turn(state, agent_id, &req.prompt, command_id.as_deref())
+            .await
+        {
+            Ok(crate::acp::AcpMidTurnSteerOutcome::InjectedIntoActiveTurn) => {
+                record_recent_dispatched_prompt(agent_id, &req.prompt);
+                let remaining_queue = list_queued_prompts(agent_id);
+                let payload = json!({
+                    "agent_id": agent_id,
+                    "sandbox_id": spec.sandbox_id,
+                    "prompt": req.prompt,
+                    "source": source,
+                    "queued": false,
+                    "delivery_mode": "steer",
+                    "steered_active_turn": true,
+                    "interrupted_active_turn": false,
+                    "items": remaining_queue,
+                    "count": remaining_queue.len(),
+                    "forwarded_to_lockai": false,
+                    "local_exec_spawned": false,
+                    "immediate": true,
+                    "metadata": req.metadata,
+                });
+                let ev = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.to_string()),
+                        spec.project_id.clone(),
+                        payload.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                maybe_record_prompt_receipt(
+                    state,
+                    agent_id,
+                    command_id.as_deref(),
+                    &req.prompt,
+                    Some(ev.seq),
+                );
+                return Ok((payload, ev.seq));
+            }
+            Ok(crate::acp::AcpMidTurnSteerOutcome::NoActiveTurn) => {
+                // No parent turn is currently in flight (e.g. `WaitingOnSubagents` or no live
+                // child yet); `cancel_turn` below is a zero-signal no-op (`Ok(false)`) that
+                // leaves any running subagents untouched.
+            }
+            Ok(crate::acp::AcpMidTurnSteerOutcome::Rejected(reason)) => {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    reason = %reason,
+                    "ACP backend rejected non-interrupting mid-turn steer; falling back to interrupt-and-send"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %err,
+                    "ACP mid-turn steer failed; falling back to interrupt-and-send"
+                );
+            }
+        }
+    }
+
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
+    let mut did_cancel_acp_turn = false;
     if interrupt_first {
         cancel_watcher(agent_id);
         clear_acp_inflight_checkpoint(state, agent_id);
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-            let _ = state.acp.cancel_turn(state, agent_id).await;
+            // `cancel_turn` returns `Ok(false)` without emitting `session/cancel` / `interrupt`
+            // when no parent turn or permission prompt is in flight (e.g. `WaitingOnSubagents`),
+            // keeping running background subagents alive.
+            did_cancel_acp_turn = matches!(state.acp.cancel_turn(state, agent_id).await, Ok(true));
         } else {
-            let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+            let _ = crate::tmux::interrupt_tmux_session_for_steer(state, agent_id).await;
         }
     }
+
+    // Atomically claim the exclusive turn slot BEFORE emitting `agent.prompted` or spawning so a
+    // concurrent queue drain cannot race a direct send. If a non-immediate send loses the claim to
+    // a concurrent drain, queue cleanly instead of double-dispatching.
+    let turn_claim = if !forwarded && state.config.enable_local_agent_exec {
+        if immediate {
+            Some(
+                ActiveWatcherGuard::try_enter_exclusive(agent_id)
+                    .unwrap_or_else(|| ActiveWatcherGuard::enter(agent_id)),
+            )
+        } else {
+            match ActiveWatcherGuard::try_enter_exclusive(agent_id) {
+                Some(guard) => Some(guard),
+                None => {
+                    let trimmed = req.prompt.trim();
+                    let (item, items) = push_queued_prompt_with_command_id(
+                        state,
+                        agent_id,
+                        trimmed.to_string(),
+                        source,
+                        None,
+                        command_id.clone(),
+                    );
+                    let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
+                    return Ok((
+                        json!({
+                            "agent_id": agent_id,
+                            "queued": true,
+                            "delivery_mode": "queue",
+                            "queue_reason": "agent_busy",
+                            "queue_item": item,
+                            "items": items,
+                            "count": items.len(),
+                        }),
+                        seq,
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
 
     record_recent_dispatched_prompt(agent_id, &req.prompt);
 
@@ -2270,15 +3059,60 @@ pub async fn prompt_agent(
         )
         .map_err(|e| e.to_string())?;
 
-    if !forwarded && state.config.enable_local_agent_exec {
+    maybe_record_prompt_receipt(
+        state,
+        agent_id,
+        command_id.as_deref(),
+        &prompt_text,
+        Some(ev.seq),
+    );
+
+    if let Some(turn_claim) = turn_claim {
+        let sender_id = req
+            .metadata
+            .get("orchestrator_entity_id")
+            .cloned()
+            .or_else(|| extract_sender_entity_id_from_prompt(&prompt_text));
+        // Persist a durable in-flight delivery checkpoint in SQLite BEFORE returning `ok: true`
+        // so a daemon restart between this return and tmux/ACP accepting the prompt never loses it.
+        let inflight_id = persist_inflight_delivery_checkpoint(
+            state,
+            agent_id,
+            &prompt_text,
+            &source,
+            command_id.clone(),
+            sender_id.clone(),
+        );
         let state_bg = state.clone();
         let agent_id_bg = agent_id.to_string();
+        let spec_for_interrupt = spec.clone();
+        let cmd_id_bg = command_id;
+        let prompted_seq = Some(ev.seq);
         tokio::spawn(async move {
-            if interrupt_first {
-                // Give AGY / Claude TUI a brief moment to abort the active turn before typing.
-                tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+            let _turn_claim = turn_claim;
+            let should_wait_after_interrupt =
+                if spec_for_interrupt.transport == metrodeck_protocol::AgentTransport::Acp {
+                    did_cancel_acp_turn
+                } else {
+                    interrupt_first
+                        || crate::tmux::was_recently_interrupted(
+                            &agent_id_bg,
+                            std::time::Duration::from_secs(5),
+                        )
+                };
+            if should_wait_after_interrupt {
+                wait_after_interrupt_before_paste(&spec_for_interrupt).await;
             }
-            run_unified_agent_turn(state_bg, agent_id_bg, prompt_text).await;
+            run_unified_agent_turn_with_checkpoint(
+                state_bg,
+                agent_id_bg,
+                prompt_text,
+                cmd_id_bg,
+                prompted_seq,
+                Some(inflight_id),
+                sender_id,
+            )
+            .await;
         });
     }
 
@@ -2372,6 +3206,10 @@ pub async fn set_agent_integration(
         });
     }
 
+    // Close any live ACP child so switching provider accounts never reuses a child process
+    // running under the previous account's credentials/conversation.
+    state.acp.close_session(agent_id).await;
+
     let tmux_restarted = if req.restart_tmux {
         crate::tmux::restart_tmux_session_if_running(state, agent_id).await
     } else {
@@ -2401,7 +3239,7 @@ pub async fn sync_integration_sessions(
     state: &AppState,
     integration_id: &str,
     req: SyncIntegrationSessionsRequest,
-) -> Result<(ProviderIntegration, Vec<String>, i64), String> {
+) -> Result<(ProviderIntegration, Vec<String>, usize, i64), String> {
     let mut integration = state.integrations.get(integration_id)?;
     if integration.status != IntegrationStatus::Connected {
         return Err(format!(
@@ -2426,8 +3264,15 @@ pub async fn sync_integration_sessions(
         .map_err(|e| e.to_string())?;
 
     let mut updated_ids = Vec::new();
+    let mut already_on = 0usize;
     for sess in sessions {
         if !integration_matches_runtime(&integration, &sess.runtime) {
+            continue;
+        }
+        // Already on this account: switching would clear its conversation and restart its
+        // terminal for nothing, so the session would lose its place.
+        if sess.integration_id.as_deref() == Some(integration.id.as_str()) {
+            already_on += 1;
             continue;
         }
         let _ = set_agent_integration(
@@ -2453,12 +3298,13 @@ pub async fn sync_integration_sessions(
                 "provider": integration.provider.as_str(),
                 "updated_agent_ids": updated_ids,
                 "updated_count": updated_ids.len(),
+                "already_on_count": already_on,
                 "set_as_default": req.set_as_default,
             }),
         )
         .map_err(|e| e.to_string())?;
 
-    Ok((integration, updated_ids, ev.seq))
+    Ok((integration, updated_ids, already_on, ev.seq))
 }
 
 fn watcher_gen_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
@@ -2667,16 +3513,127 @@ fn is_box_divider_line(line: &str) -> bool {
         })
 }
 
+fn starts_with_prompt_glyph(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '❯' | '›' | '>') {
+        return false;
+    }
+    match chars.next() {
+        None => true,
+        Some(next) => next.is_whitespace() || matches!(next, '│' | '┃'),
+    }
+}
+
 fn is_tui_prompt_line(line: &str) -> bool {
-    line == "❯"
-        || line.starts_with("❯ ")
-        || line == "›"
-        || line.starts_with("› ")
-        || line == ">"
-        || line.starts_with("> ")
-        || line.starts_with("│ ❯")
-        || line.starts_with("│ ›")
-        || line.starts_with("│ >")
+    if starts_with_prompt_glyph(line) {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix('│').or_else(|| line.strip_prefix('┃')) {
+        return starts_with_prompt_glyph(rest.trim_start());
+    }
+    false
+}
+
+/// Claude Code's `✻ Waiting for N background agents to finish` status line (with optional
+/// `(120s · esc to interrupt)` or token counter suffix).
+///
+/// Anchored to a leading spinner/status glyph and `waiting for ... background agent` so normal
+/// assistant prose mentioning background agents never matches.
+fn is_waiting_for_bg_agents_status_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let has_status_glyph = trimmed.chars().next().is_some_and(|c| {
+        ('\u{2801}'..='\u{28FF}').contains(&c)
+            || matches!(
+                c,
+                '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '•' | '○' | '◐' | '◓' | '◑' | '◒' | '⏳'
+                    | '⟳'
+            )
+    });
+    if !has_status_glyph {
+        return false;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start()
+        .to_ascii_lowercase();
+    stripped.starts_with("waiting for") && stripped.contains("background agent")
+}
+
+/// Rows belonging to a CLI's expanded background-tasks drawer rendered below the input prompt:
+/// - Claude Code: `● main`, `◯ general-purpose ...`, `◯ bash ...`, `↓ 14 more`
+/// - AGY: `● Agent(...) ...`, `● [HH:MM:SS] ...`
+fn line_is_bg_drawer_row(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with('\u{25ef}') {
+        return true;
+    }
+    if t == "● main" || t == "• main" {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("↓ ") {
+        if rest.trim_end().ends_with(" more") {
+            return true;
+        }
+    }
+    if t.starts_with("● Agent(") || t.starts_with("• Agent(") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("● [").or_else(|| t.strip_prefix("• [")) {
+        if rest.len() >= 9
+            && rest.as_bytes()[2] == b':'
+            && rest.as_bytes()[5] == b':'
+            && rest.as_bytes()[8] == b']'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_is_bg_dock_chrome(line: &str) -> bool {
+    if line_is_bg_drawer_row(line) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("↓ to manage")
+        || lower.contains("to see subagents")
+        || lower.contains("background task")
+        || lower.contains("subagent(s)")
+        || lower.contains("local shell(s)")
+        || (lower.contains("bypass permissions on")
+            && (lower.contains("shell") || lower.contains("task") || lower.contains("agent")))
+}
+
+/// Locate the active TUI input prompt (`❯` / `›` / `>`) in `bottom_up` (non-empty trimmed lines
+/// from bottom to top).
+///
+/// Normally the prompt sits within the bottom 12 non-empty lines. When Claude Code or AGY opens
+/// an expanded background-tasks drawer below the prompt (`● main` + `◯ general-purpose ...` +
+/// `↓ N more`), the prompt is pushed higher up the pane; in that case scan up to 24 lines as
+/// long as the lines below the prompt contain background-dock chrome.
+fn find_active_tui_prompt_index(bottom_up: &[&str]) -> Option<usize> {
+    if let Some(idx) = bottom_up
+        .iter()
+        .take(12)
+        .position(|l| is_tui_prompt_line(l))
+    {
+        return Some(idx);
+    }
+    if let Some(offset) = bottom_up
+        .iter()
+        .skip(12)
+        .take(12)
+        .position(|l| is_tui_prompt_line(l))
+    {
+        let idx = 12 + offset;
+        if bottom_up[..idx].iter().any(|l| line_is_bg_dock_chrome(l)) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Busy signals the CLI only ever draws while a turn is actually in flight.
@@ -2695,9 +3652,42 @@ fn line_has_hard_busy_signal(line: &str, lower: &str) -> bool {
         || lower.contains("ctrl+b to run in background")
 }
 
+/// Lines representing background subagents or detached background tasks when the parent turn has
+/// already returned to its input prompt (e.g. Claude Code `⎿  Running…`, `✳ Waiting for 3
+/// background agents to finish`, or a footer dock reading `2 background tasks running…`).
+///
+/// Only matched when NO hard busy signal (`esc to interrupt`, `esc to cancel`, Braille spinner,
+/// etc.) is present on the line so an actively spinning parent turn is never masked.
+fn line_is_background_subagent_line(line: &str, lower: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('\u{23bf}') {
+        // `⎿  Running…` / `⎿  Running in the background (pid ...)` is a transcript tool-result
+        // row for a backgrounded Agent/Bash tool, not a parent-turn spinner.
+        return true;
+    }
+    lower.contains("to see subagents")
+        || (lower.contains("waiting for") && lower.contains("background agent"))
+        || lower.contains("background task")
+        || lower.contains("subagent(s)")
+        || lower.contains("subagents running")
+        || lower.contains("agents running")
+        || lower.contains("tasks running")
+        || lower.contains("shells running")
+        || lower.contains("local shell(s)")
+}
+
 fn line_looks_busy_chrome(line: &str) -> bool {
+    if is_waiting_for_bg_agents_status_line(line) {
+        return false;
+    }
     let lower = line.to_lowercase();
-    line_has_hard_busy_signal(line, &lower) || line_has_busy_spinner_verb(line, &lower)
+    if line_has_hard_busy_signal(line, &lower) {
+        return true;
+    }
+    if line_is_background_subagent_line(line, &lower) {
+        return false;
+    }
+    line_has_busy_spinner_verb(line, &lower)
 }
 
 /// The notice Claude Code leaves in the pane after `Esc` cancels a turn.
@@ -2800,37 +3790,56 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
     // The pane then looks busy for as long as it stays on screen, and nothing else demotes a
     // session whose pane is capturable and busy-looking.
     if bottom_up.iter().take(12).any(|l| line_is_user_interrupt_notice(l))
-        && !bottom_up
-            .iter()
-            .any(|l| line_has_hard_busy_signal(l, &l.to_lowercase()))
+        && !bottom_up.iter().any(|l| {
+            !is_waiting_for_bg_agents_status_line(l)
+                && line_has_hard_busy_signal(l, &l.to_lowercase())
+        })
     {
         return false;
     }
 
-    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, inspect:
-    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.).
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom (including above an
+    // expanded background-tasks drawer), inspect:
+    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.), ignoring
+    //      expanded background-task drawer rows (`◯ ...`, `● main`, `● Agent(...)`, `↓ N more`)
+    //      and `esc to interrupt` on a background-tasks footer when the parent status slot right
+    //      above the prompt explicitly reads `Waiting for N background agents to finish`.
     //   2. Any live AGY steps checklist block immediately above the prompt (up to 16 lines),
     //      detecting active/in-progress steps AND walking past the checklist so spinners/tool
     //      chrome sitting above a multi-step checklist are never hidden.
     //   3. At most 2 non-divider lines immediately above the prompt (or above the checklist).
     // This keeps AGY live steps accurately detected while preventing completed assistant prose
     // higher up the pane from keeping the session stuck in Working.
-    if let Some(prompt_idx) = bottom_up
-        .iter()
-        .take(12)
-        .position(|l| is_tui_prompt_line(l))
-    {
-        if bottom_up[..=prompt_idx]
-            .iter()
-            .any(|l| line_looks_busy_chrome(l))
-        {
-            return true;
-        }
+    if let Some(prompt_idx) = find_active_tui_prompt_index(&bottom_up) {
         let non_dividers_above: Vec<&str> = bottom_up[(prompt_idx + 1)..]
             .iter()
             .copied()
             .filter(|l| !is_box_divider_line(l))
             .collect();
+        let waiting_on_bg_above = non_dividers_above
+            .first()
+            .is_some_and(|l| is_waiting_for_bg_agents_status_line(l));
+
+        if bottom_up[..=prompt_idx].iter().any(|l| {
+            if line_is_bg_drawer_row(l) {
+                return false;
+            }
+            if waiting_on_bg_above {
+                let lower = l.to_ascii_lowercase();
+                let has_braille = l.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c));
+                if !has_braille
+                    && lower.contains("esc to interrupt")
+                    && (lower.contains("background task")
+                        || lower.contains("↓ to manage")
+                        || lower.contains("to see subagents"))
+                {
+                    return false;
+                }
+            }
+            line_looks_busy_chrome(l)
+        }) {
+            return true;
+        }
 
         // Detect an AGY live steps checklist block sitting immediately above the prompt.
         let mut checklist_len = 0usize;
@@ -2888,21 +3897,74 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     if pane_looks_busy(pane) {
         return false;
     }
-    let tail: Vec<&str> = pane
+    let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(8)
+        .take(32)
         .collect();
-    tail.iter().any(|line| {
+    if find_active_tui_prompt_index(&bottom_up).is_some() {
+        return true;
+    }
+    bottom_up.iter().take(12).any(|line| {
         let lower = line.to_ascii_lowercase();
-        is_tui_prompt_line(line)
-            || lower.contains("shift+tab to cycle")
+        lower.contains("shift+tab to cycle")
             || lower.contains("? for shortcuts")
             || lower.contains("type your message")
             || lower.contains("ask anything")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || (lower.contains("bypass permissions on")
+                && (line.contains('⏵')
+                    || lower.contains("background")
+                    || lower.contains("shell")))
     })
+}
+
+/// Check whether a session in `EntityStatus::WaitingOnSubagents` (with no active parent turn
+/// watcher) is sitting idle at its input prompt / between ACP turns and ready to answer an
+/// incoming message immediately without interrupting its running background subagents.
+///
+/// Returns `(ready_for_prompt, needs_input_dialog)`.
+pub(crate) async fn is_waiting_on_subagents_parent_turn_ready(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> (bool, bool) {
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_pending_permission(&spec.entity_id).await {
+            return (false, true);
+        }
+        if state.acp.has_active_turn(&spec.entity_id).await {
+            return (false, false);
+        }
+        return (true, false);
+    }
+
+    if has_pending_agent_question_or_access(state, &spec.entity_id) {
+        return (false, true);
+    }
+
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    match crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    {
+        Ok(pane) => {
+            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some() {
+                return (false, true);
+            }
+            if pane_looks_busy(&pane) {
+                return (false, false);
+            }
+            (true, false)
+        }
+        Err(_) => (true, false),
+    }
 }
 
 /// Reconcile an agent session's status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`)
@@ -2922,7 +3984,7 @@ pub async fn resolve_live_activity_for_tmux(
     let turn_ref = match precomputed_turn {
         Some(t) => Some(t),
         None => {
-            owned_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+            owned_turn = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await;
             owned_turn.as_ref()
         }
     };
@@ -2964,7 +4026,30 @@ pub async fn resolve_live_activity_for_tmux(
     None
 }
 
+#[derive(Clone)]
+struct CachedLiveReconcile {
+    at: std::time::Instant,
+    input_status: EntityStatus,
+    input_updated_at: chrono::DateTime<Utc>,
+    status: EntityStatus,
+    prompt: Option<metrodeck_protocol::InteractivePromptInfo>,
+    activity: Option<metrodeck_protocol::AgentActivityInfo>,
+}
+
+fn live_reconcile_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedLiveReconcile>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedLiveReconcile>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Reconcile authoritative agent status, interactive prompt, and live descriptive activity.
+///
+/// Reuses the single `tmux capture-pane` output captured during status reconciliation instead of
+/// spawning `capture-pane` twice, and throttles per-agent tmux captures (`900ms` for active
+/// `Working`/`WaitingOnSubagents`, `4500ms` for `Idle`) whenever the stored status/timestamp has
+/// not changed.
 pub async fn reconcile_live_state_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -2973,28 +4058,69 @@ pub async fn reconcile_live_state_from_tmux(
     Option<metrodeck_protocol::InteractivePromptInfo>,
     Option<metrodeck_protocol::AgentActivityInfo>,
 ) {
-    let (status, prompt) = reconcile_status_and_prompt_from_tmux(state, spec).await;
-    if status != EntityStatus::Working {
-        return (status, prompt, None);
+    let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
+    let throttle_ttl = if is_acp {
+        None
+    } else {
+        match spec.status {
+            EntityStatus::Working | EntityStatus::WaitingOnSubagents => {
+                Some(std::time::Duration::from_millis(900))
+            }
+            EntityStatus::Idle => Some(std::time::Duration::from_millis(4500)),
+            _ => None,
+        }
+    };
+
+    if let Some(ttl) = throttle_ttl {
+        if let Ok(guard) = live_reconcile_cache().lock() {
+            if let Some(cached) = guard.get(&spec.entity_id) {
+                if cached.input_status == spec.status
+                    && cached.input_updated_at == spec.updated_at
+                    && cached.at.elapsed() < ttl
+                {
+                    return (
+                        cached.status,
+                        cached.prompt.clone(),
+                        cached.activity.clone(),
+                    );
+                }
+            }
+        }
     }
-    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        let act = state
+
+    let (status, prompt, captured_pane) = reconcile_status_and_prompt_with_pane(state, spec).await;
+    let act = if status != EntityStatus::Working {
+        None
+    } else if is_acp {
+        state
             .acp
-            .live_snapshot(&spec.entity_id)
+            .live_meta(&spec.entity_id)
             .await
-            .and_then(|s| s.activity);
-        return (status, prompt, act);
+            .and_then(|s| s.activity)
+    } else {
+        resolve_live_activity_for_tmux(state, spec, captured_pane.as_deref(), None).await
+    };
+
+    if !is_acp {
+        if let Ok(mut guard) = live_reconcile_cache().lock() {
+            if guard.len() > 512 {
+                let cutoff = std::time::Duration::from_secs(60);
+                guard.retain(|_, v| v.at.elapsed() < cutoff);
+            }
+            guard.insert(
+                spec.entity_id.clone(),
+                CachedLiveReconcile {
+                    at: std::time::Instant::now(),
+                    input_status: spec.status,
+                    input_updated_at: spec.updated_at,
+                    status,
+                    prompt: prompt.clone(),
+                    activity: act.clone(),
+                },
+            );
+        }
     }
-    let sess_name =
-        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-    let pane = crate::tmux::capture_pane_plain_for(
-        &sess_name,
-        spec.execution_target,
-        spec.execution_distro.as_deref(),
-    )
-    .await
-    .ok();
-    let act = resolve_live_activity_for_tmux(state, spec, pane.as_deref(), None).await;
+
     (status, prompt, act)
 }
 
@@ -3002,6 +4128,18 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
 ) -> (EntityStatus, Option<metrodeck_protocol::InteractivePromptInfo>) {
+    let (status, prompt, _) = reconcile_status_and_prompt_with_pane(state, spec).await;
+    (status, prompt)
+}
+
+async fn reconcile_status_and_prompt_with_pane(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> (
+    EntityStatus,
+    Option<metrodeck_protocol::InteractivePromptInfo>,
+    Option<String>,
+) {
     if !matches!(
         spec.status,
         EntityStatus::Idle
@@ -3009,7 +4147,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             | EntityStatus::WaitingOnSubagents
             | EntityStatus::NeedsInput
     ) {
-        return (spec.status, None);
+        return (spec.status, None, None);
     }
 
     let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
@@ -3018,7 +4156,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     // liveness. Scraping tmux here would read "no pane" as "crashed" and heal a live streaming
     // turn (or a pending native permission request) straight to `Idle`.
     if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+        if let Some(snap) = state.acp.live_meta(&spec.entity_id).await {
             let live_status = snap.status.unwrap_or(spec.status);
             // Promotions (`Working` / `NeedsInput`) are always truthful — the manager only sets
             // them when a turn or permission request is genuinely live. A *demotion* to `Idle`
@@ -3029,7 +4167,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 && spec.status.is_mid_turn()
                 && live_status == EntityStatus::Idle;
             if settling {
-                return (spec.status, snap.interactive_prompt);
+                return (spec.status, snap.interactive_prompt, None);
             }
 
             // An ACP turn ending is not the same as the work being over: Claude Code returns
@@ -3040,8 +4178,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             // accepting `Idle`. Scoped to the busy -> idle transition (and to polling an
             // already-awaiting session) so a genuinely idle ACP session stays cheap.
             let was_busy = spec.status.is_mid_turn();
+            let check_idle_bg = spec.status == EntityStatus::Idle
+                && spec.conversation_id.is_some()
+                && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude);
             if live_status == EntityStatus::Idle
-                && was_busy
+                && (was_busy || check_idle_bg)
                 && snap.interactive_prompt.is_none()
             {
                 let act =
@@ -3068,10 +4209,13 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                             "background_active_count": act.active_count,
                         }),
                     );
+                    if next_status == EntityStatus::WaitingOnSubagents {
+                        arm_bg_completion_watcher(state.clone(), spec.entity_id.clone());
+                    }
                 }
-                return (next_status, None);
+                return (next_status, None, None);
             }
-            return (live_status, snap.interactive_prompt);
+            return (live_status, snap.interactive_prompt, None);
         }
         // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
         // closed mid-turn): a lingering busy status is stale and must not strand prompts.
@@ -3098,9 +4242,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     "reason": "acp_session_closed",
                 }),
             );
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         }
-        return (spec.status, None);
+        return (spec.status, None, None);
     }
 
     // Handle `Idle`: if the live tmux pane is actually actively working (e.g. after a daemon
@@ -3117,7 +4261,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         )
         .await
         else {
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         };
 
         if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
@@ -3133,7 +4277,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
             );
-            return (EntityStatus::NeedsInput, Some(prompt_info));
+            return (EntityStatus::NeedsInput, Some(prompt_info), Some(pane));
         }
 
         if pane_looks_busy(&pane) {
@@ -3149,13 +4293,13 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
             );
-            return (EntityStatus::Working, None);
+            return (EntityStatus::Working, None, Some(pane));
         }
 
         // Also check structured AGY/Claude JSONL turn state: if the session is actively awaiting
         // a tool result or streaming a step written within the last 25s, promote back to Working
         // even if tmux was mid-redraw or showing a tall steps checklist.
-        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await {
             if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
                 let _ = state
                     .store
@@ -3169,7 +4313,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::Working, "reconciled_from_jsonl": true }),
                 );
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, Some(pane));
             }
         }
 
@@ -3194,11 +4338,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                         "background_active_count": bg_total,
                     }),
                 );
-                return (EntityStatus::WaitingOnSubagents, None);
+                return (EntityStatus::WaitingOnSubagents, None, Some(pane));
             }
         }
 
-        return (EntityStatus::Idle, None);
+        return (EntityStatus::Idle, None, Some(pane));
     }
 
     // Handle `NeedsInput`: verify whether an MCP ask_user/access_request is still pending OR
@@ -3207,7 +4351,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     // to `Working` (if busy) or `Idle` and notify clients to clear stale permission cards!
     if spec.status == EntityStatus::NeedsInput {
         if has_pending_agent_question_or_access(state, &spec.entity_id) {
-            return (EntityStatus::NeedsInput, None);
+            return (EntityStatus::NeedsInput, None, None);
         }
         let sess_name =
             crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
@@ -3220,7 +4364,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         .ok();
         if let Some(ref pane) = pane_opt {
             if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(pane) {
-                return (EntityStatus::NeedsInput, Some(prompt_info));
+                return (EntityStatus::NeedsInput, Some(prompt_info), pane_opt);
             }
         }
         // Grace window right after status flipped to NeedsInput unless pane is clearly idle.
@@ -3229,7 +4373,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             .map(pane_looks_idle_prompt)
             .unwrap_or(false);
         if age_secs < 2 && !clearly_idle {
-            return (EntityStatus::NeedsInput, None);
+            return (EntityStatus::NeedsInput, None, pane_opt);
         }
         let next_status = match pane_opt.as_deref() {
             Some(p) if pane_looks_busy(p) && !pane_looks_idle_prompt(p) => EntityStatus::Working,
@@ -3261,7 +4405,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 "reason": "interactive_prompt_cleared",
             }),
         );
-        return (next_status, None);
+        return (next_status, None, pane_opt);
     }
 
     // Handle `WaitingOnSubagents`: if the main turn woke up reactively (busy chrome visible),
@@ -3291,7 +4435,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
                 );
-                return (EntityStatus::NeedsInput, Some(prompt_info));
+                return (EntityStatus::NeedsInput, Some(prompt_info), pane_opt);
             }
             if pane_looks_busy(pane) {
                 let _ = state
@@ -3306,15 +4450,29 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
                 );
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, pane_opt);
             }
         }
+        // Parent turn is sitting at its prompt while background subagents run — if queued
+        // prompts are waiting, drive the next one right away instead of stranding it until
+        // every background task finishes.
+        let has_runnable_queued = list_queued_prompts(&spec.entity_id)
+            .iter()
+            .any(|q| q.waiting_for_infra.is_none());
+        if has_runnable_queued
+            && !is_turn_watcher_active(&spec.entity_id)
+            && state.config.enable_local_agent_exec
+            && !has_pending_agent_question_or_access(state, &spec.entity_id)
+            && dispatch_next_queued_prompt(state, spec)
+        {
+            return (EntityStatus::Working, None, pane_opt);
+        }
         if age_secs < 3 {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         let act = crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
         if act.active_count > 0 {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         // `collect_agent_background_activity` sees OS shells and child sessions; Claude Code's
         // own in-flight agents only ever show up on screen, so check the pane too before healing.
@@ -3322,7 +4480,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             .as_deref()
             .is_some_and(crate::tmux::pane_has_running_subagents)
         {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         let (next_status, live_prompt) = match pane_opt.as_deref() {
             Some(pane) => match crate::tmux::detect_interactive_prompt_in_pane(pane) {
@@ -3348,7 +4506,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 "background_activity": serde_json::Value::Null,
             }),
         );
-        return (next_status, live_prompt);
+        return (next_status, live_prompt, pane_opt);
     }
 
     let sess_name =
@@ -3379,9 +4537,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     "reason": "tmux_unavailable",
                 }),
             );
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         }
-        return (EntityStatus::Working, None);
+        return (EntityStatus::Working, None, None);
     };
 
     if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
@@ -3398,7 +4556,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             spec.project_id.clone(),
             json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
         );
-        return (EntityStatus::NeedsInput, Some(prompt_info));
+        return (EntityStatus::NeedsInput, Some(prompt_info), Some(pane));
     }
 
     // Grace window right after a prompt is submitted (or while an active turn watcher is
@@ -3409,11 +4567,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         .any(|q| q.waiting_for_infra.is_none());
     let watcher_active = is_turn_watcher_active(&spec.entity_id);
     if age_secs < 4 || (has_runnable_queued && watcher_active) {
-        return (EntityStatus::Working, None);
+        return (EntityStatus::Working, None, Some(pane));
     }
 
     if pane_looks_idle_prompt(&pane) {
-        let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+        let runtime_turn = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await;
         let jsonl_quiet = match runtime_turn {
             None => true,
             Some(ref ct) => {
@@ -3434,7 +4592,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 && state.config.enable_local_agent_exec
                 && dispatch_next_queued_prompt(state, spec)
             {
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, Some(pane));
             }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
                 && (crate::tmux::parse_tui_background_dock(&pane).2 > 0
@@ -3457,11 +4615,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": next_status, "reconciled_from_tmux": true }),
             );
-            return (next_status, None);
+            return (next_status, None, Some(pane));
         }
     }
 
-    (EntityStatus::Working, None)
+    (EntityStatus::Working, None, Some(pane))
 }
 
 /// Reconcile a session stuck in `EntityStatus::Working`, `EntityStatus::WaitingOnSubagents`,
@@ -3474,11 +4632,53 @@ pub async fn reconcile_working_status_from_tmux(
     reconcile_status_and_prompt_from_tmux(state, spec).await.0
 }
 
+/// Arm a background completion watcher for a session promoted to `WaitingOnSubagents`
+/// outside the turn runner (e.g. via `/background` or ACP/tmux reconcile).
+pub(crate) fn arm_bg_completion_watcher(state: AppState, agent_id: String) {
+    let gen_id = current_watcher_gen(&agent_id);
+    spawn_bg_completion_watcher(state, agent_id, gen_id);
+}
+
+fn bg_watcher_active_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct BgWatcherGuard(String);
+
+impl BgWatcherGuard {
+    fn try_acquire(agent_id: &str) -> Option<Self> {
+        let mut guard = bg_watcher_active_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.insert(agent_id.to_string()) {
+            Some(Self(agent_id.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for BgWatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = bg_watcher_active_set().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Poll an agent in `EntityStatus::WaitingOnSubagents` every few seconds until its background
 /// shells / direct child subagents exit, then automatically heal its status back to `Idle`
 /// (or `NeedsInput`). Stops immediately if superseded by a new prompt/interrupt (`gen_id`).
+/// Deduplicated per `agent_id` so repeated triggers never stack parallel 3s polling loops.
 fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: u64) {
+    let Some(_guard) = BgWatcherGuard::try_acquire(&agent_id) else {
+        return;
+    };
     tokio::spawn(async move {
+        let _guard = _guard;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -3503,11 +4703,48 @@ fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: 
 }
 
 /// Normalize pane snapshots for stability comparison while preserving elapsed timers and token
-/// counters so active progress in Claude / AGY / Codex is never masked away.
+/// counters for active parent turns, while ignoring background-subagent drawer ticks (below
+/// the input prompt) and animating `Waiting for N background agents to finish` status glyphs
+/// once the parent turn itself is no longer busy.
 fn normalize_pane_for_stability(pane: &str) -> String {
+    let busy = pane_looks_busy(pane);
+    let raw_lines: Vec<&str> = pane.lines().map(str::trim_end).collect();
+    let keep_end = if !busy {
+        let bottom_up: Vec<&str> = raw_lines
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .take(32)
+            .collect();
+        if let Some(prompt_idx_from_bottom) = find_active_tui_prompt_index(&bottom_up) {
+            let mut seen_non_empty = 0usize;
+            let mut cut = raw_lines.len();
+            for (i, line) in raw_lines.iter().enumerate().rev() {
+                if !line.trim().is_empty() {
+                    if seen_non_empty == prompt_idx_from_bottom {
+                        cut = i + 1;
+                        break;
+                    }
+                    seen_non_empty += 1;
+                }
+            }
+            cut
+        } else {
+            raw_lines.len()
+        }
+    } else {
+        raw_lines.len()
+    };
+
     let mut out = String::with_capacity(pane.len());
-    for line in pane.lines() {
-        out.push_str(line.trim_end());
+    for line in &raw_lines[..keep_end] {
+        let trimmed = line.trim();
+        if !busy && is_waiting_for_bg_agents_status_line(trimmed) {
+            out.push_str("__waiting_for_bg_agents__");
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
     }
     out
@@ -3548,14 +4785,16 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             // failed capture below would kill this watcher and strand the queue forever.
             let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
             let (looks_idle, live_prompt_visible) = if is_acp {
+                let has_perm = state.acp.has_pending_permission(&spec.entity_id).await;
+                let has_turn = state.acp.has_active_turn(&spec.entity_id).await;
                 let acp_status = state
                     .acp
-                    .live_snapshot(&spec.entity_id)
+                    .live_meta(&spec.entity_id)
                     .await
                     .and_then(|s| s.status);
                 (
-                    !matches!(acp_status, Some(EntityStatus::Working)),
-                    matches!(acp_status, Some(EntityStatus::NeedsInput)),
+                    !has_turn && !has_perm && !matches!(acp_status, Some(EntityStatus::Working)),
+                    has_perm || matches!(acp_status, Some(EntityStatus::NeedsInput)),
                 )
             } else {
                 let sess_name = crate::tmux::tmux_session_name(
@@ -3582,7 +4821,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             if looks_idle {
                 // ACP turn completion is explicit, so there is no JSONL flush to wait out.
                 let jsonl_quiet = is_acp || {
-                    match crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
+                    match crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await {
                         None => true,
                         Some(ref ct) => {
                             (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
@@ -3593,35 +4832,78 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                 if jsonl_quiet {
                     idle_ticks += 1;
                     if idle_ticks >= 2 {
-                        if let Some((next_item, remaining)) =
-                            pop_next_runnable_queued_prompt(&state, &agent_id)
-                        {
-                            let _ = emit_queue_updated(
-                                &state,
-                                &agent_id,
-                                spec.project_id.clone(),
-                                &remaining,
-                            );
-                            record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                            let _ = state
-                                .store
-                                .update_agent_session_status(&agent_id, EntityStatus::Working);
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": next_item.prompt,
-                                    "source": next_item.source,
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                    "dequeued_id": next_item.id,
-                                }),
-                            );
-                            drop(_guard);
-                            run_unified_agent_turn(state, agent_id, next_item.prompt).await;
+                        let next_dispatch = {
+                            let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                            let _dispatch_guard = dispatch_lock.lock().await;
+                            if current_watcher_gen(&agent_id) != gen_id {
+                                return;
+                            }
+                            if let Some((next_item, remaining)) =
+                                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+                            {
+                                let _ = emit_queue_updated(
+                                    &state,
+                                    &agent_id,
+                                    spec.project_id.clone(),
+                                    &remaining,
+                                );
+                                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                                let _ = state
+                                    .store
+                                    .update_agent_session_status(&agent_id, EntityStatus::Working);
+                                let _ = state
+                                    .store
+                                    .update_entity_status(&agent_id, EntityStatus::Working);
+                                let _ = state.store.append_event(
+                                    "agent.status_changed",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({ "agent_id": agent_id, "status": EntityStatus::Working }),
+                                );
+                                let ev_seq = state
+                                    .store
+                                    .append_event(
+                                        "agent.prompted",
+                                        Some(agent_id.clone()),
+                                        spec.project_id.clone(),
+                                        json!({
+                                            "agent_id": agent_id,
+                                            "sandbox_id": spec.sandbox_id,
+                                            "prompt": next_item.prompt,
+                                            "source": next_item.source,
+                                            "forwarded_to_lockai": false,
+                                            "local_exec_spawned": true,
+                                            "dequeued_id": next_item.id,
+                                        }),
+                                    )
+                                    .ok()
+                                    .map(|ev| ev.seq);
+                                maybe_record_prompt_receipt(
+                                    &state,
+                                    &agent_id,
+                                    next_item.command_id.as_deref(),
+                                    &next_item.prompt,
+                                    ev_seq,
+                                );
+                                Some((next_item, ev_seq))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((next_item, ev_seq)) = next_dispatch {
+                            // Keep `_guard` held across the handoff into `run_unified_agent_turn_with_checkpoint`
+                            // so there is zero gap where `is_turn_watcher_active` drops to 0 and the
+                            // SQLite checkpoint stays durable until delivery succeeds.
+                            run_unified_agent_turn_with_checkpoint(
+                                state,
+                                agent_id,
+                                next_item.prompt,
+                                next_item.command_id,
+                                ev_seq,
+                                Some(next_item.id),
+                                None,
+                            )
+                            .await;
                         }
                         return;
                     }
@@ -3918,7 +5200,16 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
             let orig = cp.prompt.clone();
             tokio::spawn(async move {
                 let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
-                run_acp_agent_turn_inner(bg_state, aid, resume_prompt, orig, next_attempts).await;
+                run_acp_agent_turn_inner(
+                    bg_state,
+                    aid,
+                    resume_prompt,
+                    orig,
+                    next_attempts,
+                    None,
+                    None,
+                )
+                .await;
             });
         }
     }
@@ -3941,19 +5232,52 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
                     spec.project_id.clone(),
                     &remaining,
                 );
+                record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
                 let _ = state
                     .store
                     .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "agent_id": spec.entity_id, "status": EntityStatus::Working, "transport": "acp" }),
+                );
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": spec.entity_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &spec.entity_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
+                );
                 resumed_agents.insert(spec.entity_id.clone());
                 let bg_state = state.clone();
                 let aid = spec.entity_id.clone();
                 let p = next_item.prompt;
+                let cmd_id = next_item.command_id;
                 tokio::spawn(async move {
                     let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
-                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0).await;
+                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0, cmd_id, ev_seq).await;
                 });
             }
         }
@@ -3962,8 +5286,23 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
     resumed_agents.len()
 }
 
-async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
-    run_acp_agent_turn_inner(state, agent_id, initial_prompt.clone(), initial_prompt, 0).await;
+async fn run_acp_agent_turn(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+) {
+    run_acp_agent_turn_inner(
+        state,
+        agent_id,
+        initial_prompt.clone(),
+        initial_prompt,
+        0,
+        initial_command_id,
+        initial_prompted_seq,
+    )
+    .await;
 }
 
 async fn run_acp_agent_turn_inner(
@@ -3972,10 +5311,14 @@ async fn run_acp_agent_turn_inner(
     initial_prompt: String,
     initial_original_prompt: String,
     initial_resume_attempts: u32,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
 ) {
     let mut prompt = initial_prompt;
     let mut original_prompt = initial_original_prompt;
     let mut resume_attempts = initial_resume_attempts;
+    let mut command_id = initial_command_id;
+    let mut _prompted_seq = initial_prompted_seq;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
@@ -4000,7 +5343,10 @@ async fn run_acp_agent_turn_inner(
         };
 
         let started = std::time::Instant::now();
-        let acp_res = state.acp.run_prompt(&state, &agent_id, &effective_prompt).await;
+        let acp_res = state
+            .acp
+            .run_prompt_with_command_id(&state, &agent_id, &effective_prompt, command_id.as_deref())
+            .await;
         let duration_seconds = started.elapsed().as_secs_f64();
 
         if current_watcher_gen(&agent_id) != gen_id {
@@ -4092,6 +5438,101 @@ async fn run_acp_agent_turn_inner(
         } else {
             EntityStatus::Error
         };
+
+        // BEFORE flipping SQLite/entity/live status to `Idle` or `WaitingOnSubagents`, pop any
+        // next runnable queued prompt under `agent_prompt_dispatch_lock` + `watcher_gen` check
+        // so tail-drain can never race `interrupt_agent` or a concurrent Force Send and lose an item.
+        if ok
+            && stop_reason != "cancelled"
+            && matches!(
+                next_status,
+                EntityStatus::Idle | EntityStatus::WaitingOnSubagents
+            )
+        {
+            let next_queued = {
+                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                let _dispatch_guard = dispatch_lock.lock().await;
+                if current_watcher_gen(&agent_id) != gen_id {
+                    return;
+                }
+                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+            };
+            if let Some((next_item, remaining)) = next_queued {
+                let _ = state.store.broadcast_ephemeral_event(
+                    "agent.transcript_updated",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "streaming": false,
+                        "transport": "acp",
+                        "duration_seconds": duration_seconds,
+                    }),
+                );
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::Working);
+                let _ = state
+                    .store
+                    .update_entity_status(&agent_id, EntityStatus::Working);
+                state
+                    .acp
+                    .set_live_status(&agent_id, EntityStatus::Working)
+                    .await;
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "status": EntityStatus::Working,
+                        "transport": "acp",
+                    }),
+                );
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &agent_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
+                );
+                // Persist ACP in-flight checkpoint before releasing the deferred queue checkpoint.
+                save_acp_inflight_checkpoint(
+                    &state,
+                    &agent_id,
+                    &next_item.prompt,
+                    0,
+                );
+                ack_inflight_delivery_checkpoint(&state, Some(&next_item.id));
+                prompt = next_item.prompt.clone();
+                original_prompt = next_item.prompt;
+                command_id = next_item.command_id;
+                _prompted_seq = ev_seq;
+                resume_attempts = 0;
+                continue;
+            }
+        }
+
         let _ = state
             .store
             .update_agent_session_status(&agent_id, next_status);
@@ -4118,7 +5559,7 @@ async fn run_acp_agent_turn_inner(
         if next_status == EntityStatus::WaitingOnSubagents {
             spawn_bg_completion_watcher(state.clone(), agent_id.clone(), gen_id);
         }
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.clone()),
             spec.project_id.clone(),
@@ -4129,29 +5570,10 @@ async fn run_acp_agent_turn_inner(
                 "duration_seconds": duration_seconds,
             }),
         );
-
-        if ok && stop_reason != "cancelled" {
-            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
-                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
-                let _ = state.store.append_event(
-                    "agent.prompted",
-                    Some(agent_id.clone()),
-                    spec.project_id.clone(),
-                    json!({
-                        "agent_id": agent_id,
-                        "sandbox_id": spec.sandbox_id,
-                        "prompt": next_item.prompt,
-                        "source": next_item.source,
-                        "forwarded_to_lockai": false,
-                        "local_exec_spawned": true,
-                        "dequeued_id": next_item.id,
-                    }),
-                );
-                prompt = next_item.prompt.clone();
-                original_prompt = next_item.prompt;
-                resume_attempts = 0;
-                continue;
-            }
+        if !ok && stop_reason != "cancelled" {
+            let fail_reason = format!("ACP turn failed (stop_reason={stop_reason})");
+            notify_sender_of_delivery_failure(&state, &spec, &original_prompt, None, &fail_reason)
+                .await;
         }
         return;
     }
@@ -4174,11 +5596,241 @@ pub(crate) fn jsonl_settle_quiet_ms(
     }
 }
 
+/// Runtime-aware JSONL settle window. AGY's background executor needs slightly longer after
+/// writing `PLANNER_RESPONSE (DONE)` before accepting the next `USER_INPUT` without rejecting
+/// with `executor has not processed the previous input yet`.
+pub(crate) fn jsonl_settle_quiet_ms_for_runtime(
+    runtime: &AgentRuntime,
+    ct: &crate::transcript::ClaudeJsonlTurnState,
+    idle_prompt_now: bool,
+) -> u64 {
+    if matches!(runtime, AgentRuntime::Agy) {
+        if idle_prompt_now
+            && !ct.awaiting_tool_result
+            && crate::transcript::is_terminal_claude_stop_reason(ct.last_stop_reason.as_deref())
+        {
+            900
+        } else {
+            1200
+        }
+    } else {
+        jsonl_settle_quiet_ms(ct, idle_prompt_now)
+    }
+}
+
+/// Inputs for deciding whether a live tmux turn has genuinely completed and settled.
+#[derive(Debug, Clone)]
+pub(crate) struct TmuxTurnCompletionCheck<'a> {
+    pub runtime: &'a AgentRuntime,
+    pub saw_change: bool,
+    pub saw_busy: bool,
+    pub saw_jsonl_growth: bool,
+    pub has_non_echo_delta: bool,
+    pub idle_prompt_now: bool,
+    pub stable_ticks: u32,
+    pub elapsed_ms: u64,
+    pub runtime_turn: Option<&'a crate::transcript::ClaudeJsonlTurnState>,
+}
+
+/// Pure decision function for tmux turn completion.
+///
+/// Prevents two real-world AGY failure modes:
+/// 1. **Stale terminal JSONL from Turn N-1**: `transcript.jsonl` still ends with the previous
+///    turn's `PLANNER_RESPONSE (DONE)` until AGY flushes the new `USER_INPUT`. Requiring
+///    `saw_jsonl_growth` before trusting `has_fresh_terminal_jsonl` stops Turn N from declaring
+///    victory at 700ms and pasting Turn N+1 straight into AGY's busy executor.
+/// 2. **Prompt-echo-only startup beat**: pasting a prompt mutates the pane immediately (`saw_change`),
+///    before AGY draws its spinner or writes JSONL. On AGY, wait up to 5s / 6 stable ticks before
+///    concluding an unstarted turn finished with no output.
+pub(crate) fn should_complete_tmux_turn(input: &TmuxTurnCompletionCheck<'_>) -> bool {
+    let is_agy = matches!(input.runtime, AgentRuntime::Agy);
+    let has_fresh_terminal_jsonl = input.saw_jsonl_growth
+        && input.runtime_turn.is_some_and(|ct| {
+            !ct.awaiting_tool_result
+                && crate::transcript::is_terminal_claude_stop_reason(
+                    ct.last_stop_reason.as_deref(),
+                )
+        });
+
+    if input.saw_change {
+        let agy_unstarted = is_agy
+            && !input.saw_busy
+            && !input.saw_jsonl_growth
+            && !input.has_non_echo_delta;
+        if agy_unstarted && (input.elapsed_ms < 5_000 || input.stable_ticks < 6) {
+            return false;
+        }
+
+        let required = if input.idle_prompt_now && has_fresh_terminal_jsonl {
+            if is_agy { 2 } else { 1 }
+        } else if input.idle_prompt_now {
+            if is_agy { 3 } else { 2 }
+        } else {
+            4
+        };
+        if input.stable_ticks < required {
+            return false;
+        }
+        if let Some(ct) = input.runtime_turn {
+            let quiet_ms =
+                jsonl_settle_quiet_ms_for_runtime(input.runtime, ct, input.idle_prompt_now);
+            if ct.mtime_age_ms < quiet_ms {
+                return false;
+            }
+        }
+        true
+    } else if input.elapsed_ms >= 20_000 {
+        if let Some(ct) = input.runtime_turn {
+            let quiet_ms =
+                jsonl_settle_quiet_ms_for_runtime(input.runtime, ct, input.idle_prompt_now);
+            if ct.mtime_age_ms < quiet_ms {
+                return false;
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// After sending `Escape` / `Ctrl+C` (either for an immediate steer OR a standalone Stop right
+/// before a fast follow-up prompt), wait until the TUI's active turn chrome actually clears
+/// (bounded so we never stall) instead of pasting blindly into an aborting TUI.
+async fn wait_after_interrupt_before_paste(spec: &AgentSessionSpec) {
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        return;
+    }
+    let is_agy = matches!(spec.runtime, AgentRuntime::Agy);
+    let is_claude = matches!(spec.runtime, AgentRuntime::Claude);
+    let max_polls = if is_agy || is_claude { 12 } else { 6 };
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    for _ in 0..max_polls {
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            break;
+        };
+        if !pane_looks_busy(&pane) {
+            if is_agy {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            } else if is_claude {
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+            }
+            crate::tmux::clear_recent_interrupt(&spec.entity_id);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    }
+}
+
+enum ExecutorRetryWaitOutcome {
+    Ready,
+    Superseded,
+    InteractivePrompt(metrodeck_protocol::InteractivePromptInfo),
+    TimedOut,
+}
+
+/// Wait for an AGY/tmux executor that rejected input with `executor has not processed the previous
+/// input yet` to genuinely finish its in-flight turn and settle before retrying delivery.
+async fn wait_for_executor_ready_for_retry(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    session_name: &str,
+    gen_id: u64,
+    attempt: u32,
+) -> ExecutorRetryWaitOutcome {
+    let min_backoff_ms = (1200u64 + (attempt as u64).saturating_mul(600)).min(3000);
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_secs(90);
+    let mut prev_norm = String::new();
+    let mut quiet_ticks: u32 = 0;
+
+    while start.elapsed() < max_wait {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if current_watcher_gen(&spec.entity_id) != gen_id {
+            return ExecutorRetryWaitOutcome::Superseded;
+        }
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            session_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            return ExecutorRetryWaitOutcome::TimedOut;
+        };
+        if let Some(info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+            return ExecutorRetryWaitOutcome::InteractivePrompt(info);
+        }
+        let norm = normalize_pane_for_stability(&pane);
+        let pane_changed = norm != prev_norm;
+        if pane_changed {
+            prev_norm = norm;
+            quiet_ticks = 0;
+            continue;
+        }
+        if pane_looks_busy(&pane) {
+            quiet_ticks = 0;
+            continue;
+        }
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await {
+            if ct.awaiting_tool_result
+                || ct.last_stop_reason.as_deref() == Some("tool_use")
+                || ct.mtime_age_ms < 1200
+            {
+                quiet_ticks = 0;
+                continue;
+            }
+        }
+        quiet_ticks += 1;
+        if start.elapsed().as_millis() as u64 >= min_backoff_ms && quiet_ticks >= 3 {
+            return ExecutorRetryWaitOutcome::Ready;
+        }
+    }
+
+    ExecutorRetryWaitOutcome::TimedOut
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
-async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+async fn run_unified_agent_turn(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+) {
+    run_unified_agent_turn_with_checkpoint(
+        state,
+        agent_id,
+        initial_prompt,
+        initial_command_id,
+        initial_prompted_seq,
+        None,
+        None,
+    )
+    .await;
+}
+
+async fn run_unified_agent_turn_with_checkpoint(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+    mut inflight_checkpoint_id: Option<String>,
+    mut sender_entity_id: Option<String>,
+) {
+    const MAX_EXECUTOR_BUSY_RETRIES: u32 = 4;
+
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
     let init_spec = state.store.get_agent_session(&agent_id).ok();
     if init_spec
@@ -4186,18 +5838,33 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
         .unwrap_or(false)
     {
-        run_acp_agent_turn(state, agent_id, initial_prompt).await;
+        // ACP maintains its own durable `acp_inflight_checkpoint`; clear the queue checkpoint
+        // right as ACP takes ownership.
+        ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.as_deref());
+        run_acp_agent_turn(
+            state,
+            agent_id,
+            initial_prompt,
+            initial_command_id,
+            initial_prompted_seq,
+        )
+        .await;
         return;
     }
     let (init_target, init_distro) = init_spec
         .map(|s| (s.execution_target, s.execution_distro))
         .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
     if !crate::tmux::tmux_available_for(init_target, init_distro.as_deref()).await {
+        ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.as_deref());
         run_local_agent_turn(state, agent_id, initial_prompt).await;
         return;
     }
 
     let mut prompt = initial_prompt;
+    let mut command_id = initial_command_id;
+    let mut prompted_seq = initial_prompted_seq;
+    let mut pending_effective_prompt: Option<String> = None;
+    let mut executor_busy_retries: u32 = 0;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
@@ -4211,14 +5878,25 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             *entry
         };
 
-        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
-            format!("{notice}\n\n{prompt}")
-        } else {
-            prompt.clone()
+        let effective_prompt = match pending_effective_prompt.take() {
+            Some(ep) => ep,
+            None => {
+                if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+                    format!("{notice}\n\n{prompt}")
+                } else {
+                    prompt.clone()
+                }
+            }
         };
+
+        // Snapshot JSONL stamp BEFORE pasting so we can distinguish fresh turn output from a
+        // previous turn's stale `PLANNER_RESPONSE (DONE)` / `end_turn` record.
+        let initial_jsonl_stamp =
+            crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
 
         let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
+            Err(first_err) if crate::tmux::is_tmux_executor_busy_error(&first_err) => Err(first_err),
             Err(first_err) => {
                 // Retry once after a brief beat in case tmux was mid-recreation.
                 // NEVER silently fall back to headless `run_local_agent_turn` when tmux is active,
@@ -4230,17 +5908,188 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     "tmux prompt delivery failed; retrying once"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                crate::tmux::send_prompt_to_tmux(&state, &agent_id, &prompt).await
+                crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await
             }
         };
         let (session_name, before, _created) = match send_res {
-            Ok(res) => res,
+            Ok(res) => {
+                // Delivery into live tmux succeeded — now safe to delete the durable in-flight checkpoint.
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
+                res
+            }
+            Err(err_msg) if crate::tmux::is_tmux_executor_busy_error(&err_msg) => {
+                let sess_name = crate::tmux::tmux_session_name(
+                    &agent_id,
+                    spec.clawtree_session.as_deref(),
+                );
+                if executor_busy_retries < MAX_EXECUTOR_BUSY_RETRIES {
+                    executor_busy_retries += 1;
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        attempt = executor_busy_retries,
+                        max_attempts = MAX_EXECUTOR_BUSY_RETRIES,
+                        error = %err_msg,
+                        "AGY executor busy during prompt delivery; waiting for prior turn to finish before retrying"
+                    );
+                    match wait_for_executor_ready_for_retry(
+                        &state,
+                        &spec,
+                        &sess_name,
+                        gen_id,
+                        executor_busy_retries,
+                    )
+                    .await
+                    {
+                        ExecutorRetryWaitOutcome::Ready => {
+                            pending_effective_prompt = Some(effective_prompt);
+                            continue;
+                        }
+                        ExecutorRetryWaitOutcome::Superseded => {
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            ack_inflight_delivery_checkpoint(
+                                &state,
+                                inflight_checkpoint_id.take().as_deref(),
+                            );
+                            let is_stopped = state
+                                .store
+                                .get_agent_session(&agent_id)
+                                .map(|s| s.status == EntityStatus::Stopped)
+                                .unwrap_or(true);
+                            if !is_stopped {
+                                let (_, items) = push_front_queued_prompt_with_command_id(
+                                    &state,
+                                    &agent_id,
+                                    prompt,
+                                    "retry_deferred".into(),
+                                    command_id,
+                                );
+                                let _ = emit_queue_updated(
+                                    &state,
+                                    &agent_id,
+                                    spec.project_id.clone(),
+                                    &items,
+                                );
+                            }
+                            return;
+                        }
+                        ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            let (_, items) = push_front_queued_prompt_with_command_id(
+                                &state,
+                                &agent_id,
+                                prompt,
+                                "retry_deferred".into(),
+                                command_id,
+                            );
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &items,
+                            );
+                            let _ = state
+                                .store
+                                .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state
+                                .store
+                                .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state.store.append_event(
+                                "agent.interactive_prompt",
+                                Some(agent_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": agent_id,
+                                    "prompt": prompt_info,
+                                    "kind": prompt_info.kind,
+                                    "prompt_text": prompt_info.prompt_text,
+                                    "options": prompt_info.options,
+                                    "tool_name": prompt_info.tool_name,
+                                }),
+                            );
+                            let _ = state.store.append_event(
+                                "agent.status_changed",
+                                Some(agent_id),
+                                spec.project_id,
+                                json!({ "status": EntityStatus::NeedsInput }),
+                            );
+                            return;
+                        }
+                        ExecutorRetryWaitOutcome::TimedOut => {}
+                    }
+                }
+                tracing::error!(
+                    agent_id = %agent_id,
+                    attempts = executor_busy_retries,
+                    error = %err_msg,
+                    "AGY executor remained busy after retries; preserving prompt at front of queue"
+                );
+                emit_prompt_retracted(
+                    &state,
+                    &agent_id,
+                    spec.project_id.clone(),
+                    prompted_seq,
+                );
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
+                let (_, items) = push_front_queued_prompt_with_command_id(
+                    &state,
+                    &agent_id,
+                    prompt,
+                    "retry_deferred".into(),
+                    command_id,
+                );
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::Idle);
+                let _ = state
+                    .store
+                    .update_entity_status(&agent_id, EntityStatus::Idle);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(agent_id),
+                    spec.project_id,
+                    json!({ "status": EntityStatus::Idle, "reason": "executor_busy_requeued" }),
+                );
+                return;
+            }
             Err(err_msg) => {
                 tracing::error!(
                     agent_id = %agent_id,
                     error = %err_msg,
-                    "tmux prompt delivery failed after retry"
+                    "tmux prompt delivery failed after retry; preserving prompt at front of queue"
                 );
+                emit_prompt_retracted(
+                    &state,
+                    &agent_id,
+                    spec.project_id.clone(),
+                    prompted_seq,
+                );
+                let is_stopped = state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Stopped)
+                    .unwrap_or(true);
+                if !is_stopped {
+                    let (_, items) = push_front_queued_prompt_with_command_id(
+                        &state,
+                        &agent_id,
+                        prompt.clone(),
+                        "delivery_failed".into(),
+                        command_id,
+                    );
+                    let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+                }
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 let _ = state
                     .store
                     .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
@@ -4253,17 +6102,25 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     spec.project_id.clone(),
                     json!({
                         "agent_id": agent_id,
-                        "output": format!("Failed to deliver prompt to live tmux session: {err_msg}"),
+                        "output": format!("Failed to deliver prompt to live tmux session (preserved in queue): {err_msg}"),
                         "ok": false,
                         "mode": "tmux",
                     }),
                 );
                 let _ = state.store.append_event(
                     "agent.status_changed",
-                    Some(agent_id),
-                    spec.project_id,
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
                     json!({ "status": EntityStatus::NeedsInput }),
                 );
+                notify_sender_of_delivery_failure(
+                    &state,
+                    &spec,
+                    &prompt,
+                    sender_entity_id.take().as_deref(),
+                    &err_msg,
+                )
+                .await;
                 return;
             }
         };
@@ -4278,6 +6135,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         let mut last_snapshot = before.clone();
         let mut last_norm = normalize_pane_for_stability(&before);
         let mut saw_change = false;
+        let mut saw_busy = false;
+        let mut saw_jsonl_growth = false;
+        let mut rejected_by_busy_executor = false;
         let mut stable_ticks: u32 = 0;
         let mut detected_interactive_prompt: Option<metrodeck_protocol::InteractivePromptInfo> = None;
         let mut last_transcript_ping = std::time::Instant::now()
@@ -4287,7 +6147,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_emitted_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
-        let mut last_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
+        let mut last_jsonl_stamp = initial_jsonl_stamp;
         let max_turn_wait = std::time::Duration::from_secs(1800);
 
         while started.elapsed() < max_turn_wait {
@@ -4307,20 +6167,37 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             let prompt_info = crate::tmux::detect_interactive_prompt_in_pane(&cur);
             let cur_norm = normalize_pane_for_stability(&cur);
-            let cur_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
+            let cur_jsonl_stamp =
+                crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
             let jsonl_grew = cur_jsonl_stamp.is_some() && cur_jsonl_stamp != last_jsonl_stamp;
             if jsonl_grew {
                 last_jsonl_stamp = cur_jsonl_stamp;
                 saw_change = true;
+                saw_jsonl_growth = true;
             }
 
             let pane_changed = cur_norm != last_norm;
+            last_snapshot = cur;
             if pane_changed || jsonl_grew {
                 if pane_changed {
-                    last_snapshot = cur;
                     last_norm = cur_norm;
                     saw_change = true;
                     stable_ticks = 0;
+                }
+                // Layer 2 safety net: if AGY asynchronously prints `Failed to send message:
+                // executor has not processed the previous input yet` 0.5-12s after `Enter`
+                // without starting this turn in JSONL, catch it and wait/retry instead of
+                // silently dropping the prompt!
+                if matches!(spec.runtime, AgentRuntime::Agy)
+                    && !saw_jsonl_growth
+                    && started.elapsed() < std::time::Duration::from_secs(12)
+                    && crate::tmux::pane_shows_new_executor_busy_rejection(&before, &last_snapshot)
+                {
+                    rejected_by_busy_executor = true;
+                    break;
+                }
+                if pane_looks_busy(&last_snapshot) {
+                    saw_busy = true;
                 }
                 let cur_activity =
                     resolve_live_activity_for_tmux(&state, &spec, Some(&last_snapshot), None).await;
@@ -4334,7 +6211,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     last_transcript_ping = std::time::Instant::now();
                     last_activity_emit = std::time::Instant::now();
                     last_emitted_activity = cur_activity.clone();
-                    let _ = state.store.append_event(
+                    let _ = state.store.broadcast_ephemeral_event(
                         "agent.transcript_updated",
                         Some(agent_id.clone()),
                         spec.project_id.clone(),
@@ -4366,7 +6243,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             // EXCEPT if the live tmux pane has been stably at its idle prompt for >=2s AND the JSONL
             // has been quiet for >=3.5s (e.g. user pressed Esc in tmux or a tool aborted cleanly).
             let idle_prompt_now = pane_looks_idle_prompt(&last_snapshot);
-            let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
+            let runtime_turn =
+                crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await;
             if let Some(ref ct) = runtime_turn {
                 let jsonl_active =
                     ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
@@ -4379,6 +6257,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         continue;
                     }
                     saw_change = true;
+                    saw_busy = true;
                     stable_ticks = 0;
                     let cur_activity = resolve_live_activity_for_tmux(
                         &state,
@@ -4392,7 +6271,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     {
                         last_activity_emit = std::time::Instant::now();
                         last_emitted_activity = cur_activity.clone();
-                        let _ = state.store.append_event(
+                        let _ = state.store.broadcast_ephemeral_event(
                             "agent.transcript_updated",
                             Some(agent_id.clone()),
                             spec.project_id.clone(),
@@ -4410,6 +6289,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             // Never prematurely time out while busy chrome/spinners are visible.
             if pane_looks_busy(&last_snapshot) {
                 saw_change = true;
+                saw_busy = true;
                 stable_ticks = 0;
                 let cur_activity = resolve_live_activity_for_tmux(
                     &state,
@@ -4439,38 +6319,164 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             if saw_change {
                 stable_ticks += 1;
-                let has_terminal_jsonl = runtime_turn.as_ref().is_some_and(|ct| {
-                    !ct.awaiting_tool_result
-                        && crate::transcript::is_terminal_claude_stop_reason(
-                            ct.last_stop_reason.as_deref(),
-                        )
-                });
-                let required = if idle_prompt_now && has_terminal_jsonl {
-                    1
-                } else if idle_prompt_now {
-                    2
-                } else {
-                    4
-                };
-                if stable_ticks >= required {
-                    if let Some(ref ct) = runtime_turn {
-                        if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
-                            continue;
-                        }
-                    }
-                    break;
-                }
-            } else if started.elapsed().as_secs() >= 20 {
-                if let Some(ref ct) = runtime_turn {
-                    if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
-                        continue;
-                    }
-                }
+            }
+            let has_non_echo_delta = saw_change
+                && !saw_busy
+                && !saw_jsonl_growth
+                && !crate::tmux::extract_pane_delta(&before, &last_snapshot, &prompt)
+                    .trim()
+                    .is_empty();
+            if should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+                runtime: &spec.runtime,
+                saw_change,
+                saw_busy,
+                saw_jsonl_growth,
+                has_non_echo_delta,
+                idle_prompt_now,
+                stable_ticks,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                runtime_turn: runtime_turn.as_ref(),
+            }) {
                 break;
             }
         }
 
         if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+
+        if rejected_by_busy_executor {
+            if executor_busy_retries < MAX_EXECUTOR_BUSY_RETRIES {
+                executor_busy_retries += 1;
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    attempt = executor_busy_retries,
+                    max_attempts = MAX_EXECUTOR_BUSY_RETRIES,
+                    "detected AGY executor-busy rejection in tmux pane after Enter; waiting for prior turn to finish before retrying"
+                );
+                match wait_for_executor_ready_for_retry(
+                    &state,
+                    &spec,
+                    &session_name,
+                    gen_id,
+                    executor_busy_retries,
+                )
+                .await
+                {
+                    ExecutorRetryWaitOutcome::Ready => {
+                        pending_effective_prompt = Some(effective_prompt);
+                        continue;
+                    }
+                    ExecutorRetryWaitOutcome::Superseded => {
+                        emit_prompt_retracted(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            prompted_seq,
+                        );
+                        let is_stopped = state
+                            .store
+                            .get_agent_session(&agent_id)
+                            .map(|s| s.status == EntityStatus::Stopped)
+                            .unwrap_or(true);
+                        if !is_stopped {
+                            let (_, items) = push_front_queued_prompt_with_command_id(
+                                &state,
+                                &agent_id,
+                                prompt,
+                                "retry_deferred".into(),
+                                command_id,
+                            );
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &items,
+                            );
+                        }
+                        return;
+                    }
+                    ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
+                        emit_prompt_retracted(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            prompted_seq,
+                        );
+                        let (_, items) = push_front_queued_prompt_with_command_id(
+                            &state,
+                            &agent_id,
+                            prompt,
+                            "retry_deferred".into(),
+                            command_id,
+                        );
+                        let _ = emit_queue_updated(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            &items,
+                        );
+                        let _ = state
+                            .store
+                            .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                        let _ = state
+                            .store
+                            .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                        let _ = state.store.append_event(
+                            "agent.interactive_prompt",
+                            Some(agent_id.clone()),
+                            spec.project_id.clone(),
+                            json!({
+                                "agent_id": agent_id,
+                                "prompt": prompt_info,
+                                "kind": prompt_info.kind,
+                                "prompt_text": prompt_info.prompt_text,
+                                "options": prompt_info.options,
+                                "tool_name": prompt_info.tool_name,
+                            }),
+                        );
+                        let _ = state.store.append_event(
+                            "agent.status_changed",
+                            Some(agent_id),
+                            spec.project_id,
+                            json!({ "status": EntityStatus::NeedsInput }),
+                        );
+                        return;
+                    }
+                    ExecutorRetryWaitOutcome::TimedOut => {}
+                }
+            }
+            tracing::error!(
+                agent_id = %agent_id,
+                attempts = executor_busy_retries,
+                "AGY executor kept rejecting prompt after retries; preserving prompt at front of queue"
+            );
+            emit_prompt_retracted(
+                &state,
+                &agent_id,
+                spec.project_id.clone(),
+                prompted_seq,
+            );
+            let (_, items) = push_front_queued_prompt_with_command_id(
+                &state,
+                &agent_id,
+                prompt,
+                "retry_deferred".into(),
+                command_id,
+            );
+            let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+            let _ = state
+                .store
+                .update_agent_session_status(&agent_id, EntityStatus::Idle);
+            let _ = state
+                .store
+                .update_entity_status(&agent_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id),
+                spec.project_id,
+                json!({ "status": EntityStatus::Idle, "reason": "executor_busy_requeued" }),
+            );
             return;
         }
 
@@ -4508,11 +6514,14 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
         let detected_prompt = detected_interactive_prompt
             .or_else(|| crate::tmux::detect_interactive_prompt_in_pane(&last_snapshot));
-        let lower = delta.to_lowercase();
-        let fallback_needs_input = lower.contains("[y/n]")
-            || lower.contains("(y/n)")
-            || lower.contains("do you want to proceed")
-            || lower.contains("allow once");
+        let fallback_needs_input = !pane_looks_idle_prompt(&last_snapshot)
+            && delta
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .any(crate::tmux::line_ends_with_yn_prompt);
         let has_pending_question = has_pending_agent_question_or_access(&state, &agent_id);
         let needs_input = detected_prompt.is_some() || fallback_needs_input || has_pending_question;
 
@@ -4560,7 +6569,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         // Brief safety floor ONLY if JSONL was written within the last 250ms (the loop above
         // already waited `jsonl_settle_quiet_ms`, so this avoids the old redundant 1.2s sleep).
         if !needs_input && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
-            if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
+            if let Some(ct) =
+                crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await
+            {
                 if !ct.awaiting_tool_result && ct.mtime_age_ms < 250 {
                     let wait_ms = (250 - ct.mtime_age_ms).min(250);
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
@@ -4571,7 +6582,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             }
         }
 
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.clone()),
             spec.project_id.clone(),
@@ -4584,26 +6595,74 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         );
 
         // If the turn completed cleanly (not awaiting permission), automatically pop and run
-        // the next user-queued prompt in FIFO order!
+        // the next user-queued prompt in FIFO order under `agent_prompt_dispatch_lock` +
+        // `watcher_gen` verification, keeping its SQLite checkpoint durable until delivered!
         if !needs_input {
-            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
+            let next_queued = {
+                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                let _dispatch_guard = dispatch_lock.lock().await;
+                if current_watcher_gen(&agent_id) != gen_id {
+                    return;
+                }
+                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+            };
+            if let Some((next_item, remaining)) = next_queued {
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                // Give AGY's executor a brief inter-turn cooldown after finishing the previous
+                // turn BEFORE emitting `agent.prompted` or pasting, so a supersede during the
+                // cooldown never leaves a phantom `agent.prompted` event behind.
+                if matches!(spec.runtime, AgentRuntime::Agy) {
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    if current_watcher_gen(&agent_id) != gen_id {
+                        ack_inflight_delivery_checkpoint(&state, Some(&next_item.id));
+                        let (_, restored) = push_front_queued_prompt_with_command_id(
+                            &state,
+                            &agent_id,
+                            next_item.prompt,
+                            next_item.source,
+                            next_item.command_id,
+                        );
+                        let _ = emit_queue_updated(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            &restored,
+                        );
+                        return;
+                    }
+                }
                 record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                let _ = state.store.append_event(
-                    "agent.prompted",
-                    Some(agent_id.clone()),
-                    spec.project_id.clone(),
-                    json!({
-                        "agent_id": agent_id,
-                        "sandbox_id": spec.sandbox_id,
-                        "prompt": next_item.prompt,
-                        "source": next_item.source,
-                        "forwarded_to_lockai": false,
-                        "local_exec_spawned": true,
-                        "dequeued_id": next_item.id,
-                    }),
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &agent_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
                 );
+                inflight_checkpoint_id = Some(next_item.id);
                 prompt = next_item.prompt;
+                command_id = next_item.command_id;
+                prompted_seq = ev_seq;
+                pending_effective_prompt = None;
+                executor_busy_retries = 0;
                 continue;
             }
         }
@@ -4655,15 +6714,18 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         let delay_ms = goal.delay_secs.max(1) * 1000;
                         let slices = (delay_ms / 250).max(1);
                         let mut goal_aborted = false;
-                        let mut dequeued_user_prompt: Option<String> = None;
+                        let mut dequeued_user_item: Option<QueuedPromptItem> = None;
                         for _ in 0..slices {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            if current_watcher_gen(&agent_id) != gen_id {
-                                return;
-                            }
-                            if let Some((next_item, remaining)) =
-                                pop_next_runnable_queued_prompt(&state, &agent_id)
-                            {
+                            let next_goal_queued = {
+                                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                                let _dispatch_guard = dispatch_lock.lock().await;
+                                if current_watcher_gen(&agent_id) != gen_id {
+                                    return;
+                                }
+                                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+                            };
+                            if let Some((next_item, remaining)) = next_goal_queued {
                                 let _ = emit_queue_updated(
                                     &state,
                                     &agent_id,
@@ -4671,7 +6733,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                     &remaining,
                                 );
                                 record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                                dequeued_user_prompt = Some(next_item.prompt);
+                                inflight_checkpoint_id = Some(next_item.id.clone());
+                                dequeued_user_item = Some(next_item);
                                 break;
                             }
                             if let Ok(latest_spec) = state.store.get_agent_session(&agent_id) {
@@ -4688,42 +6751,66 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                             }
                         }
 
-                        if let Some(user_prompt) = dequeued_user_prompt {
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": user_prompt,
-                                    "source": "queue_during_goal",
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                }),
+                        if let Some(user_item) = dequeued_user_item {
+                            let ev_seq = state
+                                .store
+                                .append_event(
+                                    "agent.prompted",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({
+                                        "agent_id": agent_id,
+                                        "sandbox_id": spec.sandbox_id,
+                                        "prompt": user_item.prompt,
+                                        "source": "queue_during_goal",
+                                        "forwarded_to_lockai": false,
+                                        "local_exec_spawned": true,
+                                        "dequeued_id": user_item.id,
+                                    }),
+                                )
+                                .ok()
+                                .map(|ev| ev.seq);
+                            maybe_record_prompt_receipt(
+                                &state,
+                                &agent_id,
+                                user_item.command_id.as_deref(),
+                                &user_item.prompt,
+                                ev_seq,
                             );
-                            prompt = user_prompt;
+                            prompt = user_item.prompt;
+                            command_id = user_item.command_id;
+                            prompted_seq = ev_seq;
+                            pending_effective_prompt = None;
+                            executor_busy_retries = 0;
                             continue;
                         }
 
                         if !goal_aborted {
                             let next_prompt = build_goal_continuation_prompt(&goal);
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": next_prompt,
-                                    "source": "goal_loop",
-                                    "goal_id": goal.id,
-                                    "goal_iteration": goal.iteration,
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                }),
-                            );
+                            let ev_seq = state
+                                .store
+                                .append_event(
+                                    "agent.prompted",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({
+                                        "agent_id": agent_id,
+                                        "sandbox_id": spec.sandbox_id,
+                                        "prompt": next_prompt,
+                                        "source": "goal_loop",
+                                        "goal_id": goal.id,
+                                        "goal_iteration": goal.iteration,
+                                        "forwarded_to_lockai": false,
+                                        "local_exec_spawned": true,
+                                    }),
+                                )
+                                .ok()
+                                .map(|ev| ev.seq);
                             prompt = next_prompt;
+                            command_id = None;
+                            prompted_seq = ev_seq;
+                            pending_effective_prompt = None;
+                            executor_busy_retries = 0;
                             continue;
                         }
                     } else {
@@ -4763,9 +6850,14 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             None
         };
 
+        let has_pane_bg = !needs_input
+            && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+            && (crate::tmux::parse_tui_background_dock(&last_snapshot).2 > 0
+                || crate::tmux::pane_has_running_subagents(&last_snapshot));
+
         let next_status = if needs_input {
             EntityStatus::NeedsInput
-        } else if bg_activity.is_some() {
+        } else if bg_activity.is_some() || has_pane_bg {
             EntityStatus::WaitingOnSubagents
         } else {
             EntityStatus::Idle
@@ -4930,10 +7022,8 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
                 "--output-format".into(),
                 "json".into(),
             ];
-            if let Some(m) = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("--model".into());
-                args.push(m.to_string());
-            }
+            args.push("--model".into());
+            args.push(crate::tmux::claude_model_arg(spec.model.as_deref()).to_string());
             if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 args.push("--effort".into());
                 args.push(e.to_string());
@@ -4996,6 +7086,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
             .arg(&bin_name)
             .args(&cli_args);
         let wslenv = crate::interop::build_wslenv_for_wsl_child(&effective_env);
+        crate::net_security::scrub_agent_child_env(&mut c, &spec.runtime, using_host_native_auth);
         c.envs(&effective_env);
         if !wslenv.is_empty() {
             c.env("WSLENV", wslenv);
@@ -5005,6 +7096,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         let mut c = Command::new(&bin_name);
         c.args(&cli_args);
         if using_host_native_auth {
+            crate::net_security::scrub_agent_child_env(&mut c, &spec.runtime, true);
             c.envs(&effective_env);
         } else {
             // Scrub process env completely and apply ONLY the isolated integration + Git profile env.
@@ -5138,7 +7230,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         }),
     );
 
-    let _ = state.store.append_event(
+    let _ = state.store.broadcast_ephemeral_event(
         "agent.transcript_updated",
         Some(agent_id.clone()),
         spec.project_id.clone(),
@@ -5182,6 +7274,10 @@ pub async fn decide_approval(
             val.get("approval").cloned().unwrap_or(Value::Null),
         )
         .map_err(|e| format!("invalid peer approval decision response: {e}"))?;
+        crate::peer_federation::upsert_and_invalidate_federated_approval_cache(
+            Some(&remote_item),
+            Some(&peer.infra_id),
+        );
         let seq = val.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
         return Ok((remote_item, seq));
     }
@@ -5823,6 +7919,10 @@ pub async fn decide_approval(
                     metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
                         override_ttl.or(ttl_seconds).or(Some(default_iso_ttl))
                     }
+                    metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => {
+                        let raw = override_ttl.or(ttl_seconds).unwrap_or(1800);
+                        Some(raw.clamp(60, 86_400))
+                    }
                     metrodeck_protocol::ComputeAccessTier::Catalog => {
                         override_ttl.or(ttl_seconds).or(Some(3600))
                     }
@@ -5839,7 +7939,7 @@ pub async fn decide_approval(
                     effective_ttl.map(|s| Utc::now() + Duration::seconds(s as i64));
 
                 let perm_rule = PermissionRule {
-                    id: format!("rule_cmp_{}", &Uuid::now_v7().simple().to_string()[..12]),
+                    id: format!("rule_cmp_{}", &crate::short_id::random_hex(12)),
                     subject: subject.clone(),
                     capability: capability.clone(),
                     effect: PolicyEffect::Allow,
@@ -5851,6 +7951,60 @@ pub async fn decide_approval(
                     ),
                 };
                 let _ = state.store.upsert_permission_rule(perm_rule.clone());
+
+                // If the operator explicitly approved `sandbox_dir` isolation for this host,
+                // persist the explicit `compute.exec.sandbox_dir.<infra_id>` rule so container-
+                // enabled hosts honor the operator's explicit decision without allowing silent downgrades.
+                if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                    && isolation == Some(metrodeck_protocol::ComputeIsolationMode::SandboxDir)
+                {
+                    if let Some(tid) = target_id {
+                        let sbx_rule = PermissionRule {
+                            id: format!("rule_sbx_{}", &crate::short_id::random_hex(12)),
+                            subject: subject.clone(),
+                            capability: format!("compute.exec.sandbox_dir.{tid}"),
+                            effect: PolicyEffect::Allow,
+                            expires_at,
+                            reason: format!(
+                                "approved explicit sandbox_dir isolation via {}",
+                                item.id
+                            ),
+                        };
+                        let _ = state.store.upsert_permission_rule(sbx_rule);
+                    }
+                }
+
+                // Auto-fulfill any other duplicate pending ComputeAccess approvals for the same
+                // `(requester_entity_id, target, access_tier)` so the operator never has to approve duplicates.
+                if let Ok(other_pending) = state.store.list_approvals(true) {
+                    for mut dup in other_pending {
+                        if dup.id == item.id
+                            || dup.kind != ApprovalKind::ComputeAccess
+                            || dup.status != ApprovalStatus::Pending
+                            || dup.requester_entity_id != item.requester_entity_id
+                            || dup.target != item.target
+                        {
+                            continue;
+                        }
+                        let same_tier = matches!(
+                            &dup.on_approve_action,
+                            Some(ApprovalContinuation::GrantComputeAccess {
+                                access_tier: dup_tier,
+                                ..
+                            }) if *dup_tier == access_tier
+                        );
+                        if same_tier {
+                            dup.status = ApprovalStatus::Fulfilled;
+                            dup.decided_by = item.decided_by.clone();
+                            dup.decision_note = Some(format!(
+                                "Auto-fulfilled by sibling approval {}",
+                                item.id
+                            ));
+                            dup.updated_at = Utc::now();
+                            let _ = state.store.update_approval(&dup);
+                        }
+                    }
+                }
 
                 let _ = state.store.append_event(
                     "compute.access_granted",
@@ -7329,14 +9483,21 @@ All steps complete.
             "an explicit immediate send must still bypass the queue"
         );
 
-        // And an idle session is unaffected — it still sends straight through.
+        // And a genuinely idle session (with no active turn watcher) is unaffected — it still
+        // sends straight through. Use a fresh idle session so the `immediate` turn spawned above
+        // does not race with this assertion.
+        drop(_watcher);
+        cancel_watcher(&agent_id);
         clear_prompt_queue(&agent_id);
+        let idle_agent_id = format!("agt_qidle_{}", uuid::Uuid::now_v7().simple());
+        spec.entity_id = idle_agent_id.clone();
+        spec.clawtree_session = Some(idle_agent_id.clone());
         spec.status = EntityStatus::Idle;
         spec.updated_at = Utc::now();
         state.store.upsert_agent_session(spec).unwrap();
         let (idle_res, _) = prompt_agent(
             &state,
-            &agent_id,
+            &idle_agent_id,
             PromptAgentRequest {
                 prompt: "a fresh question".into(),
                 source: Some("workspace".into()),
@@ -7350,6 +9511,7 @@ All steps complete.
             Some(true),
             "an idle session must still receive prompts directly"
         );
+        cancel_watcher(&idle_agent_id);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -8184,7 +10346,7 @@ for line in sys.stdin:
         let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
 
         // Register a ControlPlane infra bound to 127.0.0.1 (so `self_infra_id` identifies it as
-        // THIS machine) on an unreachable port with OIDC auth — reproducing the Panascais homelab
+        // THIS machine) on an unreachable port with OIDC auth — reproducing the Acme homelab
         // failure where an expired OIDC JWT on co-located `:8430` blocked local SharedHost spawns.
         let now = Utc::now();
         state
@@ -8223,7 +10385,7 @@ for line in sys.stdin:
         let (spec, _seq) = spawn_agent(
             &state,
             SpawnAgentRequest {
-                name: "panascais-claude".into(),
+                name: "acme-claude".into(),
                 runtime: AgentRuntime::Custom("shell".into()),
                 transport: metrodeck_protocol::AgentTransport::Tmux,
                 role: "worker".into(),
@@ -8847,6 +11009,61 @@ mod queue_drain_integration_tests {
     }
 
     #[tokio::test]
+    async fn waiting_on_subagents_queue_drains_automatically_without_manual_send_now() {
+        let (state, tmp) = test_state("waiting-subagents");
+        let agent_id = format!("agent-queue-wait-sub-{}", Uuid::now_v7().simple());
+        seed_agent(&state, &agent_id, EntityStatus::WaitingOnSubagents);
+        push_queued_prompt(
+            &state,
+            &agent_id,
+            "reply while background tasks run".into(),
+            "orchestrator".into(),
+            None,
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        settle_and_drain(&state).await;
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "queued prompt on a WaitingOnSubagents session must drain automatically"
+        );
+        let spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(spec.status, EntityStatus::Working);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stale_working_acp_session_with_queued_messages_self_heals_and_drains() {
+        let (state, tmp) = test_state("stale-working-acp");
+        let agent_id = format!("agent-queue-stale-acp-{}", Uuid::now_v7().simple());
+        let mut spec = seed_agent(&state, &agent_id, EntityStatus::Working);
+        spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        spec.updated_at = Utc::now() - chrono::Duration::seconds(60);
+        state.store.upsert_agent_session(spec).unwrap();
+        push_queued_prompt(
+            &state,
+            &agent_id,
+            "inter-agent message after stale working".into(),
+            "orchestrator".into(),
+            None,
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        settle_and_drain(&state).await;
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "stale Working ACP session with queued messages must self-heal and drain"
+        );
+        let updated = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(updated.status, EntityStatus::Working);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn an_agent_holding_a_question_is_left_alone() {
         // `needs_input` is often a trust or permission dialog expecting `y`; answering it with the
         // next queued prompt would both lose the prompt and approve something nobody read.
@@ -8950,5 +11167,1856 @@ mod queue_drain_integration_tests {
             active_activity: None,
         };
         assert_eq!(jsonl_settle_quiet_ms(&mid_turn, true), 600);
+    }
+
+    #[tokio::test]
+    async fn remote_queue_drain_delivers_all_items_idempotently_and_keeps_on_failure() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let (state, tmp) = test_state("remote-drain-idemp");
+        let agent_id = format!("agt-remote-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-homelab-test";
+
+        // Dedup strictly by command_id
+        let (q1, list1) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "first msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-1".into()),
+        );
+        let (q1_dup, list1_dup) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "first msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-1".into()),
+        );
+        assert_eq!(q1.id, q1_dup.id);
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1_dup.len(), 1);
+
+        let (_q2, list2) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "second msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-2".into()),
+        );
+        assert_eq!(list2.len(), 2);
+
+        // Mock peer on [::1]:0 that initially fails, then succeeds and records received command_ids
+        let received: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let allow_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_srv = received.clone();
+        let allow_srv = allow_ok.clone();
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(move |Json(req): Json<metrodeck_protocol::SyncRequest>| {
+                let received_srv = received_srv.clone();
+                let allow_srv = allow_srv.clone();
+                async move {
+                    if !allow_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "peer restarting" })),
+                        );
+                    }
+                    let mut acks = Vec::new();
+                    for cmd in req.commands {
+                        if let CommandAction::PromptAgent { request, .. } = cmd.action {
+                            received_srv
+                                .lock()
+                                .unwrap()
+                                .push((cmd.command_id.clone(), request.prompt));
+                        }
+                        acks.push(CommandAck {
+                            command_id: cmd.command_id,
+                            ok: true,
+                            deduplicated: false,
+                            result: Some(json!({ "queued": true })),
+                            error: None,
+                            event_seq: Some(1),
+                            processed_at: Utc::now(),
+                        });
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "server_time": Utc::now(),
+                            "acks": acks,
+                            "events": [],
+                            "latest_seq": 1,
+                            "has_more": false,
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "Homelab".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
+            },
+        );
+
+        // 1. Peer returns 503 -> BOTH items must remain intact in FIFO order!
+        let drained_fail = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained_fail, 0);
+        let still_queued = list_queued_prompts(&agent_id);
+        assert_eq!(still_queued.len(), 2);
+        assert_eq!(still_queued[0].prompt, "first msg");
+        assert_eq!(still_queued[1].prompt, "second msg");
+
+        // 2. Peer recovers -> BOTH items drain in strict FIFO order with exact command_ids!
+        allow_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let drained_ok = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained_ok, 2);
+        assert!(list_queued_prompts(&agent_id).is_empty());
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                ("cmd-1".to_string(), "first msg".to_string()),
+                ("cmd-2".to_string(), "second msg".to_string()),
+            ]
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn agy_turn_completion_ignores_stale_previous_turn_done_jsonl_and_echo_only() {
+        let stale_done = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 5_000,
+            active_activity: None,
+        };
+
+        // Regression: immediately after pasting Turn 2 into AGY, `saw_change` flips true from the
+        // prompt echo while `transcript.jsonl` STILL holds Turn 1's `PLANNER_RESPONSE (DONE)`.
+        // The watcher must NOT declare Turn 2 finished at 700ms and paste Turn 3 into AGY's busy executor!
+        assert!(
+            !should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+                runtime: &AgentRuntime::Agy,
+                saw_change: true,
+                saw_busy: false,
+                saw_jsonl_growth: false,
+                has_non_echo_delta: false,
+                idle_prompt_now: true,
+                stable_ticks: 2,
+                elapsed_ms: 700,
+                runtime_turn: Some(&stale_done),
+            }),
+            "stale DONE from Turn 1 must never terminate Turn 2 before AGY starts"
+        );
+
+        // Even once Turn 2's JSONL grows and finishes, AGY requires the 900ms quiet floor + 2 idle ticks.
+        let fresh_too_soon = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 350,
+            active_activity: None,
+        };
+        assert!(!should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Agy,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 2,
+            elapsed_ms: 4_000,
+            runtime_turn: Some(&fresh_too_soon),
+        }));
+
+        let fresh_settled = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 950,
+            active_activity: None,
+        };
+        assert!(should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Agy,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 2,
+            elapsed_ms: 4_500,
+            runtime_turn: Some(&fresh_settled),
+        }));
+
+        // Claude keeps its fast 250ms / 1-tick completion once THIS turn's JSONL grew.
+        let claude_done = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 260,
+            active_activity: None,
+        };
+        assert!(should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Claude,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 1,
+            elapsed_ms: 2_000,
+            runtime_turn: Some(&claude_done),
+        }));
+    }
+
+    #[tokio::test]
+    async fn send_now_that_cannot_deliver_puts_the_message_back_in_the_queue() {
+        let (state, _tmp) = test_state("send-now-requeue");
+        // No session behind this id, so delivery fails after the item has been taken.
+        let agent_id = format!("agt_gone_{}", uuid::Uuid::now_v7().simple());
+        let (item, _) =
+            push_queued_prompt(&state, &agent_id, "from ore-6: review".into(), "agent".into(), None);
+
+        let res = send_queued_prompt_now(&state, &agent_id, &item.id).await;
+        assert!(res.is_err(), "delivery to a missing session must fail");
+
+        let after = list_queued_prompts(&agent_id);
+        assert_eq!(after.len(), 1, "the message must not be lost");
+        assert_eq!(after[0].prompt, "from ore-6: review");
+    }
+
+    #[tokio::test]
+    async fn push_front_preserves_fifo_order_and_normal_send_never_jumps_pending_queue() {
+        let (state, tmp) = test_state("agy-fifo-order");
+        let agent_id = format!("agt_fifo_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "agy-fifo-test".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Simulate Message 3 already sitting in the queue when Message 2 is deferred back to front.
+        push_queued_prompt(&state, &agent_id, "message 3".into(), "workspace".into(), None);
+        let (_, after_front) = push_front_queued_prompt(
+            &state,
+            &agent_id,
+            "message 2".into(),
+            "retry_deferred".into(),
+        );
+        assert_eq!(after_front.len(), 2);
+        assert_eq!(after_front[0].prompt, "message 2");
+        assert_eq!(after_front[1].prompt, "message 3");
+
+        // A normal UI send (no `delivery_mode: "queue"` metadata) arriving while `status == Idle`
+        // and runnable items are pending MUST queue behind Message 3 rather than jumping ahead!
+        let (res, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "message 4".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let final_q = list_queued_prompts(&agent_id);
+        assert_eq!(
+            final_q.iter().map(|i| i.prompt.as_str()).collect::<Vec<_>>(),
+            vec!["message 2", "message 3", "message 4"]
+        );
+
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rapid_back_to_back_prompts_serialize_and_queue_instead_of_racing_tmux() {
+        let (state, tmp) = test_state("agy-rapid-send-race");
+        let agent_id = format!("agt_race_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "agy-race-test".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Dispatch two distinct prompts immediately back-to-back without pre-holding any watcher
+        // guard. Prompt 1 must claim the turn synchronously BEFORE spawning so Prompt 2 queues
+        // cleanly instead of racing into tmux!
+        let (first, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "first message".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let (second, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "second message".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first.get("queued").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(second.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let q = list_queued_prompts(&agent_id);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].prompt, "second message");
+
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prompt_queue_pop_last_does_not_rehydrate_deleted_item_from_sqlite() {
+        let (state, tmp) = test_state("queue-pop-no-rehydrate");
+        let agent_id = format!("agt_pop_gap_{}", uuid::Uuid::now_v7().simple());
+
+        let (item, _) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "only queued prompt".into(),
+            "workspace".into(),
+            None,
+            Some("cmd-only-1".into()),
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        let (popped, remaining) =
+            pop_next_runnable_queued_prompt(&state, &agent_id).expect("pop last item");
+        assert_eq!(popped.id, item.id);
+        assert!(remaining.is_empty());
+
+        // Simulate a concurrent reader arriving in the window BEFORE SQLite DELETE finishes by
+        // re-inserting the popped row directly into SQLite while RAM holds the hydrated empty key.
+        let payload = serde_json::to_value(&popped).unwrap();
+        state
+            .store
+            .upsert_agent_prompt_queue_item(
+                &popped.id,
+                &agent_id,
+                0,
+                &payload,
+                &popped.created_at.to_rfc3339(),
+            )
+            .unwrap();
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "popping the last item must keep the agent key hydrated as empty so concurrent readers never resurrect the popped row from SQLite"
+        );
+        assert!(
+            pop_next_runnable_queued_prompt(&state, &agent_id).is_none(),
+            "second pop must NOT re-hydrate the just-popped SQLite row"
+        );
+
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_drain_prompts_waiting_for_infra_preserves_fifo_order() {
+        let (state, tmp) = test_state("local-infra-fifo");
+        let agent_id = format!("agt_fifo_{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "infra-ext-fifo";
+        let now = Utc::now();
+
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "fifo-agent".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: Some(infra_id.into()),
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Hold an active watcher so drain clears `waiting_for_infra` without racing a background turn.
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "Q1 first".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-q1".into()),
+        );
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "Q2 second".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-q2".into()),
+        );
+
+        let _ = drain_prompts_waiting_for_infra(&state, infra_id).await;
+
+        let after = list_queued_prompts(&agent_id);
+        assert_eq!(
+            after.iter().map(|i| i.prompt.as_str()).collect::<Vec<_>>(),
+            vec!["Q1 first", "Q2 second"],
+            "drain_prompts_waiting_for_infra must preserve strict FIFO [Q1, Q2] order (never invert to [Q2, Q1])"
+        );
+        assert!(
+            after.iter().all(|i| i.waiting_for_infra.is_none()),
+            "all matching items must have waiting_for_infra cleared"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .map(|i| i.command_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("cmd-q1"), Some("cmd-q2")]
+        );
+
+        drop(_watcher);
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn permanent_peer_rejection_does_not_requeue_into_waiting_for_infra_poison_loop() {
+        use axum::{routing::post, Json, Router};
+
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 404 Not Found"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 400 Bad Request"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("agent session not found"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer 'Homelab' POST failed: connection refused"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 503 Service Unavailable"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer restarting"),
+            PeerPromptForwardError::Transient(_)
+        ));
+
+        let (state, tmp) = test_state("peer-permanent-no-poison");
+        let agent_id = format!("agt-perm-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-perm-test";
+
+        // Mock peer returning HTTP 200 with CommandAck { ok: false }
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(|Json(req): Json<metrodeck_protocol::SyncRequest>| async move {
+                let acks: Vec<CommandAck> = req
+                    .commands
+                    .into_iter()
+                    .map(|cmd| CommandAck {
+                        command_id: cmd.command_id,
+                        ok: false,
+                        deduplicated: false,
+                        result: None,
+                        error: Some("agent session not found on remote peer".into()),
+                        event_seq: None,
+                        processed_at: Utc::now(),
+                    })
+                    .collect();
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "server_time": Utc::now(),
+                        "acks": acks,
+                        "events": [],
+                        "latest_seq": 1,
+                        "has_more": false,
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "RejectPeer".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
+            },
+        );
+
+        // 1. Direct send against permanently rejecting peer must return Err and NOT enqueue!
+        let err = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "hello missing remote".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+            Some("cmd-perm-1".into()),
+        )
+        .await
+        .expect_err("permanent CommandAck { ok: false } must return Err");
+        assert!(err.contains("agent session not found"), "got: {err}");
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "permanent rejection must NOT be re-queued into waiting_for_infra"
+        );
+
+        // 2. Previously parked item encountering permanent rejection during reconnect drain must be evicted.
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "parked before agent deletion".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-perm-2".into()),
+        );
+        let drained = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained, 0);
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "permanently rejected parked item must be evicted instead of poisoning the queue head forever"
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn overloaded_remote_peer_queues_into_waiting_for_infra_with_items_payload() {
+        use axum::{routing::post, Json, Router};
+
+        assert!(matches!(
+            classify_peer_proxy_error("database is locked"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 502 Bad Gateway"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("connection reset by peer"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer overloaded"),
+            PeerPromptForwardError::Transient(_)
+        ));
+
+        let (state, tmp) = test_state("peer-overloaded-subway-queue");
+        let agent_id = format!("agt-overload-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-overload-test";
+
+        // Mock peer returning 503 Service Unavailable (overloaded VM)
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(|| async move {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "HTTP 503 Service Unavailable: VM overloaded" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "OverloadedVM".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc_issuer: None,
+            },
+        );
+
+        let (res, _seq) = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "queued safely while VM overloaded".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+            Some("cmd-overload-1".into()),
+        )
+        .await
+        .expect("overloaded peer must fall back cleanly to waiting_for_infra");
+
+        assert_eq!(res.get("queued").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            res.get("waiting_for_infra").and_then(Value::as_str),
+            Some(infra_id)
+        );
+        let items = res
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("transient peer fallback must include authoritative `items` array for Queue Tray");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("prompt").and_then(Value::as_str),
+            Some("queued safely while VM overloaded")
+        );
+        assert_eq!(res.get("count").and_then(Value::as_u64), Some(1));
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn command_id_survives_push_front_and_receipts_only_recorded_on_actual_dispatch() {
+        let (state, tmp) = test_state("cmd-id-receipt-timing");
+        let agent_id = format!("agt_rcpt_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "rcpt-agent".into(),
+                runtime: AgentRuntime::Claude,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        // 1. Queued prompt via execute_idempotent_command must NOT record a receipt prematurely!
+        let ack = execute_idempotent_command(
+            &state,
+            ClientCommand {
+                command_id: "cmd-queued-1".into(),
+                client_id: "cli-test".into(),
+                action: CommandAction::PromptAgent {
+                    agent_id: agent_id.clone(),
+                    request: PromptAgentRequest {
+                        prompt: "follow up while busy".into(),
+                        source: Some("workspace".into()),
+                        metadata: Default::default(),
+                    },
+                },
+                queued_at: now,
+            },
+        )
+        .await;
+        assert!(ack.ok);
+        assert_eq!(
+            ack.result
+                .as_ref()
+                .and_then(|v| v.get("queued"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let receipts_while_queued = crate::transcript::receipts_for_agent(&state.store, &agent_id);
+        assert!(
+            !receipts_while_queued
+                .iter()
+                .any(|r| r.command_id == "cmd-queued-1"),
+            "queued prompt must NOT record a prompt receipt before it is actually dispatched; got {:?}",
+            receipts_while_queued
+        );
+
+        // 2. push_front_queued_prompt_with_command_id must preserve command_id at position 0.
+        let (front_item, queue_after_front) = push_front_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "deferred front prompt".into(),
+            "retry_deferred".into(),
+            Some("cmd-front-1".into()),
+        );
+        assert_eq!(front_item.command_id.as_deref(), Some("cmd-front-1"));
+        assert_eq!(queue_after_front.len(), 2);
+        assert_eq!(
+            queue_after_front[0].command_id.as_deref(),
+            Some("cmd-front-1")
+        );
+        assert_eq!(
+            queue_after_front[1].command_id.as_deref(),
+            Some("cmd-queued-1")
+        );
+
+        // 3. Once the watcher clears and dispatch_next_queued_prompt drains the front item,
+        //    the receipt MUST be recorded with the actual `agent.prompted` event_seq.
+        drop(_watcher);
+        let mut spec = state.store.get_agent_session(&agent_id).unwrap();
+        spec.status = EntityStatus::Idle;
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+
+        assert!(dispatch_next_queued_prompt(&state, &spec));
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let prompted_ev = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload.get("prompt").and_then(|v| v.as_str())
+                        == Some("deferred front prompt")
+            })
+            .expect("dispatch_next_queued_prompt must emit agent.prompted");
+        let receipts_after_dispatch =
+            crate::transcript::receipts_for_agent(&state.store, &agent_id);
+        let front_rcpt = receipts_after_dispatch
+            .iter()
+            .find(|r| r.command_id == "cmd-front-1")
+            .expect("dispatched queued prompt must record its command_id receipt");
+        assert_eq!(front_rcpt.event_seq, Some(prompted_ev.seq));
+        assert!(
+            !receipts_after_dispatch
+                .iter()
+                .any(|r| r.command_id == "cmd-queued-1"),
+            "still-queued second prompt must still have no receipt yet"
+        );
+
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emit_prompt_retracted_records_event_with_retracted_seq() {
+        let (state, tmp) = test_state("prompt-retracted-ev");
+        let agent_id = format!("agt_retract_{}", uuid::Uuid::now_v7().simple());
+
+        let prompted = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(agent_id.clone()),
+                None,
+                json!({
+                    "agent_id": agent_id,
+                    "prompt": "failed delivery prompt",
+                }),
+            )
+            .unwrap();
+
+        emit_prompt_retracted(&state, &agent_id, None, Some(prompted.seq));
+
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        let retracted = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompt_retracted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+            })
+            .expect("agent.prompt_retracted event must be appended");
+        assert_eq!(
+            retracted.payload.get("retracted_seq").and_then(|v| v.as_i64()),
+            Some(prompted.seq)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn send_queued_prompt_now_steers_active_acp_turn_without_interrupt() {
+        let (mut state, tmp) = test_state("acp-send-now-no-interrupt");
+        state.config.enable_local_agent_exec = true;
+        let agent_id = format!("agt_acp_send_now_{}", uuid::Uuid::now_v7().simple());
+
+        let cancel_log = tmp.join("cancels.log");
+        let mock_bin = tmp.join("mock_agy_engine_steer.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+active_prompt_id = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-eng-steer-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if active_prompt_id is None:
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-eng-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Running first task..."}}}}}}}})
+        else:
+            prev_id = active_prompt_id
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "id": prev_id, "result": {{"stopReason": "end_turn"}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-eng-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Handled mid-turn push: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+            active_prompt_id = None
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let now = Utc::now();
+        let spec = AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "ACP Steer Test".into(),
+            runtime: AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            mcp_ids: Vec::new(),
+            status: EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+
+        // 1. Start Turn 1 via prompt_agent.
+        let (p1, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "initial work".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("prompt 1");
+        assert_eq!(p1.get("queued").and_then(|v| v.as_bool()), Some(false));
+
+        // Wait until ACP child is actively streaming Turn 1.
+        for _ in 0..80 {
+            if state.acp.has_active_turn(&agent_id).await {
+                if let Some(snap) = state.acp.live_snapshot(&agent_id).await {
+                    if snap
+                        .messages
+                        .iter()
+                        .any(|m| m.text.contains("Running first task"))
+                    {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(&agent_id).await);
+
+        // 2. Queue a follow-up prompt normally while busy.
+        let (p2, _) = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "add extra validation".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+            Some("cmd-queued-steer".into()),
+        )
+        .await
+        .expect("prompt 2 queued");
+        assert_eq!(p2.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let queue_id = p2
+            .get("queue_item")
+            .and_then(|q| q.get("id"))
+            .and_then(|v| v.as_str())
+            .expect("queue item id")
+            .to_string();
+
+        // 3. Click "Send now" on the queued prompt -> must steer mid-turn WITHOUT interrupting!
+        let (sent_item, remaining, _) = send_queued_prompt_now(&state, &agent_id, &queue_id)
+            .await
+            .expect("send_queued_prompt_now");
+        assert_eq!(sent_item.id, queue_id);
+        assert!(remaining.is_empty());
+
+        // Wait for the steered turn to settle back to Idle.
+        for _ in 0..100 {
+            if let Ok(cur) = state.store.get_agent_session(&agent_id) {
+                if cur.status == EntityStatus::Idle && !is_agent_turn_active(&agent_id) {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let final_spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(final_spec.status, EntityStatus::Idle);
+        assert!(
+            !cancel_log.exists(),
+            "send_queued_prompt_now on ACP must NOT send session/cancel"
+        );
+
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let steered_ev = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload.get("prompt").and_then(|v| v.as_str())
+                        == Some("add extra validation")
+            })
+            .expect("agent.prompted event for steered prompt");
+        assert_eq!(
+            steered_ev
+                .payload
+                .get("steered_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            steered_ev
+                .payload
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let snap = state.acp.live_snapshot(&agent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Handled mid-turn push: add extra validation")),
+            "transcript missing steered reply: {:?}",
+            snap.messages
+        );
+
+        state.acp.close_session(&agent_id).await;
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sender_extraction_inflight_checkpoint_and_delivery_failure_notification() {
+        assert_eq!(
+            extract_sender_entity_id_from_prompt(
+                "[From ore-7 (worker, id=ore-7-abc123)]: please check build"
+            )
+            .as_deref(),
+            Some("ore-7-abc123")
+        );
+        assert_eq!(
+            extract_sender_entity_id_from_prompt(
+                "[From Global Orch (global_orchestrator, id=orch-1, project=p1)]: ping"
+            )
+            .as_deref(),
+            Some("orch-1")
+        );
+        assert_eq!(extract_sender_entity_id_from_prompt("plain user prompt"), None);
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(
+            crate::state::AppConfig {
+                enable_local_agent_exec: false,
+                ..crate::state::AppConfig::default()
+            },
+            store,
+        );
+        let now = Utc::now();
+        let make_spec = |id: &str, name: &str| AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-msg-unit".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        let sender = make_spec("ore-7-unit", "ore-7");
+        let target = make_spec("ore-2-unit", "ore-2");
+        state.store.upsert_agent_session(sender).unwrap();
+        state.store.upsert_agent_session(target.clone()).unwrap();
+
+        // In-flight checkpoint persists to SQLite, rehydrates after restart, and deletes on ack
+        let ck_id = persist_inflight_delivery_checkpoint(
+            &state,
+            "ore-2-unit",
+            "[From ore-7 (worker, id=ore-7-unit)]: hello",
+            "orchestrator",
+            None,
+            Some("ore-7-unit".into()),
+        );
+        rehydrate_prompt_queues_from_store(&state);
+        assert_eq!(list_queued_prompts("ore-2-unit").len(), 1);
+        ack_inflight_delivery_checkpoint(&state, Some(&ck_id));
+        rehydrate_prompt_queues_from_store(&state);
+        assert!(list_queued_prompts("ore-2-unit").is_empty());
+
+        // Delivery failure emits `orchestrator.delivery_failed` and notifies sender `ore-7-unit`
+        notify_sender_of_delivery_failure(
+            &state,
+            &target,
+            "[From ore-7 (worker, id=ore-7-unit)]: run tests",
+            Some("ore-7-unit"),
+            "tmux session missing",
+        )
+        .await;
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        assert!(events.iter().any(|e| {
+            e.event_type == "orchestrator.delivery_failed"
+                && e.entity_id.as_deref() == Some("ore-7-unit")
+                && e.payload["target_entity_id"] == "ore-2-unit"
+        }));
+        assert!(events.iter().any(|e| {
+            e.event_type == "agent.prompted"
+                && e.entity_id.as_deref() == Some("ore-7-unit")
+                && e.payload["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[MetroDeck Delivery Failed]")
+        }));
+    }
+
+    #[test]
+    fn pane_looks_busy_does_not_false_positive_on_background_subagent_lines() {
+        let claude_running_subagent = "\
+● Agent(Checking PathService)
+  ⎿  Running…
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts · /tasks to see subagents";
+        assert!(
+            !pane_looks_busy(claude_running_subagent),
+            "Claude Code sitting at ❯ with a background Agent(…)/⎿ Running… must not look busy"
+        );
+        assert!(
+            pane_looks_idle_prompt(claude_running_subagent),
+            "Claude Code sitting at ❯ while waiting on a subagent must read as prompt-ready"
+        );
+
+        let claude_waiting_for_bg = "\
+● Kicked off the migration.
+
+✳ Waiting for 3 background agents to finish
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_looks_busy(claude_waiting_for_bg));
+        assert!(pane_looks_idle_prompt(claude_waiting_for_bg));
+
+        let claude_bg_bash = "\
+● Bash(npm run dev)
+  ⎿  Running in the background (pid 4821)
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_looks_busy(claude_bg_bash));
+        assert!(pane_looks_idle_prompt(claude_bg_bash));
+
+        let agy_bg_dock_idle = "\
+Background task started; I will report back when it finishes.
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              2 background tasks running…";
+        assert!(
+            !pane_looks_busy(agy_bg_dock_idle),
+            "AGY sitting at its idle input box with background tasks running in footer must not look busy"
+        );
+        assert!(pane_looks_idle_prompt(agy_bg_dock_idle));
+    }
+
+    #[test]
+    fn claude_expanded_bg_drawer_waiting_on_agents_is_idle_prompt_ready() {
+        // Real layout captured from a Claude Code session waiting on background agents with its
+        // expanded `↓ to manage` drawer open below `❯\u{a0}` (pushing `❯` to index 9 from bottom,
+        // past the old `.take(8)` window, and dropping `(shift+tab to cycle)` from the footer).
+        let claude_expanded_drawer = "\
+● Before accounts can go live, the live database has to be changed too.
+✻ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ◯ general-purpose  waiting on 7 shells, 2 subagents · Run the landing line · since Monday 5:51 PM
+  ◯ general-purpose  waiting on 2 shells · Crew: run steps in your image · since Monday 6:38 PM
+  ◯ general-purpose  waiting on 1 shell, 3 subagents · Use ore to develop ore itself · since Sunday 6:08 PM
+  ◯ general-purpose  waiting on 1 shell, 2 subagents · Trial: ordinary git push · since Sunday 6:08 PM
+  ↓ 14 more";
+        assert!(
+            !pane_looks_busy(claude_expanded_drawer),
+            "expanded background-tasks drawer while waiting on background agents must not look busy"
+        );
+        assert!(
+            pane_looks_idle_prompt(claude_expanded_drawer),
+            "expanded background-tasks drawer with ❯ at index 9 must still read as idle prompt"
+        );
+
+        // Even a 12-row expanded drawer pushing `❯` past index 12 must still read as prompt-ready,
+        // and a background row containing `Running…` must not false-positive as parent busy chrome.
+        let mut tall_drawer = String::from(
+            "✻ Waiting for 4 background agents to finish\n\
+             ──────────────────────────────────────────────\n\
+             ❯\u{00a0}\n\
+             ──────────────────────────────────────────────\n\
+               ⏵⏵ bypass permissions on · 35 background tasks · /tasks to see subagents · ↓ to manage\n\
+               ● main\n\
+               ◯ general-purpose  Running tests… · 12m\n",
+        );
+        for i in 1..=11 {
+            tall_drawer.push_str(&format!(
+                "  ◯ general-purpose  waiting on worker {i} · since Monday 6:00 PM\n"
+            ));
+        }
+        tall_drawer.push_str("  ↓ 20 more\n");
+        assert!(!pane_looks_busy(&tall_drawer));
+        assert!(pane_looks_idle_prompt(&tall_drawer));
+
+        // Claude Code sometimes renders `(120s · esc to interrupt)` on the waiting line itself OR
+        // `· esc to interrupt · ↓ to manage` on the background-tasks footer while the parent status
+        // line explicitly reads `Waiting for N background agents to finish`.
+        let waiting_line_with_esc = "\
+● Kicked off background checks.
+✳ Waiting for 3 background agents to finish (120s · esc to interrupt)
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 36 background tasks · esc to interrupt · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 48m · ↓ 285.2k tokens
+  ↓ 16 more";
+        assert!(
+            !pane_looks_busy(waiting_line_with_esc),
+            "Waiting-for-background-agents line + bg-tasks footer esc hint must not block queue draining"
+        );
+        assert!(pane_looks_idle_prompt(waiting_line_with_esc));
+
+        // NBSP after `❯` with placeholder/edit hint must still be recognized as a TUI prompt line.
+        assert!(is_tui_prompt_line("❯\u{00a0}Press up to edit queued messages"));
+
+        // Negative guard: when the parent turn IS actively synthesizing (not waiting on bg agents),
+        // the exact same `· 36 background tasks · esc to interrupt · ↓ to manage` footer MUST keep
+        // `pane_looks_busy == true` so queued prompts wait for the active parent turn to finish!
+        let active_parent_with_bg_drawer = "\
+· Synthesizing…
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}Press up to edit queued messages
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 36 background tasks · esc to interrupt · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 48m · ↓ 285.2k tokens
+  ↓ 16 more";
+        assert!(
+            pane_looks_busy(active_parent_with_bg_drawer),
+            "active parent turn (Synthesizing…) with bg drawer must remain busy"
+        );
+        assert!(!pane_looks_idle_prompt(active_parent_with_bg_drawer));
+    }
+
+    #[test]
+    fn normalize_pane_for_stability_ignores_bg_dock_ticks_and_waiting_glyph_animation() {
+        // Claude Code animates the spinner glyph on `Waiting for N background agents to finish`
+        // AND streams subagent token counters below `❯`. Those ticks must NOT reset `stable_ticks`
+        // and trap the turn watcher for 30 minutes while queued messages pile up.
+        let claude_frame_1 = "\
+● Summary posted.
+✳ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ↓ 14 more";
+        let claude_frame_2 = "\
+● Summary posted.
+✻ Waiting for 3 background agents to finish (121s · esc to interrupt)
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 35 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 52m · ↓ 298.9k tokens
+  ↓ 15 more";
+        assert_eq!(
+            normalize_pane_for_stability(claude_frame_1),
+            normalize_pane_for_stability(claude_frame_2),
+            "waiting-glyph animation and below-prompt background-task ticks must stabilize"
+        );
+
+        // AGY ticks its below-prompt subagent clock (`7h3m33s` -> `7h3m34s`) every second.
+        let agy_frame_1 = "\
+Let me know what you think!
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m33s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        let agy_frame_2 = "\
+Let me know what you think!
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m34s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        assert_eq!(
+            normalize_pane_for_stability(agy_frame_1),
+            normalize_pane_for_stability(agy_frame_2),
+            "AGY below-prompt subagent timer ticks must stabilize when parent turn is idle"
+        );
+
+        // Negative guard 1: active parent turn timers MUST still register as changes.
+        let busy_1 = "✽ Brewing… (esc to interrupt · 14s)\n──────────\n❯\n";
+        let busy_2 = "✽ Brewing… (esc to interrupt · 15s)\n──────────\n❯\n";
+        assert_ne!(
+            normalize_pane_for_stability(busy_1),
+            normalize_pane_for_stability(busy_2)
+        );
+
+        // Negative guard 2: real new assistant output above `❯` MUST still register as a change.
+        let claude_new_output = claude_frame_1.replace("● Summary posted.", "● New reply arrived.");
+        assert_ne!(
+            normalize_pane_for_stability(claude_frame_1),
+            normalize_pane_for_stability(&claude_new_output)
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_on_subagents_answers_messages_immediately_in_tmux_and_acp_without_cancel() {
+        let (mut state, tmp) = test_state("waiting-subagents-immediate-answer");
+        state.config.enable_local_agent_exec = true;
+        let now = Utc::now();
+
+        // 1. Tmux session in `WaitingOnSubagents` with no active parent turn watcher:
+        //    both normal/queue mode and immediate/steer mode deliver right away WITHOUT interrupting!
+        let tmux_agent_id = format!("agt_tmux_wait_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: tmux_agent_id.clone(),
+                name: "Tmux Waiting Worker".into(),
+                runtime: AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(tmux_agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::WaitingOnSubagents,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mut queue_meta = BTreeMap::new();
+        queue_meta.insert("delivery_mode".into(), "queue".into());
+        let (tmux_res, _) = prompt_agent(
+            &state,
+            &tmux_agent_id,
+            PromptAgentRequest {
+                prompt: "status check while your subagent runs".into(),
+                source: Some("orchestrator".into()),
+                metadata: queue_meta,
+            },
+        )
+        .await
+        .expect("tmux waiting_on_subagents prompt");
+        assert_eq!(
+            tmux_res.get("queued").and_then(|v| v.as_bool()),
+            Some(false),
+            "tmux session in WaitingOnSubagents with idle parent turn must answer immediately, got: {tmux_res}"
+        );
+        assert_eq!(
+            tmux_res
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(list_queued_prompts(&tmux_agent_id).is_empty());
+        cancel_watcher(&tmux_agent_id);
+        clear_prompt_queue(&tmux_agent_id);
+
+        // 2. ACP session in `WaitingOnSubagents` with live mock child and no active parent turn:
+        //    must deliver immediately AND never emit `session/cancel` (keeping subagents alive!).
+        let cancel_log = tmp.join("acp_wait_cancels.log");
+        let mock_bin = tmp.join("mock_agy_waiting_sub.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-wait-sub-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-wait-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Answered while waiting: " + prompt_text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let acp_agent_id = format!("agt_acp_wait_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: acp_agent_id.clone(),
+                name: "ACP Waiting Worker".into(),
+                runtime: AgentRuntime::Agy,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: Some(tmp.to_string_lossy().into_owned()),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::WaitingOnSubagents,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mut acp_meta = BTreeMap::new();
+        acp_meta.insert("delivery_mode".into(), "queue".into());
+        let (acp_res, _) = prompt_agent(
+            &state,
+            &acp_agent_id,
+            PromptAgentRequest {
+                prompt: "quick follow-up while subagents run".into(),
+                source: Some("orchestrator".into()),
+                metadata: acp_meta,
+            },
+        )
+        .await
+        .expect("acp waiting_on_subagents prompt");
+        assert_eq!(
+            acp_res.get("queued").and_then(|v| v.as_bool()),
+            Some(false),
+            "ACP session in WaitingOnSubagents with no active turn must answer immediately, got: {acp_res}"
+        );
+        assert_eq!(
+            acp_res
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        for _ in 0..100 {
+            if let Some(snap) = state.acp.live_snapshot(&acp_agent_id).await {
+                if snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Answered while waiting: quick follow-up"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let snap = state.acp.live_snapshot(&acp_agent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Answered while waiting: quick follow-up")),
+            "ACP session did not answer message while WaitingOnSubagents: {:?}",
+            snap.messages
+        );
+        assert!(
+            !cancel_log.exists(),
+            "answering while WaitingOnSubagents must never emit session/cancel"
+        );
+
+        state.acp.close_session(&acp_agent_id).await;
+        clear_prompt_queue(&acp_agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_turn_completion_tail_drains_queued_message_even_when_waiting_on_subagents() {
+        let (mut state, tmp) = test_state("acp-tail-drain-waiting-subagents");
+        state.config.enable_local_agent_exec = true;
+        let now = Utc::now();
+
+        let parent_id = format!("agt_acp_parent_{}", uuid::Uuid::now_v7().simple());
+        let child_id = format!("agt_acp_child_{}", uuid::Uuid::now_v7().simple());
+        let release_file = tmp.join("release_turn1");
+        let cancel_log = tmp.join("tail_cancels.log");
+        let mock_bin = tmp.join("mock_agy_tail_wait.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json, os, time
+
+release_file = {release_file:?}
+cancel_log = {cancel_log:?}
+turn_num = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-tail-sub-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        turn_num += 1
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if turn_num == 1:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-tail-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Turn 1 running..."}}}}}}}})
+            for _ in range(200):
+                if os.path.exists(release_file):
+                    break
+                time.sleep(0.02)
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-tail-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Tail-drained reply: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                release_file = release_file.to_string_lossy(),
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        // Seed parent ACP session AND a working child worker session whose `parent_id` is parent_id
+        // so `collect_agent_background_activity` reports active_count >= 1 (`WaitingOnSubagents`).
+        state
+            .store
+            .upsert_entity_privileged(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(parent_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: "ACP Parent".into(),
+                status: EntityStatus::Idle,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_entity_privileged(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(child_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: "Working Child".into(),
+                status: EntityStatus::Working,
+                parent_id: Some(parent_id.clone()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let make_spec = |id: &str, name: &str, status: EntityStatus| AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_agent_session(make_spec(&parent_id, "ACP Parent", EntityStatus::Idle))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(make_spec(&child_id, "Working Child", EntityStatus::Working))
+            .unwrap();
+
+        // 1. Start Turn 1.
+        let (p1, _) = prompt_agent(
+            &state,
+            &parent_id,
+            PromptAgentRequest {
+                prompt: "start background worker".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(p1.get("queued").and_then(|v| v.as_bool()), Some(false));
+
+        for _ in 0..80 {
+            if state.acp.has_active_turn(&parent_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(&parent_id).await);
+
+        // 2. Queue an inter-agent follow-up message while Turn 1 is active.
+        let mut q_meta = BTreeMap::new();
+        q_meta.insert("delivery_mode".into(), "queue".into());
+        let (p2, _) = prompt_agent(
+            &state,
+            &parent_id,
+            PromptAgentRequest {
+                prompt: "inter-agent message while subagent runs".into(),
+                source: Some("orchestrator".into()),
+                metadata: q_meta,
+            },
+        )
+        .await
+        .expect("queued follow-up");
+        assert_eq!(p2.get("queued").and_then(|v| v.as_bool()), Some(true));
+
+        // 3. Complete Turn 1 -> even though child worker is still Working (`WaitingOnSubagents`),
+        //    the ACP turn loop MUST tail-drain and answer the queued message immediately!
+        std::fs::write(&release_file, "go").unwrap();
+
+        for _ in 0..120 {
+            if let Some(snap) = state.acp.live_snapshot(&parent_id).await {
+                if snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Tail-drained reply: inter-agent message while subagent runs"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let snap = state.acp.live_snapshot(&parent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Tail-drained reply: inter-agent message while subagent runs")),
+            "ACP turn ending into WaitingOnSubagents must still tail-drain queued messages: {:?}",
+            snap.messages
+        );
+        assert!(
+            list_queued_prompts(&parent_id).is_empty(),
+            "queued message must be drained instead of stranding behind WaitingOnSubagents"
+        );
+        assert!(
+            !cancel_log.exists(),
+            "tail-drain must never send session/cancel"
+        );
+
+        state.acp.close_session(&parent_id).await;
+        clear_prompt_queue(&parent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

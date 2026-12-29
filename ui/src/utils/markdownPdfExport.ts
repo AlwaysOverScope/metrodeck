@@ -18,7 +18,18 @@ import {
   sanitizePdfText,
   type EmbeddedJpegImage,
 } from './canvasPdfExport.ts';
-import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+import {
+  detectMermaidDiagramKind,
+  extractMermaidSvgDimensions,
+  renderMermaidToSvg,
+} from './mermaidRenderer.ts';
+import {
+  DEFAULT_EXPORT_THEME_PRESET,
+  resolveMarkdownExportPalette,
+  type ExportRgb,
+  type ExportThemePresetId,
+  type MarkdownExportPalette,
+} from './exportThemes.ts';
 import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type MarkdownPdfExportResult = SaveExportResult;
@@ -26,6 +37,8 @@ export type MarkdownPdfExportResult = SaveExportResult;
 export interface BuildMarkdownPdfOptions {
   title?: string;
   exportedAt?: string;
+  theme?: 'light' | 'dark';
+  preset?: ExportThemePresetId;
   /** Optional rasterized Mermaid diagram snapshots keyed by 0-based Mermaid fence index. */
   mermaidImages?: Record<number, EmbeddedJpegImage>;
   /** Optional rasterized inline canvas snapshots keyed by 0-based inline canvas fence index. */
@@ -57,43 +70,7 @@ export type MdBlock =
   | { type: 'canvas'; index: number; source: string }
   | { type: 'table'; headers: string[]; rows: string[][] };
 
-interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
-
-function hexToRgb(hex: string): Rgb {
-  const clean = hex.replace('#', '').trim();
-  const num = Number.parseInt(clean, 16);
-  return {
-    r: ((num >> 16) & 0xff) / 255,
-    g: ((num >> 8) & 0xff) / 255,
-    b: (num & 0xff) / 255,
-  };
-}
-
-const PALETTE = {
-  pageBg: hexToRgb('#FFFFFF'),
-  textPrimary: hexToRgb('#0F172A'),
-  textBody: hexToRgb('#1E293B'),
-  textMuted: hexToRgb('#64748B'),
-  textSubtle: hexToRgb('#94A3B8'),
-  accent: hexToRgb('#4F46E5'),
-  link: hexToRgb('#2563EB'),
-  border: hexToRgb('#CBD5E1'),
-  borderLight: hexToRgb('#E2E8F0'),
-  codeBg: hexToRgb('#F8FAFC'),
-  codePillBg: hexToRgb('#F1F5F9'),
-  codeText: hexToRgb('#0F172A'),
-  quoteBg: hexToRgb('#F8FAFC'),
-  quoteBar: hexToRgb('#6366F1'),
-  tableHeaderBg: hexToRgb('#F1F5F9'),
-  tableZebraBg: hexToRgb('#F8FAFC'),
-  checkFill: hexToRgb('#10B981'),
-  checkStroke: hexToRgb('#94A3B8'),
-  white: hexToRgb('#FFFFFF'),
-};
+type Rgb = ExportRgb;
 
 function fmt(n: number): string {
   if (!Number.isFinite(n)) return '0';
@@ -535,10 +512,12 @@ class MarkdownPdfLayouter {
 
   private readonly title: string;
   private readonly exportedAt: string;
+  private readonly palette: MarkdownExportPalette;
 
-  constructor(title: string, exportedAt: string) {
+  constructor(title: string, exportedAt: string, palette: MarkdownExportPalette) {
     this.title = sanitizePdfText(title || 'Untitled Note');
     this.exportedAt = sanitizePdfText(exportedAt);
+    this.palette = palette;
     this.startNewPage(true);
   }
 
@@ -568,17 +547,17 @@ class MarkdownPdfLayouter {
   startNewPage(isFirst = false): void {
     this.pages.push({ ops: [], usedImages: new Set() });
     // White page canvas
-    this.emit(`${rgbFill(PALETTE.pageBg)} 0 0 ${fmt(this.pageW)} ${fmt(this.pageH)} re f`);
+    this.emit(`${rgbFill(this.palette.pageBg)} 0 0 ${fmt(this.pageW)} ${fmt(this.pageH)} re f`);
     if (isFirst) {
       this.cursorY = this.marginTop;
     } else {
       // Subtle running header on pages 2+
       const headerY = 34;
       this.emit(
-        `BT /F1 8 Tf ${rgbFill(PALETTE.textSubtle)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(headerY))} Tm (${escapePdfLiteral(this.title)}) Tj ET`
+        `BT /F1 8 Tf ${rgbFill(this.palette.textSubtle)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(headerY))} Tm (${escapePdfLiteral(this.title)}) Tj ET`
       );
       this.emit(
-        `${rgbStroke(PALETTE.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(headerY + 6))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(headerY + 6))} l S`
+        `${rgbStroke(this.palette.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(headerY + 6))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(headerY + 6))} l S`
       );
       this.cursorY = this.marginTop;
     }
@@ -596,18 +575,18 @@ class MarkdownPdfLayouter {
     const titleLines = wrapInlineSpans(titleSpans, this.contentW, titleFs, true);
     const lineH = titleFs * 1.25;
     for (const line of titleLines) {
-      this.drawWrappedLine(line, this.marginX, this.cursorY + titleFs * 0.85, titleFs, PALETTE.textPrimary, true);
+      this.drawWrappedLine(line, this.marginX, this.cursorY + titleFs * 0.85, titleFs, this.palette.textPrimary, true);
       this.cursorY += lineH;
     }
     // Metadata subtitle
     this.cursorY += 2;
     const metaText = `Exported ${this.exportedAt} * MetroDeck`;
     this.emit(
-      `BT /F4 8.5 Tf ${rgbFill(PALETTE.textMuted)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY + 8))} Tm (${escapePdfLiteral(metaText)}) Tj ET`
+      `BT /F4 8.5 Tf ${rgbFill(this.palette.textMuted)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY + 8))} Tm (${escapePdfLiteral(metaText)}) Tj ET`
     );
     this.cursorY += 16;
     this.emit(
-      `${rgbStroke(PALETTE.border)} 0.9 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
+      `${rgbStroke(this.palette.border)} 0.9 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
     );
     this.cursorY += 16;
   }
@@ -628,18 +607,18 @@ class MarkdownPdfLayouter {
         const pillH = fontSize * 1.22;
         const pillY = py - fontSize * 0.24;
         this.emit(
-          `q ${rgbFill(PALETTE.codePillBg)} ${pdfRoundedRectPath(x, pillY, seg.width, pillH, 2.5)} f Q`
+          `q ${rgbFill(this.palette.codePillBg)} ${pdfRoundedRectPath(x, pillY, seg.width, pillH, 2.5)} f Q`
         );
         this.emit(
-          `BT /F3 ${fmt(fontSize * 0.92)} Tf ${rgbFill(PALETTE.codeText)} 1 0 0 1 ${fmt(x + 2)} ${fmt(py)} Tm (${escapePdfLiteral(seg.text)}) Tj ET`
+          `BT /F3 ${fmt(fontSize * 0.92)} Tf ${rgbFill(this.palette.codeText)} 1 0 0 1 ${fmt(x + 2)} ${fmt(py)} Tm (${escapePdfLiteral(seg.text)}) Tj ET`
         );
       } else {
         const font = fontForStyle(seg.style, baseBold);
         const color =
           seg.style === 'link'
-            ? PALETTE.link
+            ? this.palette.link
             : seg.style === 'strike'
-              ? PALETTE.textMuted
+              ? this.palette.textMuted
               : defaultColor;
         this.emit(
           `BT ${font} ${fmt(fontSize)} Tf ${rgbFill(color)} 1 0 0 1 ${fmt(x)} ${fmt(py)} Tm (${escapePdfLiteral(seg.text)}) Tj ET`
@@ -647,12 +626,12 @@ class MarkdownPdfLayouter {
         if (seg.style === 'strike') {
           const strikeY = py + fontSize * 0.3;
           this.emit(
-            `${rgbStroke(PALETTE.textMuted)} 0.7 w ${fmt(x)} ${fmt(strikeY)} m ${fmt(x + seg.width)} ${fmt(strikeY)} l S`
+            `${rgbStroke(this.palette.textMuted)} 0.7 w ${fmt(x)} ${fmt(strikeY)} m ${fmt(x + seg.width)} ${fmt(strikeY)} l S`
           );
         } else if (seg.style === 'link') {
           const ulY = py - 1.5;
           this.emit(
-            `${rgbStroke(PALETTE.link)} 0.5 w ${fmt(x)} ${fmt(ulY)} m ${fmt(x + seg.width)} ${fmt(ulY)} l S`
+            `${rgbStroke(this.palette.link)} 0.5 w ${fmt(x)} ${fmt(ulY)} m ${fmt(x + seg.width)} ${fmt(ulY)} l S`
           );
         }
       }
@@ -674,13 +653,13 @@ class MarkdownPdfLayouter {
       this.cursorY += topSpace;
     }
     for (const line of lines) {
-      this.drawWrappedLine(line, this.marginX, this.cursorY + fs * 0.85, fs, PALETTE.textPrimary, true);
+      this.drawWrappedLine(line, this.marginX, this.cursorY + fs * 0.85, fs, this.palette.textPrimary, true);
       this.cursorY += lineH;
     }
     if (level <= 2) {
       this.cursorY += 2;
       this.emit(
-        `${rgbStroke(PALETTE.borderLight)} 0.7 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
+        `${rgbStroke(this.palette.borderLight)} 0.7 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
       );
       this.cursorY += 7;
     } else {
@@ -695,7 +674,7 @@ class MarkdownPdfLayouter {
     const lines = wrapInlineSpans(spans, this.contentW, fs);
     for (const line of lines) {
       this.ensureSpace(lineH);
-      this.drawWrappedLine(line, this.marginX, this.cursorY + fs * 0.85, fs, PALETTE.textBody);
+      this.drawWrappedLine(line, this.marginX, this.cursorY + fs * 0.85, fs, this.palette.textBody);
       this.cursorY += lineH;
     }
     this.cursorY += 7;
@@ -705,7 +684,7 @@ class MarkdownPdfLayouter {
     this.ensureSpace(18);
     this.cursorY += 8;
     this.emit(
-      `${rgbStroke(PALETTE.border)} 0.8 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
+      `${rgbStroke(this.palette.border)} 0.8 w ${fmt(this.marginX)} ${fmt(this.pdfY(this.cursorY))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(this.cursorY))} l S`
     );
     this.cursorY += 10;
   }
@@ -729,21 +708,21 @@ class MarkdownPdfLayouter {
       const boxBottomPdfY = this.pdfY(this.cursorY + 10.5);
       if (block.checked) {
         this.emit(
-          `q ${rgbFill(PALETTE.checkFill)} ${pdfRoundedRectPath(boxX, boxBottomPdfY, boxSize, boxSize, 2)} f Q`
+          `q ${rgbFill(this.palette.checkFill)} ${pdfRoundedRectPath(boxX, boxBottomPdfY, boxSize, boxSize, 2)} f Q`
         );
-        // Crisp white checkmark polyline
+        // Crisp checkmark polyline
         this.emit(
-          `q ${rgbStroke(PALETTE.white)} 1.25 w 1 J 1 j ${fmt(boxX + 2)} ${fmt(boxBottomPdfY + 4.2)} m ${fmt(boxX + 3.7)} ${fmt(boxBottomPdfY + 2.4)} l ${fmt(boxX + 6.7)} ${fmt(boxBottomPdfY + 6.2)} l S Q`
+          `q ${rgbStroke(this.palette.checkMark)} 1.25 w 1 J 1 j ${fmt(boxX + 2)} ${fmt(boxBottomPdfY + 4.2)} m ${fmt(boxX + 3.7)} ${fmt(boxBottomPdfY + 2.4)} l ${fmt(boxX + 6.7)} ${fmt(boxBottomPdfY + 6.2)} l S Q`
         );
       } else {
         this.emit(
-          `q ${rgbFill(PALETTE.white)} ${rgbStroke(PALETTE.checkStroke)} 0.9 w ${pdfRoundedRectPath(boxX, boxBottomPdfY, boxSize, boxSize, 2)} B Q`
+          `q ${rgbFill(this.palette.pageBg)} ${rgbStroke(this.palette.checkStroke)} 0.9 w ${pdfRoundedRectPath(boxX, boxBottomPdfY, boxSize, boxSize, 2)} B Q`
         );
       }
     } else if (block.kind === 'ordered') {
       const marker = sanitizePdfText(block.marker || '1.');
       this.emit(
-        `BT /F2 ${fmt(fs)} Tf ${rgbFill(PALETTE.textMuted)} 1 0 0 1 ${fmt(textX - 14)} ${fmt(this.pdfY(firstBaseTopDown))} Tm (${escapePdfLiteral(marker)}) Tj ET`
+        `BT /F2 ${fmt(fs)} Tf ${rgbFill(this.palette.textMuted)} 1 0 0 1 ${fmt(textX - 14)} ${fmt(this.pdfY(firstBaseTopDown))} Tm (${escapePdfLiteral(marker)}) Tj ET`
       );
     } else {
       const cx = textX - 8;
@@ -757,7 +736,7 @@ class MarkdownPdfLayouter {
         `${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c`,
         `${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c h`,
       ].join('\n');
-      this.emit(`q ${rgbFill(PALETTE.accent)} ${circle} f Q`);
+      this.emit(`q ${rgbFill(this.palette.accent)} ${circle} f Q`);
     }
 
     for (let idx = 0; idx < lines.length; idx += 1) {
@@ -767,7 +746,7 @@ class MarkdownPdfLayouter {
         textX,
         this.cursorY + fs * 0.85,
         fs,
-        block.kind === 'task' && block.checked ? PALETTE.textMuted : PALETTE.textBody
+        block.kind === 'task' && block.checked ? this.palette.textMuted : this.palette.textBody
       );
       this.cursorY += lineH;
     }
@@ -797,15 +776,15 @@ class MarkdownPdfLayouter {
       const topY = this.cursorY;
       const bottomPdfY = this.pdfY(topY + blockH);
       this.emit(
-        `q ${rgbFill(PALETTE.quoteBg)} ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, blockH, 4)} f Q`
+        `q ${rgbFill(this.palette.quoteBg)} ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, blockH, 4)} f Q`
       );
       this.emit(
-        `q ${rgbFill(PALETTE.quoteBar)} ${fmt(this.marginX)} ${fmt(bottomPdfY)} 3 ${fmt(blockH)} re f Q`
+        `q ${rgbFill(this.palette.quoteBar)} ${fmt(this.marginX)} ${fmt(bottomPdfY)} 3 ${fmt(blockH)} re f Q`
       );
       let y = topY + padY;
       for (const line of wrapped) {
         if (line.length > 0) {
-          this.drawWrappedLine(line, this.marginX + padX + 2, y + fs * 0.85, fs, PALETTE.textMuted);
+          this.drawWrappedLine(line, this.marginX + padX + 2, y + fs * 0.85, fs, this.palette.textMuted);
         }
         y += lineH;
       }
@@ -818,10 +797,10 @@ class MarkdownPdfLayouter {
       this.ensureSpace(lineH + 2);
       const bottomPdfY = this.pdfY(this.cursorY + lineH);
       this.emit(
-        `q ${rgbFill(PALETTE.quoteBar)} ${fmt(this.marginX)} ${fmt(bottomPdfY)} 3 ${fmt(lineH)} re f Q`
+        `q ${rgbFill(this.palette.quoteBar)} ${fmt(this.marginX)} ${fmt(bottomPdfY)} 3 ${fmt(lineH)} re f Q`
       );
       if (line.length > 0) {
-        this.drawWrappedLine(line, this.marginX + padX + 2, this.cursorY + fs * 0.85, fs, PALETTE.textMuted);
+        this.drawWrappedLine(line, this.marginX + padX + 2, this.cursorY + fs * 0.85, fs, this.palette.textMuted);
       }
       this.cursorY += lineH;
     }
@@ -860,21 +839,21 @@ class MarkdownPdfLayouter {
       const bottomPdfY = this.pdfY(topY + boxH);
 
       this.emit(
-        `q ${rgbFill(PALETTE.codeBg)} ${rgbStroke(PALETTE.borderLight)} 0.8 w ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, boxH, 5)} B Q`
+        `q ${rgbFill(this.palette.codeBg)} ${rgbStroke(this.palette.borderLight)} 0.8 w ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, boxH, 5)} B Q`
       );
 
       let y = topY + padY;
       if (firstChunk && lang) {
         const badge = sanitizePdfText(lang.toUpperCase());
         this.emit(
-          `BT /F2 7.5 Tf ${rgbFill(PALETTE.textMuted)} 1 0 0 1 ${fmt(this.marginX + padX)} ${fmt(this.pdfY(y + 7))} Tm (${escapePdfLiteral(badge)}) Tj ET`
+          `BT /F2 7.5 Tf ${rgbFill(this.palette.textMuted)} 1 0 0 1 ${fmt(this.marginX + padX)} ${fmt(this.pdfY(y + 7))} Tm (${escapePdfLiteral(badge)}) Tj ET`
         );
         y += headerH;
       }
 
       for (const cl of slice) {
         this.emit(
-          `BT /F3 ${fmt(fs)} Tf ${rgbFill(PALETTE.codeText)} 1 0 0 1 ${fmt(this.marginX + padX)} ${fmt(this.pdfY(y + fs * 0.85))} Tm (${escapePdfLiteral(cl)}) Tj ET`
+          `BT /F3 ${fmt(fs)} Tf ${rgbFill(this.palette.codeText)} 1 0 0 1 ${fmt(this.marginX + padX)} ${fmt(this.pdfY(y + fs * 0.85))} Tm (${escapePdfLiteral(cl)}) Tj ET`
         );
         y += lineH;
       }
@@ -940,13 +919,13 @@ class MarkdownPdfLayouter {
       }
       // Outer row border + vertical cell dividers
       this.emit(
-        `q ${rgbStroke(PALETTE.border)} 0.6 w ${fmt(this.marginX)} ${fmt(bottomPdfY)} ${fmt(this.contentW)} ${fmt(measured.rowH)} re S Q`
+        `q ${rgbStroke(this.palette.border)} 0.6 w ${fmt(this.marginX)} ${fmt(bottomPdfY)} ${fmt(this.contentW)} ${fmt(measured.rowH)} re S Q`
       );
       let colX = this.marginX;
       for (let c = 0; c < colCount; c += 1) {
         if (c > 0) {
           this.emit(
-            `${rgbStroke(PALETTE.borderLight)} 0.5 w ${fmt(colX)} ${fmt(bottomPdfY)} m ${fmt(colX)} ${fmt(bottomPdfY + measured.rowH)} l S`
+            `${rgbStroke(this.palette.borderLight)} 0.5 w ${fmt(colX)} ${fmt(bottomPdfY)} m ${fmt(colX)} ${fmt(bottomPdfY + measured.rowH)} l S`
           );
         }
         const cellLines = measured.wrappedCells[c] ?? [];
@@ -957,7 +936,7 @@ class MarkdownPdfLayouter {
             colX + cellPadX,
             cy + fs * 0.85,
             fs,
-            isHeader ? PALETTE.textPrimary : PALETTE.textBody,
+            isHeader ? this.palette.textPrimary : this.palette.textBody,
             isHeader
           );
           cy += lineH;
@@ -970,16 +949,16 @@ class MarkdownPdfLayouter {
     // Ensure header + first row stay together on page start
     const firstRowH = rows.length > 0 ? measureRow(rows[0], false).rowH : 0;
     this.ensureSpace(headerMeasured.rowH + Math.min(firstRowH, 120));
-    drawRow(headerMeasured, PALETTE.tableHeaderBg, true);
+    drawRow(headerMeasured, this.palette.tableHeaderBg, true);
 
     for (let r = 0; r < rows.length; r += 1) {
       const m = measureRow(rows[r], false);
       if (this.cursorY + m.rowH > this.maxY) {
         this.startNewPage(false);
         // Repeat table header row cleanly on the new page
-        drawRow(headerMeasured, PALETTE.tableHeaderBg, true);
+        drawRow(headerMeasured, this.palette.tableHeaderBg, true);
       }
-      drawRow(m, r % 2 === 1 ? PALETTE.tableZebraBg : null, false);
+      drawRow(m, r % 2 === 1 ? this.palette.tableZebraBg : null, false);
     }
     this.cursorY += 10;
   }
@@ -1005,16 +984,16 @@ class MarkdownPdfLayouter {
       const bottomPdfY = this.pdfY(topY + cardH);
 
       this.emit(
-        `q ${rgbFill(PALETTE.white)} ${rgbStroke(PALETTE.border)} 0.9 w ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, cardH, 6)} B Q`
+        `q ${rgbFill(this.palette.cardBg)} ${rgbStroke(this.palette.border)} 0.9 w ${pdfRoundedRectPath(this.marginX, bottomPdfY, this.contentW, cardH, 6)} B Q`
       );
       this.emit(
-        `q ${rgbFill(PALETTE.codeBg)} ${fmt(this.marginX + 0.5)} ${fmt(this.pdfY(topY + headerH))} ${fmt(this.contentW - 1)} ${fmt(headerH - 0.5)} re f Q`
+        `q ${rgbFill(this.palette.codeBg)} ${fmt(this.marginX + 0.5)} ${fmt(this.pdfY(topY + headerH))} ${fmt(this.contentW - 1)} ${fmt(headerH - 0.5)} re f Q`
       );
       this.emit(
-        `${rgbStroke(PALETTE.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(topY + headerH))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(topY + headerH))} l S`
+        `${rgbStroke(this.palette.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(topY + headerH))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(topY + headerH))} l S`
       );
       this.emit(
-        `BT /F2 8.5 Tf ${rgbFill(PALETTE.textMuted)} 1 0 0 1 ${fmt(this.marginX + pad)} ${fmt(this.pdfY(topY + 14.5))} Tm (${escapePdfLiteral(sanitizePdfText(headerLabel))}) Tj ET`
+        `BT /F2 8.5 Tf ${rgbFill(this.palette.textMuted)} 1 0 0 1 ${fmt(this.marginX + pad)} ${fmt(this.pdfY(topY + 14.5))} Tm (${escapePdfLiteral(sanitizePdfText(headerLabel))}) Tj ET`
       );
 
       const imgName = this.registerImage(image);
@@ -1040,13 +1019,13 @@ class MarkdownPdfLayouter {
       const rightText = `Page ${idx + 1} of ${total}`;
       const rightW = estimateSpanWidth(rightText, 8, 'normal');
       page.ops.push(
-        `${rgbStroke(PALETTE.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(footerY - 10))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(footerY - 10))} l S`
+        `${rgbStroke(this.palette.borderLight)} 0.6 w ${fmt(this.marginX)} ${fmt(this.pdfY(footerY - 10))} m ${fmt(this.pageW - this.marginX)} ${fmt(this.pdfY(footerY - 10))} l S`
       );
       page.ops.push(
-        `BT /F1 8 Tf ${rgbFill(PALETTE.textSubtle)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(footerY))} Tm (${escapePdfLiteral(leftText)}) Tj ET`
+        `BT /F1 8 Tf ${rgbFill(this.palette.textSubtle)} 1 0 0 1 ${fmt(this.marginX)} ${fmt(this.pdfY(footerY))} Tm (${escapePdfLiteral(leftText)}) Tj ET`
       );
       page.ops.push(
-        `BT /F1 8 Tf ${rgbFill(PALETTE.textSubtle)} 1 0 0 1 ${fmt(this.pageW - this.marginX - rightW)} ${fmt(this.pdfY(footerY))} Tm (${escapePdfLiteral(rightText)}) Tj ET`
+        `BT /F1 8 Tf ${rgbFill(this.palette.textSubtle)} 1 0 0 1 ${fmt(this.pageW - this.marginX - rightW)} ${fmt(this.pdfY(footerY))} Tm (${escapePdfLiteral(rightText)}) Tj ET`
       );
     }
   }
@@ -1180,9 +1159,13 @@ export function buildMarkdownPdfBytes(
 ): Uint8Array {
   const title = (opts.title || 'Untitled Note').trim() || 'Untitled Note';
   const exportedAt = opts.exportedAt || new Date().toISOString().slice(0, 10);
+  const palette = resolveMarkdownExportPalette(
+    opts.theme ?? 'light',
+    opts.preset ?? DEFAULT_EXPORT_THEME_PRESET
+  );
   const blocks = parseMarkdownBlocks(markdown ?? '');
 
-  const layouter = new MarkdownPdfLayouter(title, exportedAt);
+  const layouter = new MarkdownPdfLayouter(title, exportedAt, palette);
   layouter.drawDocumentTitleBanner();
 
   if (blocks.length === 0) {
@@ -1246,21 +1229,49 @@ export function buildMarkdownPdfBytes(
 }
 
 /**
- * Capture live rendered Mermaid SVGs inside a mounted Markdown editor/preview container.
+ * Render each Mermaid fence in the Markdown note explicitly in high-contrast light theme so
+ * dark-mode DOM SVGs (white text) are never pasted washed-out onto a white PDF page, falling
+ * back to mounted DOM SVGs only when re-rendering fails.
  */
 async function captureMarkdownMermaidSnapshots(
-  containerEl: HTMLElement | null | undefined
+  markdown: string,
+  containerEl: HTMLElement | null | undefined,
+  theme: 'light' | 'dark' = 'light',
+  bgColor = '#FFFFFF'
 ): Promise<Record<number, EmbeddedJpegImage>> {
   const snapshots: Record<number, EmbeddedJpegImage> = {};
-  if (!containerEl) return snapshots;
-  const svgs = containerEl.querySelectorAll<SVGSVGElement>(
-    '.cm-mermaid-svg svg, .mermaid-svg-host svg, .mmd-node-svg svg, svg.mermaid-svg'
+  const mermaidBlocks = parseMarkdownBlocks(markdown).filter(
+    (b): b is Extract<MdBlock, { type: 'mermaid' }> => b.type === 'mermaid'
   );
-  let idx = 0;
-  for (const svg of Array.from(svgs)) {
-    const snap = await rasterizeSvgElementToJpeg(svg, '#FFFFFF');
-    if (snap) snapshots[idx] = snap;
-    idx += 1;
+
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    for (const block of mermaidBlocks) {
+      if (!block.source.trim()) continue;
+      try {
+        const res = await renderMermaidToSvg(block.source, theme);
+        if (res.ok && res.svg) {
+          const dims = extractMermaidSvgDimensions(res.svg) ?? { width: 520, height: 300 };
+          const snap = await rasterizeSvgMarkupToJpeg(res.svg, dims.width, dims.height, bgColor);
+          if (snap) snapshots[block.index] = snap;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+
+  if (containerEl && mermaidBlocks.some((b) => !snapshots[b.index])) {
+    const svgs = containerEl.querySelectorAll<SVGSVGElement>(
+      '.cm-mermaid-svg svg, .mermaid-svg-host svg, .mmd-node-svg svg, svg.mermaid-svg'
+    );
+    let idx = 0;
+    for (const svg of Array.from(svgs)) {
+      if (!snapshots[idx]) {
+        const snap = await rasterizeSvgElementToJpeg(svg, bgColor);
+        if (snap) snapshots[idx] = snap;
+      }
+      idx += 1;
+    }
   }
   return snapshots;
 }
@@ -1270,7 +1281,10 @@ async function captureMarkdownMermaidSnapshots(
  * 2x JPEG snapshots using our standalone vector SVG board renderer.
  */
 async function rasterizeInlineCanvasBlocks(
-  markdown: string
+  markdown: string,
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET,
+  bgColor = '#FFFFFF'
 ): Promise<Record<number, EmbeddedJpegImage>> {
   const snapshots: Record<number, EmbeddedJpegImage> = {};
   const blocks = parseMarkdownBlocks(markdown);
@@ -1279,9 +1293,10 @@ async function rasterizeInlineCanvasBlocks(
     const board = parseBoardJsonForExport(block.source);
     const { svg, width, height } = buildBoardSvgMarkup(board, {
       title: 'Inline Canvas',
-      theme: 'light',
+      theme,
+      preset,
     });
-    const snap = await rasterizeSvgMarkupToJpeg(svg, width, height, '#FFFFFF');
+    const snap = await rasterizeSvgMarkupToJpeg(svg, width, height, bgColor);
     if (snap) snapshots[block.index] = snap;
   }
   return snapshots;
@@ -1295,15 +1310,22 @@ export async function exportMarkdownToPdf(
   markdown: string,
   opts: {
     title?: string;
+    theme?: 'light' | 'dark';
+    preset?: ExportThemePresetId;
     editorContainerEl?: HTMLElement | null;
   } = {}
 ): Promise<MarkdownPdfExportResult> {
+  const theme = opts.theme ?? 'light';
+  const preset = opts.preset ?? DEFAULT_EXPORT_THEME_PRESET;
+  const palette = resolveMarkdownExportPalette(theme, preset);
   const [mermaidImages, canvasImages] = await Promise.all([
-    captureMarkdownMermaidSnapshots(opts.editorContainerEl),
-    rasterizeInlineCanvasBlocks(markdown),
+    captureMarkdownMermaidSnapshots(markdown, opts.editorContainerEl, theme, palette.hex.cardBg),
+    rasterizeInlineCanvasBlocks(markdown, theme, preset, palette.hex.cardBg),
   ]);
   const bytes = buildMarkdownPdfBytes(markdown, {
     title: opts.title,
+    theme,
+    preset,
     mermaidImages,
     canvasImages,
   });

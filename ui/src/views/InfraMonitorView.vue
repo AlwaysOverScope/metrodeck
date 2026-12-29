@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
@@ -37,6 +37,18 @@ import {
   isSelfDesktopMachineInfra,
 } from '@/utils/cloudPeerMerge';
 import {
+  resolveInfraRowUpdateState,
+  resolveSelfRowUpdateState,
+} from '@/utils/machineUpdateState';
+import {
+  formatDiskIoRate,
+  formatLatencyMs,
+  normalizeDiskList,
+  summarizeMachineStallHealth,
+  type DiskDisplayEntry,
+  type MachineStallSummary,
+} from '@/utils/diskHealth';
+import {
   buildUtilizationPaths,
   dedupeStandaloneInfraNodes,
   extractMetricValues,
@@ -45,6 +57,7 @@ import {
   type UtilizationMetric,
 } from '@/utils/resourceUtilization';
 import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
+import { isComputeAccessApproval } from '@/utils/computeJobsBoard';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
@@ -168,6 +181,13 @@ watch(
     if (typeof vm === 'string' && vm && !localVmStoragePath.value) localVmStoragePath.value = vm;
   },
   { immediate: true }
+);
+
+const pendingComputeApprovalCount = computed(
+  () =>
+    app.approvals.filter(
+      (a) => a.status === 'pending' && isComputeAccessApproval(a)
+    ).length
 );
 
 const isLocalOnlyDataStore = computed(
@@ -700,6 +720,18 @@ const inviteUserRole = ref<'member' | 'admin'>('member');
 const customOidcIssuerInput = ref('');
 const infraUpdateBusy = ref(false);
 const infraUpdateStatus = ref<{ ok: boolean; status?: string; message?: string; method?: string } | null>(null);
+const isInspectingInfraUpdating = computed(() => {
+  const inf = inspectingInfra.value;
+  if (!inf) return infraUpdateBusy.value;
+  return (
+    infraUpdateBusy.value ||
+    resolveInfraRowUpdateState({
+      updatingEntry: app.updatingInfras[inf.id],
+      metadataUpdateState: inf.metadata?.update_state ?? null,
+      metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+    }).updating
+  );
+});
 
 interface InfraAccessUser {
   identifier: string;
@@ -2197,6 +2229,11 @@ interface FleetCapacity {
   ramTotalMb: number | null;
   diskUsedGb: number | null;
   diskTotalGb: number | null;
+  disks: DiskDisplayEntry[];
+  ioPressurePct: number | null;
+  dbLatencyMs: number | null;
+  dbSizeMb: number | null;
+  eventLoopStallMs: number | null;
 }
 
 interface FleetRow {
@@ -2209,6 +2246,7 @@ interface FleetRow {
   live: boolean;
   availability: string | null;
   availabilityTone: StateTone;
+  stall: MachineStallSummary | null;
   capacity: FleetCapacity | null;
   battery: UpsTelemetry | null;
   history: number[];
@@ -2329,6 +2367,11 @@ function capacityFromTelemetry(
     ramTotalMb: telemetry?.memory_total_mb ?? null,
     diskUsedGb: telemetry?.disk_used_gb ?? null,
     diskTotalGb: telemetry?.disk_total_gb ?? null,
+    disks: normalizeDiskList(telemetry),
+    ioPressurePct: telemetry?.io_pressure_avg10_pct ?? null,
+    dbLatencyMs: telemetry?.db_latency_ms ?? null,
+    dbSizeMb: telemetry?.db_size_mb ?? null,
+    eventLoopStallMs: telemetry?.event_loop_stall_ms ?? null,
   };
 }
 
@@ -2378,6 +2421,11 @@ function agentCountForInfra(infraId: string): number {
 
 function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
   const setupState = getStationSetupState(inf);
+  const updateState = resolveInfraRowUpdateState({
+    updatingEntry: app.updatingInfras[inf.id],
+    metadataUpdateState: inf.metadata?.update_state ?? null,
+    metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+  });
   const entry = computeCatalog.value[inf.id];
   const live = app.infraLiveEndpoints[inf.id];
   const unopened = isUnopenedPcStation(inf);
@@ -2386,7 +2434,11 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
   let stateTone = healthTone(inf.health);
   let note: string | null = null;
 
-  if (setupState === 'installing') {
+  if (updateState.updating) {
+    stateLabel = updateState.label;
+    stateTone = 'cyan';
+    note = updateState.note ?? 'Applying update…';
+  } else if (setupState === 'installing') {
     stateLabel = 'Installing';
     stateTone = 'cyan';
     const steps = getStationSetupSteps(inf);
@@ -2406,6 +2458,13 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
     (n) => n.node_id === inf.id || (!n.ups && n.name.trim().toLowerCase() === inf.name.trim().toLowerCase())
   );
   const telemetry = entry?.compute_telemetry ?? matchingSnap?.compute ?? null;
+  const stall =
+    !updateState.updating && inf.health !== 'offline' && !unopened
+      ? summarizeMachineStallHealth(telemetry)
+      : null;
+  if (!note && stall) {
+    note = `${stall.label}: ${stall.detail}`;
+  }
   const rowHistory = extractMetricValues(telemetryHistoryMap.value[`infra:${inf.id}`], 'cpu');
 
   const activeEndpointUrl =
@@ -2424,9 +2483,10 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
         : displayAddress,
     stateLabel,
     stateTone,
-    live: inf.health === 'healthy' || setupState === 'installing',
+    live: inf.health === 'healthy' || setupState === 'installing' || updateState.updating,
     availability: availability?.label ?? null,
     availabilityTone: availability?.tone ?? 'muted',
+    stall,
     capacity: capacityFromTelemetry(telemetry, entry?.capabilities?.cpu_cores ?? null),
     battery: null,
     history: rowHistory,
@@ -2434,12 +2494,14 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
     jobs: entry?.active_jobs ?? 0,
     note,
     attention:
-      setupState === 'failed' ||
-      unopened ||
-      inf.health === 'warning' ||
-      inf.health === 'critical' ||
-      inf.health === 'offline',
-    dim: inf.health === 'offline' || unopened,
+      !updateState.updating &&
+      (setupState === 'failed' ||
+        unopened ||
+        Boolean(stall) ||
+        inf.health === 'warning' ||
+        inf.health === 'critical' ||
+        inf.health === 'offline'),
+    dim: !updateState.updating && (inf.health === 'offline' || unopened),
     isSelf: false,
     infra: inf,
     host: null,
@@ -2463,6 +2525,16 @@ function buildSelfRow(): FleetRow {
   const policy = (app.localInfra?.config?.compute_policy ?? inf?.compute_policy) || null;
   const availability = describeAvailability(policy);
   const hosted = isLocalMachineHosted.value;
+  const selfUpdate = resolveSelfRowUpdateState({
+    jobState: app.systemUpdateStatus?.job?.state ?? null,
+    jobMessage: app.systemUpdateStatus?.job?.message ?? null,
+    restartInFlight: app.updateRestartInFlight,
+    desktopUpdateInFlight: app.desktopUpdateInFlight,
+  });
+
+  const selfStall = !selfUpdate.updating
+    ? summarizeMachineStallHealth(entry?.compute_telemetry)
+    : null;
 
   return {
     key: 'infra:local-pc',
@@ -2470,20 +2542,25 @@ function buildSelfRow(): FleetRow {
     name: inf?.name || app.localInfra?.config?.public_url || 'This machine',
     address: app.localInfra?.config?.bind_addr || inf?.endpoint || stationApiBase(),
     // The daemon answering this request *is* this machine, so reachability is not in question.
-    stateLabel: hosted ? 'Hosting' : 'Local only',
-    stateTone: hosted ? 'emerald' : 'muted',
+    stateLabel: selfUpdate.updating ? selfUpdate.label : hosted ? 'Hosting' : 'Local only',
+    stateTone: selfUpdate.updating ? 'cyan' : hosted ? 'emerald' : 'muted',
     live: true,
     availability: availability?.label ?? null,
     availabilityTone: availability?.tone ?? 'muted',
+    stall: selfStall,
     capacity: capacityFromTelemetry(entry?.compute_telemetry, entry?.capabilities?.cpu_cores ?? null),
     battery: null,
     history: extractMetricValues(telemetryHistoryMap.value['infra:local-pc'], 'cpu'),
     agents: inf ? agentCountForInfra(inf.id) : 0,
     jobs: entry?.active_jobs ?? 0,
-    note: hosted
-      ? null
-      : 'Not reachable from your phone or other machines yet — start hosting to share it.',
-    attention: false,
+    note: selfUpdate.updating
+      ? selfUpdate.note
+      : selfStall
+        ? `${selfStall.label}: ${selfStall.detail}`
+        : hosted
+          ? null
+          : 'Not reachable from your phone or other machines yet — start hosting to share it.',
+    attention: Boolean(selfStall),
     dim: false,
     isSelf: true,
     infra: inf,
@@ -2492,7 +2569,7 @@ function buildSelfRow(): FleetRow {
     arch: entry?.capabilities?.arch ?? null,
     gpu: entry?.capabilities?.gpu_name ?? null,
     toolchains: entry?.capabilities?.toolchains ?? [],
-    version: inf?.version ?? null,
+    version: (app.daemonVersion || inf?.version || '').replace(/^v/i, '') || null,
     lastSeen: null,
     auth: app.localInfra?.config?.auth_mode ?? inf?.auth_mode ?? null,
     allocation: inf?.allocation_mode ?? null,
@@ -2515,6 +2592,7 @@ function buildHostRow(h: HostSpec): FleetRow {
     live: healthy === true,
     availability: providerLabel(h.provider),
     availabilityTone: 'muted',
+    stall: null,
     capacity: null,
     battery: null,
     history: [],
@@ -2542,6 +2620,7 @@ function buildHostRow(h: HostSpec): FleetRow {
 
 function buildNodeRow(n: InfraSnapshot): FleetRow {
   const isPower = Boolean(n.ups);
+  const nodeStall = n.health !== 'offline' ? summarizeMachineStallHealth(n.compute) : null;
   return {
     key: `node:${n.node_id}`,
     role: isPower ? 'power' : 'node',
@@ -2556,13 +2635,18 @@ function buildNodeRow(n: InfraSnapshot): FleetRow {
         : 'AC power'
       : 'Telemetry only',
     availabilityTone: isPower && n.ups?.status.toUpperCase().includes('OB') ? 'rose' : 'muted',
+    stall: nodeStall,
     capacity: n.compute ? capacityFromTelemetry(n.compute, null) : null,
     battery: n.ups ?? null,
     history: extractMetricValues(telemetryHistoryMap.value[`node:${n.node_id}`], 'cpu'),
     agents: 0,
     jobs: n.compute?.active_vms ?? 0,
-    note: n.alerts.length > 0 ? n.alerts[0] : null,
-    attention: n.health === 'warning' || n.health === 'critical' || n.health === 'offline',
+    note: n.alerts.length > 0 ? n.alerts[0] : nodeStall ? `${nodeStall.label}: ${nodeStall.detail}` : null,
+    attention:
+      Boolean(nodeStall) ||
+      n.health === 'warning' ||
+      n.health === 'critical' ||
+      n.health === 'offline',
     dim: n.health === 'offline',
     isSelf: false,
     infra: null,
@@ -2806,12 +2890,6 @@ function rowRamPct(row: FleetRow): number {
   const cap = row.capacity;
   if (!cap?.ramUsedMb || !cap?.ramTotalMb) return 0;
   return Math.min(100, Math.round((cap.ramUsedMb / cap.ramTotalMb) * 100));
-}
-
-function rowDiskPct(row: FleetRow): number {
-  const cap = row.capacity;
-  if (!cap?.diskUsedGb || !cap?.diskTotalGb) return 0;
-  return Math.min(100, Math.round((cap.diskUsedGb / cap.diskTotalGb) * 100));
 }
 
 function rowFreeRamLabel(row: FleetRow): string {
@@ -3155,21 +3233,43 @@ watch(
   { immediate: true }
 );
 
-onMounted(() => {
-  window.addEventListener('keydown', handleInfraKeydown);
-  void app.refreshHostEnvironments().catch(() => {});
-  void refreshComputeCatalog();
-  // Poll every 10s so the fleet resource utilization graph & sparklines stay responsive.
-  catalogTimer = setInterval(() => void refreshComputeCatalog(), 10_000);
-  applyInfraRouteAction();
-});
+function startCatalogPolling() {
+  if (catalogTimer !== null) return;
+  // Poll every 10s while Machines is active & visible so the fleet resource graph stays responsive.
+  catalogTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void refreshComputeCatalog();
+  }, 10_000);
+}
 
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleInfraKeydown);
+function stopCatalogPolling() {
   if (catalogTimer !== null) {
     clearInterval(catalogTimer);
     catalogTimer = null;
   }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleInfraKeydown);
+  void app.refreshHostEnvironments().catch(() => {});
+  void refreshComputeCatalog();
+  startCatalogPolling();
+  applyInfraRouteAction();
+});
+
+onActivated(() => {
+  void refreshComputeCatalog();
+  startCatalogPolling();
+  applyInfraRouteAction();
+});
+
+onDeactivated(() => {
+  stopCatalogPolling();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleInfraKeydown);
+  stopCatalogPolling();
 });
 </script>
 
@@ -3177,7 +3277,23 @@ onUnmounted(() => {
   <div class="infra-view">
     <header class="fleet-head">
       <div class="fleet-head__title">
-        <h1 class="ae-page-title">Machines</h1>
+        <div class="machines-title-row">
+          <h1 class="ae-page-title">Machines</h1>
+          <nav class="machines-subtabs" aria-label="Machines sections">
+            <RouterLink to="/infra" class="machines-subtab machines-subtab--active">
+              Fleet
+            </RouterLink>
+            <RouterLink to="/infra/jobs" class="machines-subtab">
+              Jobs Queue
+              <span
+                v-if="fleetStats.jobs + pendingComputeApprovalCount > 0"
+                class="machines-subtab__badge mono tabular"
+              >
+                {{ fleetStats.jobs + pendingComputeApprovalCount }}
+              </span>
+            </RouterLink>
+          </nav>
+        </div>
         <p class="fleet-head__sub">
           {{ fleetStats.onlineLabel }} reachable · {{ fleetStats.freeCores }} cores and
           {{ fleetStats.freeRamGb }} GB free for offload · {{ fleetStats.agents }} agents,
@@ -3478,7 +3594,15 @@ onUnmounted(() => {
                     {{ row.stateLabel }}
                   </span>
                   <span
-                    v-if="row.availability"
+                    v-if="row.stall && !row.dim"
+                    class="fleet-row__stall"
+                    :class="`fleet-row__stall--${row.stall.tone}`"
+                    :title="row.stall.detail"
+                  >
+                    {{ row.stall.label }}
+                  </span>
+                  <span
+                    v-else-if="row.availability"
                     class="fleet-row__availability"
                     :class="`fleet-row__availability--${row.availabilityTone}`"
                   >
@@ -3636,20 +3760,142 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div v-if="selectedRow.capacity?.diskTotalGb != null" class="fleet-meter">
+          <div
+            v-if="
+              selectedRow.capacity &&
+              (selectedRow.capacity.ioPressurePct != null ||
+                selectedRow.capacity.dbLatencyMs != null ||
+                selectedRow.capacity.eventLoopStallMs != null ||
+                selectedRow.capacity.dbSizeMb != null)
+            "
+            class="fleet-io-health"
+          >
             <div class="fleet-meter__head">
-              <span class="fleet-meter__label">Disk</span>
-              <span class="fleet-meter__readout mono tabular">
-                {{ selectedRow.capacity.diskUsedGb?.toFixed(0) ?? '—' }} /
-                {{ selectedRow.capacity.diskTotalGb.toFixed(0) }} GB
+              <span class="fleet-meter__label">I/O &amp; Daemon Health</span>
+              <span
+                v-if="selectedRow.stall"
+                class="fleet-row__stall"
+                :class="`fleet-row__stall--${selectedRow.stall.tone}`"
+              >
+                {{ selectedRow.stall.label }}
               </span>
             </div>
-            <div class="ae-meter">
+            <div class="fleet-io-health__grid">
+              <div v-if="selectedRow.capacity.ioPressurePct != null" class="fleet-io-stat">
+                <span class="fleet-io-stat__label">I/O Pressure</span>
+                <span
+                  class="fleet-io-stat__val mono tabular"
+                  :class="
+                    selectedRow.capacity.ioPressurePct >= 30
+                      ? 'fleet-io-stat__val--rose'
+                      : selectedRow.capacity.ioPressurePct >= 15
+                        ? 'fleet-io-stat__val--amber'
+                        : 'fleet-io-stat__val--emerald'
+                  "
+                >
+                  {{ selectedRow.capacity.ioPressurePct.toFixed(1) }}%
+                </span>
+              </div>
+              <div v-if="selectedRow.capacity.dbLatencyMs != null" class="fleet-io-stat">
+                <span class="fleet-io-stat__label">DB Probe</span>
+                <span
+                  class="fleet-io-stat__val mono tabular"
+                  :class="
+                    selectedRow.capacity.dbLatencyMs >= 1000
+                      ? 'fleet-io-stat__val--rose'
+                      : selectedRow.capacity.dbLatencyMs >= 250
+                        ? 'fleet-io-stat__val--amber'
+                        : 'fleet-io-stat__val--emerald'
+                  "
+                >
+                  {{ formatLatencyMs(selectedRow.capacity.dbLatencyMs) }}
+                </span>
+              </div>
+              <div v-if="selectedRow.capacity.eventLoopStallMs != null" class="fleet-io-stat">
+                <span class="fleet-io-stat__label">Loop Lag (5m)</span>
+                <span
+                  class="fleet-io-stat__val mono tabular"
+                  :class="
+                    selectedRow.capacity.eventLoopStallMs >= 5000
+                      ? 'fleet-io-stat__val--rose'
+                      : selectedRow.capacity.eventLoopStallMs >= 1500
+                        ? 'fleet-io-stat__val--amber'
+                        : 'fleet-io-stat__val--emerald'
+                  "
+                >
+                  {{ formatLatencyMs(selectedRow.capacity.eventLoopStallMs) }}
+                </span>
+              </div>
+              <div v-if="selectedRow.capacity.dbSizeMb != null" class="fleet-io-stat">
+                <span class="fleet-io-stat__label">SQLite DB</span>
+                <span class="fleet-io-stat__val mono tabular">
+                  {{ selectedRow.capacity.dbSizeMb.toFixed(0) }} MB
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="selectedRow.capacity && selectedRow.capacity.disks.length > 0" class="fleet-disks">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">Disks &amp; I/O</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ selectedRow.capacity.disks.length }}
+                {{ selectedRow.capacity.disks.length === 1 ? 'volume' : 'volumes' }}
+              </span>
+            </div>
+            <div
+              v-for="disk in selectedRow.capacity.disks"
+              :key="`${disk.mountPoint}:${disk.device ?? ''}`"
+              class="fleet-disk-item"
+              :class="{ 'fleet-disk-item--stalling': disk.stalling }"
+            >
+              <div class="fleet-disk-item__head">
+                <span class="fleet-disk-item__mount mono" :title="disk.mountPoint">
+                  {{ disk.mountPoint }}
+                </span>
+                <span v-if="disk.isDbDisk" class="fleet-disk-item__badge">DB</span>
+                <span v-if="disk.device || disk.fsType" class="fleet-disk-item__meta mono">
+                  {{ [disk.device, disk.fsType].filter(Boolean).join(' · ') }}
+                </span>
+                <span class="fleet-disk-item__cap mono tabular">
+                  {{ disk.usedGb.toFixed(0) }} / {{ disk.totalGb.toFixed(0) }} GB ({{ disk.usedPct }}%)
+                </span>
+              </div>
+              <div class="ae-meter">
+                <div
+                  class="ae-meter__fill"
+                  :class="`ae-meter__fill--${loadTone(disk.usedPct)}`"
+                  :style="{ width: `${disk.usedPct}%` }"
+                />
+              </div>
               <div
-                class="ae-meter__fill"
-                :class="`ae-meter__fill--${loadTone(rowDiskPct(selectedRow))}`"
-                :style="{ width: `${rowDiskPct(selectedRow)}%` }"
-              />
+                v-if="disk.ioUtilPct != null || disk.readMbS != null || disk.writeMbS != null"
+                class="fleet-disk-item__io"
+              >
+                <span class="fleet-disk-item__rate mono tabular">
+                  {{ formatDiskIoRate(disk.readMbS, disk.writeMbS) }}
+                </span>
+                <span
+                  v-if="disk.ioUtilPct != null"
+                  class="fleet-disk-item__util mono tabular"
+                  :class="
+                    disk.ioUtilPct >= 90
+                      ? 'fleet-io-stat__val--rose'
+                      : disk.ioUtilPct >= 75
+                        ? 'fleet-io-stat__val--amber'
+                        : ''
+                  "
+                >
+                  {{ Math.round(disk.ioUtilPct) }}% busy
+                </span>
+              </div>
+              <div v-if="disk.ioUtilPct != null" class="ae-meter fleet-disk-item__io-bar">
+                <div
+                  class="ae-meter__fill"
+                  :class="`ae-meter__fill--${loadTone(disk.ioUtilPct)}`"
+                  :style="{ width: `${Math.min(100, disk.ioUtilPct)}%` }"
+                />
+              </div>
             </div>
           </div>
 
@@ -5244,16 +5490,16 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="ae-btn ae-btn--primary ae-btn--sm"
-                    :disabled="infraUpdateBusy"
+                    :disabled="isInspectingInfraUpdating"
                     @click="runInfraUpdateNow(inspectingInfra.id, false)"
                   >
-                    {{ infraUpdateBusy ? 'Updating…' : 'Check & Update Now' }}
+                    {{ isInspectingInfraUpdating ? 'Updating…' : 'Check & Update Now' }}
                   </button>
                   <button
                     v-if="!isAndroid && inspectingInfra.metadata?.ssh_target"
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
-                    :disabled="infraUpdateBusy"
+                    :disabled="isInspectingInfraUpdating"
                     title="Push locally compiled metrodeck-daemon binary over SSH with automatic .prev rollback (preserves tmux sessions & DB)"
                     @click="runInfraUpdateNow(inspectingInfra.id, true)"
                   >
@@ -6969,6 +7215,57 @@ onUnmounted(() => {
   min-width: 0;
 }
 
+.machines-title-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.machines-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.machines-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: calc(var(--ae-radius-sm) - 2px);
+  font-size: var(--ae-text-xs);
+  font-weight: 550;
+  color: var(--ae-text-secondary);
+  text-decoration: none;
+  transition:
+    background-color var(--ae-duration-fast) var(--ae-ease-standard),
+    color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.machines-subtab:hover {
+  color: var(--ae-text-primary);
+}
+
+.machines-subtab--active {
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  box-shadow: var(--ae-shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.14));
+}
+
+.machines-subtab__badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 650;
+}
+
 .fleet-head__sub {
   margin: 4px 0 0;
   font-size: var(--ae-text-sm);
@@ -7689,6 +7986,154 @@ onUnmounted(() => {
 .fleet-meter__readout {
   font-size: var(--ae-text-xs);
   color: var(--ae-text-secondary);
+}
+
+.fleet-row__stall {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--ae-text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  width: fit-content;
+}
+
+.fleet-row__stall--amber {
+  color: var(--ae-warning);
+  background: color-mix(in srgb, var(--ae-warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-warning) 32%, transparent);
+}
+
+.fleet-row__stall--rose {
+  color: var(--ae-danger);
+  background: color-mix(in srgb, var(--ae-danger) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-danger) 36%, transparent);
+}
+
+.fleet-io-health {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fleet-io-health__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.fleet-io-stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--ae-radius-sm, 6px);
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.fleet-io-stat__label {
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-io-stat__val {
+  font-size: var(--ae-text-xs);
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.fleet-io-stat__val--emerald {
+  color: var(--ae-success);
+}
+
+.fleet-io-stat__val--amber {
+  color: var(--ae-warning);
+}
+
+.fleet-io-stat__val--rose {
+  color: var(--ae-danger);
+}
+
+.fleet-disks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fleet-disk-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: var(--ae-radius-sm, 6px);
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.fleet-disk-item--stalling {
+  border-color: color-mix(in srgb, var(--ae-danger) 45%, var(--ae-border-subtle));
+}
+
+.fleet-disk-item__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.fleet-disk-item__mount {
+  font-size: var(--ae-text-xs);
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 120px;
+}
+
+.fleet-disk-item__badge {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--ae-accent);
+  background: color-mix(in srgb, var(--ae-accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-accent) 30%, transparent);
+}
+
+.fleet-disk-item__meta {
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-disk-item__cap {
+  margin-left: auto;
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-secondary);
+}
+
+.fleet-disk-item__io {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.fleet-disk-item__rate,
+.fleet-disk-item__util {
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-disk-item__io-bar {
+  height: 3px;
 }
 
 .fleet-detail__facts {

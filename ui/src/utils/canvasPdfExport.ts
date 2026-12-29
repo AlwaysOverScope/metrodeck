@@ -8,9 +8,32 @@
  */
 
 import { computeConnectorGeometry, type AnchorSide } from './canvasConnectors.ts';
-import { sortSectionsForRender } from './canvasSections.ts';
+import { collectSectionDescendants, sortSectionsForRender } from './canvasSections.ts';
 import { buildComplexShapePaths, normalizeShapeVariant, type CanvasShapeVariant } from './canvasShapes.ts';
-import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+import {
+  detectMermaidDiagramKind,
+  extractMermaidSvgDimensions,
+  renderMermaidToSvg,
+} from './mermaidRenderer.ts';
+import {
+  DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  parseEditableTable,
+} from './markdownTables.ts';
+import {
+  DEFAULT_API_FLOW_JSON,
+  buildApiFlowSvg,
+  computeApiFlowLayout,
+  getApiFlowPalette,
+  parseApiFlowDiagram,
+  resolveMethodBadgeColor,
+} from './apiFlowDiagram.ts';
+import {
+  DEFAULT_EXPORT_THEME_PRESET,
+  resolveDiagramExportPalette,
+  type DiagramExportPalette,
+  type ExportRgb,
+  type ExportThemePresetId,
+} from './exportThemes.ts';
 import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type ExportBoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
@@ -18,7 +41,7 @@ export type ExportConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
 
 export interface ExportBoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
   x: number;
   y: number;
   w: number;
@@ -66,6 +89,7 @@ export interface EmbeddedJpegImage {
 export interface BuildBoardPdfOptions {
   title?: string;
   theme?: 'light' | 'dark';
+  preset?: ExportThemePresetId;
   paddingPt?: number;
   exportedAt?: string;
   mermaidImages?: Record<string, EmbeddedJpegImage>;
@@ -81,142 +105,13 @@ export interface BoardExportBounds {
   isEmpty: boolean;
 }
 
-interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
+type Rgb = ExportRgb;
 
-interface ColorThemeEntry {
-  stickyBg: Rgb;
-  stickyBorder: Rgb;
-  stickyText: Rgb;
-  shapeBg: Rgb;
-  shapeBorder: Rgb;
-  shapeText: Rgb;
-  sectionBg: Rgb;
-  sectionBorder: Rgb;
-  sectionText: Rgb;
-  stroke: Rgb;
-}
-
-function hexToRgb(hex: string): Rgb {
-  const clean = hex.replace('#', '').trim();
-  const num = Number.parseInt(clean, 16);
-  if (!Number.isFinite(num)) return { r: 0.2, g: 0.2, b: 0.25 };
-  return {
-    r: ((num >> 16) & 255) / 255,
-    g: ((num >> 8) & 255) / 255,
-    b: (num & 255) / 255,
-  };
-}
-
-function blendRgb(fg: Rgb, bg: Rgb, alpha: number): Rgb {
-  const a = Math.max(0, Math.min(1, alpha));
-  return {
-    r: fg.r * a + bg.r * (1 - a),
-    g: fg.g * a + bg.g * (1 - a),
-    b: fg.b * a + bg.b * (1 - a),
-  };
-}
-
-function buildPalette(theme: 'light' | 'dark'): {
-  pageBg: Rgb;
-  headerBg: Rgb;
-  headerBorder: Rgb;
-  textPrimary: Rgb;
-  textMuted: Rgb;
-  shadow: Rgb;
-  pillBg: Rgb;
-  pillBorder: Rgb;
-  mermaidBg: Rgb;
-  mermaidBorder: Rgb;
-  colors: Record<ExportBoardColor, ColorThemeEntry>;
-} {
-  const isDark = theme === 'dark';
-  const pageBg = isDark ? hexToRgb('#0F121B') : hexToRgb('#FFFFFF');
-  const textPrimary = isDark ? hexToRgb('#F3F4FA') : hexToRgb('#0F172A');
-  const textMuted = isDark ? hexToRgb('#94A3B8') : hexToRgb('#64748B');
-
-  const raw: Record<
-    ExportBoardColor,
-    { stickyBg: string; stickyBorder: string; stickyText: string; accent: string; darkText: string }
-  > = {
-    amber: {
-      stickyBg: '#FEF08A',
-      stickyBorder: '#D97706',
-      stickyText: '#422006',
-      accent: '#D97706',
-      darkText: '#78350F',
-    },
-    sky: {
-      stickyBg: '#BAE6FD',
-      stickyBorder: '#0284C7',
-      stickyText: '#082F49',
-      accent: '#0284C7',
-      darkText: '#0C4A6E',
-    },
-    emerald: {
-      stickyBg: '#A7F3D0',
-      stickyBorder: '#059669',
-      stickyText: '#022C22',
-      accent: '#059669',
-      darkText: '#064E3B',
-    },
-    rose: {
-      stickyBg: '#FECDD3',
-      stickyBorder: '#E11D48',
-      stickyText: '#4C0519',
-      accent: '#E11D48',
-      darkText: '#881337',
-    },
-    violet: {
-      stickyBg: '#DDD6FE',
-      stickyBorder: '#7C3AED',
-      stickyText: '#2E1065',
-      accent: '#7C3AED',
-      darkText: '#4C1D95',
-    },
-    slate: {
-      stickyBg: '#E2E8F0',
-      stickyBorder: '#475569',
-      stickyText: '#0F172A',
-      accent: '#475569',
-      darkText: '#1E293B',
-    },
-  };
-
-  const colors = {} as Record<ExportBoardColor, ColorThemeEntry>;
-  for (const key of Object.keys(raw) as ExportBoardColor[]) {
-    const spec = raw[key];
-    const accentRgb = hexToRgb(spec.accent);
-    colors[key] = {
-      stickyBg: hexToRgb(spec.stickyBg),
-      stickyBorder: hexToRgb(spec.stickyBorder),
-      stickyText: hexToRgb(spec.stickyText),
-      shapeBg: blendRgb(accentRgb, pageBg, isDark ? 0.22 : 0.12),
-      shapeBorder: accentRgb,
-      shapeText: isDark ? textPrimary : hexToRgb(spec.darkText),
-      sectionBg: blendRgb(accentRgb, pageBg, isDark ? 0.1 : 0.06),
-      sectionBorder: blendRgb(accentRgb, pageBg, isDark ? 0.55 : 0.55),
-      sectionText: isDark ? textPrimary : hexToRgb(spec.darkText),
-      stroke: accentRgb,
-    };
-  }
-
-  return {
-    pageBg,
-    headerBg: isDark ? hexToRgb('#151926') : hexToRgb('#F8FAFC'),
-    headerBorder: isDark ? hexToRgb('#272E42') : hexToRgb('#E2E8F0'),
-    textPrimary,
-    textMuted,
-    shadow: isDark ? hexToRgb('#07090E') : hexToRgb('#E2E8F0'),
-    pillBg: isDark ? hexToRgb('#1B2030') : hexToRgb('#FFFFFF'),
-    pillBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
-    mermaidBg: isDark ? hexToRgb('#141824') : hexToRgb('#F8FAFC'),
-    mermaidBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
-    colors,
-  };
+function buildPalette(
+  theme: 'light' | 'dark',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
+): DiagramExportPalette {
+  return resolveDiagramExportPalette(theme, preset);
 }
 
 function rgbFill(c: Rgb): string {
@@ -375,6 +270,125 @@ export function parseBoardJsonForExport(raw: string): ExportBoardState {
   } catch {
     return { version: 1, nodes: [], connectors: [], strokes: [] };
   }
+}
+
+export interface ExportBoardSelection {
+  nodeIds?: Iterable<string>;
+  connectorIds?: Iterable<string>;
+  strokeIds?: Iterable<string>;
+}
+
+/**
+ * Filter a board down to ONLY the user's highlighted selection so PDF and PNG exports
+ * tightly bound that exact section, single node, or group of nodes:
+ * - Includes every selected node plus all recursively nested descendants of any selected section.
+ * - Includes explicitly selected connectors (and any endpoint nodes they connect to) plus any
+ *   connector whose endpoints both lie inside the included node set (so internal arrows inside a
+ *   highlighted section or node group come along automatically).
+ * - Includes explicitly selected freehand strokes plus any stroke fully enclosed by a selected section.
+ */
+export function filterBoardToSelection(
+  board: ExportBoardState,
+  selection: ExportBoardSelection
+): ExportBoardState {
+  const rawNodes = Array.isArray(board.nodes) ? board.nodes : [];
+  const rawConnectors = Array.isArray(board.connectors) ? board.connectors : [];
+  const rawStrokes = Array.isArray(board.strokes) ? board.strokes : [];
+
+  const selectedNodeSet = new Set(selection.nodeIds ?? []);
+  const selectedConnSet = new Set(selection.connectorIds ?? []);
+  const selectedStrokeSet = new Set(selection.strokeIds ?? []);
+
+  // 1. Expand selected sections to include all recursively nested children & sub-sections
+  const includedNodeIds = collectSectionDescendants(rawNodes, selectedNodeSet);
+
+  // 2. If connectors were explicitly selected, include any endpoint nodes they attach to
+  for (const c of rawConnectors) {
+    if (!selectedConnSet.has(c.id)) continue;
+    if (c.fromId) includedNodeIds.add(c.fromId);
+    if (c.toId) includedNodeIds.add(c.toId);
+  }
+
+  const nodes = rawNodes.filter((n) => includedNodeIds.has(n.id));
+
+  // 3. Keep explicitly selected connectors AND any connector connecting two included nodes
+  const connectors = rawConnectors.filter((c) => {
+    if (selectedConnSet.has(c.id)) return true;
+    const fromIncluded = c.fromId ? includedNodeIds.has(c.fromId) : false;
+    const toIncluded = c.toId ? includedNodeIds.has(c.toId) : false;
+    return fromIncluded && toIncluded;
+  });
+
+  // 4. Keep explicitly selected strokes AND strokes enclosed within any included section
+  const includedSections = nodes.filter((n) => n.type === 'section');
+  const strokeInsideAnySection = (s: ExportBoardStroke): boolean => {
+    if (includedSections.length === 0 || s.points.length === 0) return false;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [px, py] of s.points) {
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    return includedSections.some(
+      (sec) =>
+        minX >= sec.x - 2 &&
+        minY >= sec.y - 2 &&
+        maxX <= sec.x + sec.w + 2 &&
+        maxY <= sec.y + sec.h + 2
+    );
+  };
+
+  const strokes = rawStrokes.filter(
+    (s) => selectedStrokeSet.has(s.id) || strokeInsideAnySection(s)
+  );
+
+  return {
+    version: board.version ?? 1,
+    viewport: board.viewport,
+    nodes,
+    connectors,
+    strokes,
+  };
+}
+
+/**
+ * Derive a clean export title/filename for a highlighted selection (e.g. "SystemArch - Auth Plane").
+ */
+export function resolveSelectionExportTitle(
+  baseTitle: string | null | undefined,
+  board: ExportBoardState,
+  selection: ExportBoardSelection
+): string {
+  const cleanBase = (baseTitle || '').trim();
+  const nodeIds = Array.from(selection.nodeIds ?? []);
+  const connIds = Array.from(selection.connectorIds ?? []);
+  const strokeIds = Array.from(selection.strokeIds ?? []);
+
+  let suffix = 'Selection';
+  if (nodeIds.length === 1 && connIds.length === 0 && strokeIds.length === 0) {
+    const target = (board.nodes ?? []).find((n) => n.id === nodeIds[0]);
+    if (target) {
+      let label = '';
+      if (target.type === 'api_flow') {
+        label = parseApiFlowDiagram(target.text).title || 'API Flow';
+      } else if (target.type === 'mermaid') {
+        label = `Mermaid ${detectMermaidDiagramKind(target.text)}`;
+      } else if (target.type === 'table') {
+        label = 'Table';
+      } else {
+        label = (target.text || '').split(/\r?\n/)[0]?.trim() || '';
+      }
+      if (label) {
+        suffix = label.slice(0, 48).trim();
+      }
+    }
+  }
+
+  return cleanBase ? `${cleanBase} - ${suffix}` : suffix;
 }
 
 /**
@@ -750,7 +764,7 @@ export function buildBoardPdfBytes(
   opts: BuildBoardPdfOptions = {}
 ): Uint8Array {
   const theme = opts.theme ?? 'light';
-  const palette = buildPalette(theme);
+  const palette = buildPalette(theme, opts.preset);
   const title = (opts.title ?? '').trim() || 'Diagram Note';
   const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
   const bounds = computeBoardExportBounds(board);
@@ -797,7 +811,12 @@ export function buildBoardPdfBytes(
   const metaW = estimateTextWidth(metaText, 9.5);
   drawPdfText(ops, metaText, Math.max(20, pageW - 20 - metaW), pageH - 24, 'F1', 9.5, palette.textMuted);
 
-  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+  const colorFor = (c?: ExportBoardColor) => {
+    const key = c ?? 'slate';
+    return Object.prototype.hasOwnProperty.call(palette.colors, key)
+      ? palette.colors[key]
+      : palette.colors.slate;
+  };
 
   // 3. Empty board notice
   if (bounds.isEmpty) {
@@ -1040,7 +1059,10 @@ export function buildBoardPdfBytes(
       const headerFs = Math.max(8, 10 * scale);
       drawPdfText(ops, headerLabel, tx(node.x + 10), ty(node.y + 16), 'F2', headerFs, palette.textMuted);
 
-      const embedded = opts.mermaidImages?.[node.id];
+      const embedded =
+        opts.mermaidImages && Object.prototype.hasOwnProperty.call(opts.mermaidImages, node.id)
+          ? opts.mermaidImages[node.id]
+          : undefined;
       if (embedded && embedded.bytes.length > 0 && embedded.width > 0 && embedded.height > 0) {
         const imgName = `Im${xObjects.length}`;
         xObjects.push({ name: imgName, img: embedded });
@@ -1068,6 +1090,269 @@ export function buildBoardPdfBytes(
           drawPdfText(ops, line, tx(node.x + 10), cursorY, 'F3', codeFs, palette.textPrimary);
           cursorY -= lineH;
         }
+      }
+      continue;
+    }
+
+    if (node.type === 'table') {
+      ops.push('q');
+      ops.push(rgbFill(palette.mermaidBg));
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const parsed = parseEditableTable(node.text || DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+      const colCount = Math.max(1, parsed.headers.length);
+      const headerLabel = `Table * ${colCount}x${parsed.rows.length + 1}`;
+      const headerFs = Math.max(8, 10 * scale);
+      drawPdfText(ops, headerLabel, tx(node.x + 10), ty(node.y + 16), 'F2', headerFs, palette.textMuted);
+
+      const padX = 10;
+      const topOffset = 24;
+      const padBottom = 10;
+      const innerW = Math.max(40, node.w - padX * 2);
+      const innerH = Math.max(36, node.h - topOffset - padBottom);
+      const colW = innerW / colCount;
+      const totalRows = parsed.rows.length + 1;
+      const rowH = Math.max(16, Math.min(28, innerH / Math.max(1, totalRows)));
+      const maxVisibleRows = Math.max(1, Math.floor(innerH / rowH));
+      const bodyRowsVisible = Math.max(0, Math.min(parsed.rows.length, maxVisibleRows - 1));
+      const drawnH = (1 + bodyRowsVisible) * rowH;
+
+      // Header row fill (subtle tint)
+      const headBg: ExportRgb =
+        theme === 'dark' ? { r: 0.16, g: 0.2, b: 0.28 } : { r: 0.91, g: 0.94, b: 0.98 };
+      const zebraBg: ExportRgb =
+        theme === 'dark' ? { r: 0.12, g: 0.15, b: 0.21 } : { r: 0.965, g: 0.975, b: 0.99 };
+
+      ops.push('q');
+      ops.push(rgbFill(headBg));
+      ops.push(
+        `${fmt(tx(node.x + padX))} ${fmt(ty(node.y + topOffset + rowH))} ${fmt(innerW * scale)} ${fmt(rowH * scale)} re f`
+      );
+      ops.push('Q');
+
+      // Zebra body rows
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        if (r % 2 === 1) {
+          const ry = node.y + topOffset + (r + 1) * rowH;
+          ops.push('q');
+          ops.push(rgbFill(zebraBg));
+          ops.push(
+            `${fmt(tx(node.x + padX))} ${fmt(ty(ry + rowH))} ${fmt(innerW * scale)} ${fmt(rowH * scale)} re f`
+          );
+          ops.push('Q');
+        }
+      }
+
+      // Outer border + internal grid lines
+      ops.push('q');
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(0.75 * scale)} w`);
+      ops.push(
+        `${fmt(tx(node.x + padX))} ${fmt(ty(node.y + topOffset + drawnH))} ${fmt(innerW * scale)} ${fmt(drawnH * scale)} re S`
+      );
+      for (let c = 1; c < colCount; c += 1) {
+        const vx = tx(node.x + padX + c * colW);
+        ops.push(
+          `${fmt(vx)} ${fmt(ty(node.y + topOffset))} m ${fmt(vx)} ${fmt(ty(node.y + topOffset + drawnH))} l S`
+        );
+      }
+      for (let r = 1; r <= bodyRowsVisible; r += 1) {
+        const hy = ty(node.y + topOffset + r * rowH);
+        ops.push(
+          `${fmt(tx(node.x + padX))} ${fmt(hy)} m ${fmt(tx(node.x + padX + innerW))} ${fmt(hy)} l S`
+        );
+      }
+      ops.push('Q');
+
+      // Cell text
+      const cellFs = Math.max(7.2, Math.min(9.5, 9 * scale));
+      const cellAvailW = Math.max(16, (colW - 8) * scale);
+      for (let c = 0; c < colCount; c += 1) {
+        const cleanHeader = (parsed.headers[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+        const headerLine = wrapTextLines(cleanHeader, cellAvailW, cellFs, 1)[0] ?? '';
+        const textX = tx(node.x + padX + c * colW + 4);
+        const textY = ty(node.y + topOffset + rowH * 0.68);
+        drawPdfText(ops, headerLine, textX, textY, 'F2', cellFs, palette.textPrimary);
+      }
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        const row = parsed.rows[r] ?? [];
+        const textY = ty(node.y + topOffset + (r + 1) * rowH + rowH * 0.68);
+        for (let c = 0; c < colCount; c += 1) {
+          const cleanCell = (row[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+          const cellLine = wrapTextLines(cleanCell, cellAvailW, cellFs, 1)[0] ?? '';
+          const textX = tx(node.x + padX + c * colW + 4);
+          drawPdfText(ops, cellLine, textX, textY, 'F1', cellFs, palette.textPrimary);
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'api_flow') {
+      ops.push('q');
+      ops.push(rgbFill(palette.mermaidBg));
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const diagram = parseApiFlowDiagram(node.text || DEFAULT_API_FLOW_JSON);
+      const layout = computeApiFlowLayout(diagram);
+      const afPalette = getApiFlowPalette(theme);
+      const hexToRgb = (hex: string): ExportRgb => {
+        const clean = hex.replace('#', '');
+        const r = parseInt(clean.slice(0, 2), 16) / 255;
+        const g = parseInt(clean.slice(2, 4), 16) / 255;
+        const b = parseInt(clean.slice(4, 6), 16) / 255;
+        return {
+          r: Number.isFinite(r) ? r : 0.2,
+          g: Number.isFinite(g) ? g : 0.2,
+          b: Number.isFinite(b) ? b : 0.2,
+        };
+      };
+
+      const headerTitle = `${diagram.title || 'API Flow'} * ${diagram.services.length} svc * ${diagram.steps.length} steps`;
+      drawPdfText(ops, headerTitle, tx(node.x + 10), ty(node.y + 16), 'F2', Math.max(8, 10 * scale), palette.textMuted);
+
+      const innerPad = 8;
+      const innerTop = 24;
+      const boxW = Math.max(40, (node.w - innerPad * 2) * scale);
+      const boxH = Math.max(40, (node.h - innerTop - innerPad) * scale);
+      const fitScale = Math.min(boxW / Math.max(1, layout.width), boxH / Math.max(1, layout.height));
+      const drawW = layout.width * fitScale;
+      const drawH = layout.height * fitScale;
+      const originX = tx(node.x + innerPad) + (boxW - drawW) / 2;
+      const originTopY = ty(node.y + innerTop) - (boxH - drawH) / 2;
+      const fx = (lx: number) => originX + lx * fitScale;
+      const fy = (ly: number) => originTopY - ly * fitScale;
+
+      // Vertical dashed lifelines
+      for (const lane of layout.lanes) {
+        ops.push('q');
+        ops.push(rgbStroke(hexToRgb(afPalette.lifeline)));
+        ops.push(`${fmt(Math.max(0.6, 1.2 * fitScale))} w`);
+        ops.push(`[${fmt(3 * fitScale)} ${fmt(3.5 * fitScale)}] 0 d`);
+        ops.push(`${fmt(fx(lane.cx))} ${fmt(fy(lane.lifelineTopY))} m ${fmt(fx(lane.cx))} ${fmt(fy(lane.lifelineBottomY))} l S`);
+        ops.push('Q');
+      }
+
+      // Activation bars
+      for (const act of layout.activations) {
+        const accent = afPalette.accents[act.color];
+        ops.push('q');
+        ops.push(rgbFill(hexToRgb(accent.soft)));
+        ops.push(rgbStroke(hexToRgb(accent.main)));
+        ops.push(`${fmt(Math.max(0.5, 1 * fitScale))} w`);
+        ops.push(
+          `${fmt(fx(act.x))} ${fmt(fy(act.y + act.h))} ${fmt(act.w * fitScale)} ${fmt(act.h * fitScale)} re B`
+        );
+        ops.push('Q');
+      }
+
+      // Service header cards
+      for (const lane of layout.lanes) {
+        const accent = afPalette.accents[lane.service.color ?? 'sky'];
+        ops.push('q');
+        ops.push(rgbFill(hexToRgb(afPalette.surface)));
+        ops.push(rgbStroke(hexToRgb(accent.border)));
+        ops.push(`${fmt(Math.max(0.7, 1.1 * fitScale))} w`);
+        ops.push(
+          `${fmt(fx(lane.cardX))} ${fmt(fy(lane.cardY + lane.cardH))} ${fmt(lane.cardW * fitScale)} ${fmt(lane.cardH * fitScale)} re B`
+        );
+        ops.push(rgbFill(hexToRgb(accent.main)));
+        ops.push(
+          `${fmt(fx(lane.cardX + 8))} ${fmt(fy(lane.cardY + 4))} ${fmt((lane.cardW - 16) * fitScale)} ${fmt(3 * fitScale)} re f`
+        );
+        ops.push('Q');
+
+        const nameFs = Math.max(6.5, 10.5 * fitScale);
+        drawPdfText(
+          ops,
+          lane.service.name,
+          fx(lane.cardX + 10),
+          fy(lane.cardY + 25),
+          'F2',
+          nameFs,
+          hexToRgb(afPalette.textPrimary)
+        );
+        if (lane.service.subtitle) {
+          drawPdfText(
+            ops,
+            lane.service.subtitle,
+            fx(lane.cardX + 10),
+            fy(lane.cardY + 40),
+            'F3',
+            Math.max(5.8, 8.5 * fitScale),
+            hexToRgb(afPalette.textMuted)
+          );
+        }
+      }
+
+      // Horizontal call-stack arrows
+      for (const row of layout.steps) {
+        const kind = row.step.kind ?? 'request';
+        const strokeHex =
+          kind === 'error'
+            ? afPalette.arrowError
+            : kind === 'async'
+              ? afPalette.arrowAsync
+              : kind === 'response'
+                ? afPalette.arrowResponse
+                : afPalette.arrowRequest;
+        const strokeRgb = hexToRgb(strokeHex);
+        const dashed = kind === 'response' || kind === 'async';
+
+        drawPdfText(
+          ops,
+          String(row.stepNumber),
+          fx(layout.padX + 6),
+          fy(row.y + 3),
+          'F3',
+          Math.max(6, 8.5 * fitScale),
+          hexToRgb(afPalette.stepNumText)
+        );
+
+        const x1 = row.isSelf ? row.fromX + 5 : row.fromX + (row.toX > row.fromX ? 6 : -6);
+        const x2 = row.isSelf ? row.fromX + row.selfLoopW : row.toX - (row.toX > row.fromX ? 6 : -6);
+        ops.push('q');
+        ops.push(rgbStroke(strokeRgb));
+        ops.push(rgbFill(strokeRgb));
+        ops.push(`${fmt(Math.max(0.7, 1.3 * fitScale))} w`);
+        if (dashed) ops.push(`[${fmt(3.5 * fitScale)} ${fmt(2.5 * fitScale)}] 0 d`);
+        if (row.isSelf) {
+          ops.push(
+            `${fmt(fx(x1))} ${fmt(fy(row.y))} m ${fmt(fx(x2))} ${fmt(fy(row.y))} l ${fmt(fx(x2))} ${fmt(fy(row.y + row.selfLoopH))} l ${fmt(fx(x1))} ${fmt(fy(row.y + row.selfLoopH))} l S`
+          );
+        } else {
+          ops.push(`${fmt(fx(x1))} ${fmt(fy(row.y))} m ${fmt(fx(x2))} ${fmt(fy(row.y))} l S`);
+          const dir = row.toX > row.fromX ? 1 : -1;
+          const ah = 6 * fitScale;
+          ops.push('[] 0 d');
+          ops.push(
+            `${fmt(fx(x2))} ${fmt(fy(row.y))} m ${fmt(fx(x2) - dir * ah)} ${fmt(fy(row.y) + ah * 0.55)} l ${fmt(fx(x2) - dir * ah)} ${fmt(fy(row.y) - ah * 0.55)} l f`
+          );
+        }
+        ops.push('Q');
+
+        const badge = resolveMethodBadgeColor(row.step.method, kind, afPalette);
+        const labelText = [row.step.method, row.step.label, row.step.latency]
+          .filter(Boolean)
+          .join(' ');
+        const midX = row.isSelf ? x1 + 8 : Math.min(x1, x2) + 12;
+        const lblFs = Math.max(6.2, 9.2 * fitScale);
+        drawPdfText(
+          ops,
+          labelText,
+          fx(midX),
+          fy(row.y - 7),
+          row.step.method ? 'F2' : 'F1',
+          lblFs,
+          row.step.kind === 'error' ? hexToRgb(badge.text) : hexToRgb(afPalette.textPrimary)
+        );
       }
     }
   }
@@ -1320,7 +1605,50 @@ export interface BoardPngExportResult extends SaveExportResult {
 }
 
 /**
- * High-level browser/desktop helper: export a live `ExportBoardState` (with optional DOM Mermaid snapshots)
+ * Render each Mermaid node in the board explicitly in the target export theme (`light` / `dark`)
+ * so dark-mode DOM SVGs (white text) are never pasted washed-out onto a white export background,
+ * falling back to mounted DOM SVG capture if re-rendering fails.
+ */
+async function renderBoardMermaidSnapshots(
+  board: ExportBoardState,
+  boardStageEl: HTMLElement | null | undefined,
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
+): Promise<Record<string, EmbeddedJpegImage>> {
+  const snapshots: Record<string, EmbeddedJpegImage> = {};
+  const bgColor = resolveDiagramExportPalette(theme, preset).mermaidBgHex;
+  const mermaidNodes = (board.nodes ?? []).filter((n) => n.type === 'mermaid' && n.text?.trim());
+
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    for (const node of mermaidNodes) {
+      try {
+        const res = await renderMermaidToSvg(node.text, theme);
+        if (res.ok && res.svg) {
+          const dims = extractMermaidSvgDimensions(res.svg) ?? {
+            width: Math.max(240, node.w || 420),
+            height: Math.max(160, node.h || 260),
+          };
+          const snap = await rasterizeSvgMarkupToJpeg(res.svg, dims.width, dims.height, bgColor);
+          if (snap) snapshots[node.id] = snap;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+
+  // Fallback to mounted DOM SVGs only for nodes not already rendered in the target theme
+  if (boardStageEl && mermaidNodes.some((n) => !snapshots[n.id])) {
+    const domSnaps = await captureBoardMermaidSnapshots(boardStageEl, theme);
+    for (const [id, img] of Object.entries(domSnaps)) {
+      if (!snapshots[id]) snapshots[id] = img;
+    }
+  }
+  return snapshots;
+}
+
+/**
+ * High-level browser/desktop helper: export a live `ExportBoardState` (with theme-matched Mermaid snapshots)
  * via Save As (Desktop Tauri / File System Access API) or standard `.pdf` file download.
  */
 export async function exportBoardToPdf(
@@ -1328,16 +1656,17 @@ export async function exportBoardToPdf(
   opts: {
     title?: string;
     theme?: 'light' | 'dark';
+    preset?: ExportThemePresetId;
     boardStageEl?: HTMLElement | null;
   } = {}
 ): Promise<BoardPdfExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidImages = opts.boardStageEl
-    ? await captureBoardMermaidSnapshots(opts.boardStageEl, theme)
-    : undefined;
+  const preset = opts.preset ?? DEFAULT_EXPORT_THEME_PRESET;
+  const mermaidImages = await renderBoardMermaidSnapshots(board, opts.boardStageEl, theme, preset);
   const bytes = buildBoardPdfBytes(board, {
     title: opts.title,
     theme,
+    preset,
     mermaidImages,
   });
   const filename = sanitizePdfFilename(opts.title);
@@ -1355,10 +1684,11 @@ export async function exportBoardToPdf(
 export async function exportBoardJsonToPdf(
   rawJson: string,
   title?: string,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<BoardPdfExportResult> {
   const board = parseBoardJsonForExport(rawJson);
-  return exportBoardToPdf(board, { title, theme });
+  return exportBoardToPdf(board, { title, theme, preset });
 }
 
 // ============================================================================
@@ -1368,6 +1698,7 @@ export async function exportBoardJsonToPdf(
 export interface BuildBoardSvgOptions {
   title?: string;
   theme?: 'light' | 'dark';
+  preset?: ExportThemePresetId;
   paddingPx?: number;
   exportedAt?: string;
   mermaidDataUrls?: Record<string, string>;
@@ -1444,7 +1775,7 @@ export function buildBoardSvgMarkup(
   opts: BuildBoardSvgOptions = {}
 ): BoardSvgResult {
   const theme = opts.theme ?? 'light';
-  const palette = buildPalette(theme);
+  const palette = buildPalette(theme, opts.preset);
   const title = (opts.title ?? '').trim() || 'Diagram Note';
   const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
   const bounds = computeBoardExportBounds(board);
@@ -1472,7 +1803,12 @@ export function buildBoardSvgMarkup(
   const fontMono = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
   const els: string[] = [];
-  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+  const colorFor = (c?: ExportBoardColor) => {
+    const key = c ?? 'slate';
+    return Object.prototype.hasOwnProperty.call(palette.colors, key)
+      ? palette.colors[key]
+      : palette.colors.slate;
+  };
 
   // 1. Page background
   els.push(`<rect x="0" y="0" width="${pageW}" height="${pageH}" fill="${rgbCss(palette.pageBg)}" />`);
@@ -1694,7 +2030,10 @@ export function buildBoardSvgMarkup(
         `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(`Mermaid · ${kindLabel}`)}</text>`
       );
 
-      const dataUrl = opts.mermaidDataUrls?.[node.id];
+      const dataUrl =
+        opts.mermaidDataUrls && Object.prototype.hasOwnProperty.call(opts.mermaidDataUrls, node.id)
+          ? opts.mermaidDataUrls[node.id]
+          : undefined;
       if (dataUrl) {
         const innerPad = 10;
         const innerTop = 24;
@@ -1717,6 +2056,112 @@ export function buildBoardSvgMarkup(
           cursorY += lineH;
         }
       }
+      continue;
+    }
+
+    if (node.type === 'table') {
+      els.push(
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.mermaidBg)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const parsed = parseEditableTable(node.text || DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+      const colCount = Math.max(1, parsed.headers.length);
+      const headerFs = Math.max(8, 10 * scale);
+      els.push(
+        `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(`Table · ${colCount}×${parsed.rows.length + 1}`)}</text>`
+      );
+
+      const padX = 10;
+      const topOffset = 24;
+      const padBottom = 10;
+      const innerW = Math.max(40, node.w - padX * 2);
+      const innerH = Math.max(36, node.h - topOffset - padBottom);
+      const colW = innerW / colCount;
+      const totalRows = parsed.rows.length + 1;
+      const rowH = Math.max(16, Math.min(28, innerH / Math.max(1, totalRows)));
+      const maxVisibleRows = Math.max(1, Math.floor(innerH / rowH));
+      const bodyRowsVisible = Math.max(0, Math.min(parsed.rows.length, maxVisibleRows - 1));
+      const drawnH = (1 + bodyRowsVisible) * rowH;
+
+      const headBg: ExportRgb =
+        theme === 'dark' ? { r: 0.16, g: 0.2, b: 0.28 } : { r: 0.91, g: 0.94, b: 0.98 };
+      const zebraBg: ExportRgb =
+        theme === 'dark' ? { r: 0.12, g: 0.15, b: 0.21 } : { r: 0.965, g: 0.975, b: 0.99 };
+
+      els.push(
+        `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset))}" width="${fmt(innerW * scale)}" height="${fmt(rowH * scale)}" fill="${rgbCss(headBg)}" />`
+      );
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        if (r % 2 === 1) {
+          els.push(
+            `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset + (r + 1) * rowH))}" width="${fmt(innerW * scale)}" height="${fmt(rowH * scale)}" fill="${rgbCss(zebraBg)}" />`
+          );
+        }
+      }
+
+      els.push(
+        `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset))}" width="${fmt(innerW * scale)}" height="${fmt(drawnH * scale)}" fill="none" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.8 * scale)}" />`
+      );
+      for (let c = 1; c < colCount; c += 1) {
+        const vx = tx(node.x + padX + c * colW);
+        els.push(
+          `<line x1="${fmt(vx)}" y1="${fmt(ty(node.y + topOffset))}" x2="${fmt(vx)}" y2="${fmt(ty(node.y + topOffset + drawnH))}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.75 * scale)}" />`
+        );
+      }
+      for (let r = 1; r <= bodyRowsVisible; r += 1) {
+        const hy = ty(node.y + topOffset + r * rowH);
+        els.push(
+          `<line x1="${fmt(tx(node.x + padX))}" y1="${fmt(hy)}" x2="${fmt(tx(node.x + padX + innerW))}" y2="${fmt(hy)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.75 * scale)}" />`
+        );
+      }
+
+      const cellFs = Math.max(7.2, Math.min(9.5, 9 * scale));
+      const cellAvailW = Math.max(16, (colW - 8) * scale);
+      for (let c = 0; c < colCount; c += 1) {
+        const cleanHeader = (parsed.headers[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+        const headerLine = wrapTextLines(cleanHeader, cellAvailW, cellFs, 1)[0] ?? '';
+        const textX = tx(node.x + padX + c * colW + 4);
+        const textY = ty(node.y + topOffset + rowH * 0.68);
+        els.push(
+          `<text x="${fmt(textX)}" y="${fmt(textY)}" font-family="${fontSans}" font-size="${fmt(cellFs)}" font-weight="700" fill="${rgbCss(palette.textPrimary)}">${escapeXml(headerLine)}</text>`
+        );
+      }
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        const row = parsed.rows[r] ?? [];
+        const textY = ty(node.y + topOffset + (r + 1) * rowH + rowH * 0.68);
+        for (let c = 0; c < colCount; c += 1) {
+          const cleanCell = (row[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+          const cellLine = wrapTextLines(cleanCell, cellAvailW, cellFs, 1)[0] ?? '';
+          const textX = tx(node.x + padX + c * colW + 4);
+          els.push(
+            `<text x="${fmt(textX)}" y="${fmt(textY)}" font-family="${fontSans}" font-size="${fmt(cellFs)}" fill="${rgbCss(palette.textPrimary)}">${escapeXml(cellLine)}</text>`
+          );
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'api_flow') {
+      els.push(
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.mermaidBg)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const diagram = parseApiFlowDiagram(node.text || DEFAULT_API_FLOW_JSON);
+      const headerLabel = `${diagram.title || 'API Flow'} · ${diagram.services.length} svc · ${diagram.steps.length} steps`;
+      const headerFs = Math.max(8, 10 * scale);
+      els.push(
+        `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(headerLabel)}</text>`
+      );
+
+      const renderedFlow = buildApiFlowSvg(diagram, { theme, transparentBg: true });
+      const innerSvg = renderedFlow.svg
+        .replace(/^<svg[^>]*>/, '')
+        .replace(/<\/svg>\s*$/, '');
+      const innerPad = 8;
+      const innerTop = 24;
+      const boxW = Math.max(20, (node.w - innerPad * 2) * scale);
+      const boxH = Math.max(20, (node.h - innerTop - innerPad) * scale);
+      els.push(
+        `<svg x="${fmt(tx(node.x + innerPad))}" y="${fmt(ty(node.y + innerTop))}" width="${fmt(boxW)}" height="${fmt(boxH)}" viewBox="0 0 ${fmt(renderedFlow.width)} ${fmt(renderedFlow.height)}" preserveAspectRatio="xMidYMid meet">${innerSvg}</svg>`
+      );
     }
   }
 
@@ -1730,10 +2175,12 @@ export function buildBoardSvgMarkup(
 }
 
 async function captureBoardMermaidDataUrls(
+  board: ExportBoardState,
   boardStageEl: HTMLElement | null | undefined,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<Record<string, string>> {
-  const snaps = await captureBoardMermaidSnapshots(boardStageEl, theme);
+  const snaps = await renderBoardMermaidSnapshots(board, boardStageEl, theme, preset);
   const out: Record<string, string> = {};
   for (const [id, img] of Object.entries(snaps)) {
     let bin = '';
@@ -1754,17 +2201,24 @@ export async function exportBoardToPng(
   opts: {
     title?: string;
     theme?: 'light' | 'dark';
+    preset?: ExportThemePresetId;
     pixelRatio?: number;
     boardStageEl?: HTMLElement | null;
   } = {}
 ): Promise<BoardPngExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidDataUrls = opts.boardStageEl
-    ? await captureBoardMermaidDataUrls(opts.boardStageEl, theme)
-    : undefined;
+  const preset = opts.preset ?? DEFAULT_EXPORT_THEME_PRESET;
+  const palette = resolveDiagramExportPalette(theme, preset);
+  const mermaidDataUrls = await captureBoardMermaidDataUrls(
+    board,
+    opts.boardStageEl,
+    theme,
+    preset
+  );
   const { svg, width, height } = buildBoardSvgMarkup(board, {
     title: opts.title,
     theme,
+    preset,
     mermaidDataUrls,
   });
 
@@ -1789,7 +2243,7 @@ export async function exportBoardToPng(
     canvas.height = outH;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable for PNG export');
-    ctx.fillStyle = theme === 'dark' ? '#0F121B' : '#FFFFFF';
+    ctx.fillStyle = palette.pageBgHex;
     ctx.fillRect(0, 0, outW, outH);
     ctx.drawImage(img, 0, 0, outW, outH);
 
@@ -1820,8 +2274,9 @@ export async function exportBoardToPng(
 export async function exportBoardJsonToPng(
   rawJson: string,
   title?: string,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<BoardPngExportResult> {
   const board = parseBoardJsonForExport(rawJson);
-  return exportBoardToPng(board, { title, theme });
+  return exportBoardToPng(board, { title, theme, preset });
 }

@@ -53,6 +53,27 @@ pub struct UpsTelemetry {
     pub output_watts: Option<f64>,
 }
 
+/// Per-disk / per-filesystem storage capacity and live I/O telemetry for a host machine.
+/// Wire-compatible with `metrodeck_protocol::DiskTelemetry`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskTelemetry {
+    pub mount_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
+    pub used_gb: f64,
+    pub total_gb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_mb_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_mb_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_util_pct: Option<f64>,
+    #[serde(default)]
+    pub is_db_disk: bool,
+}
+
 /// Compute/host telemetry for homelab servers, Proxmox nodes, and VMs.
 /// Wire-compatible with `metrodeck_protocol::ComputeTelemetry`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +94,16 @@ pub struct ComputeTelemetry {
     pub uptime_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_vms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure_avg10_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_size_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_loop_stall_ms: Option<u64>,
 }
 
 /// Telemetry ingest payload pushed to `metrodeck`'s `POST /api/v1/infra/telemetry`.

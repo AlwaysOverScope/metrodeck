@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  formatSubwaySyncError,
+  formatTranscriptFetchError,
   transcriptLoadLabel,
   transcriptLoadState,
   transcriptShowsSkeleton,
@@ -112,4 +114,40 @@ test('a session with no label still gets a sentence', () => {
   for (const label of ['', '   ']) {
     assert.equal(transcriptLoadLabel('loading', label), 'Loading messages…');
   }
+});
+
+test('empty-cache fetch failure surfaces honest error state instead of blank welcome or stuck skeleton', () => {
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true }), 'error');
+  assert.equal(
+    transcriptLoadState({ ...FRESH, hasError: true, syncState: 'reconnecting' }),
+    'error'
+  );
+  assert.equal(transcriptShowsSkeleton('error'), false);
+  assert.equal(transcriptLoadLabel('error', 'session-a'), 'Could not load messages');
+
+  // Active retry (inFlight) returns to loading; cached/rendered content still wins
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, inFlight: true }), 'loading');
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, hasContent: true }), 'ready');
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, hasCache: true }), 'ready');
+});
+
+test('formatTranscriptFetchError and formatSubwaySyncError sanitize raw abort and overload errors', () => {
+  const friendly =
+    'Machine is temporarily busy or unreachable — messages you send will queue safely and sync once it responds.';
+  for (const raw of [
+    new Error('The user aborted a request.'),
+    new Error('signal is aborted without reason'),
+    new Error('Failed to fetch'),
+    new Error('HTTP 502'),
+    new Error("peer 'homelab-vm' GET failed: operation timed out"),
+    '<html><body>504 Gateway Time-out</body></html>',
+  ]) {
+    assert.equal(formatTranscriptFetchError(raw), friendly);
+  }
+  assert.equal(formatTranscriptFetchError(new Error('Invalid session id')), 'Invalid session id');
+
+  assert.equal(formatSubwaySyncError('The user aborted a request.'), 'connection timed out');
+  assert.equal(formatSubwaySyncError('Failed to fetch'), 'connection dropped');
+  assert.equal(formatSubwaySyncError('HTTP 503 Service Unavailable'), 'machine busy');
+  assert.equal(formatSubwaySyncError(''), null);
 });

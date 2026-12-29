@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
 import { useCollabStore } from '@/stores/collab';
@@ -9,6 +9,7 @@ import {
   makeDraftRoomId,
   makeProjectRoomId,
   reconcileIncomingDraftClear,
+  shouldAutoPublishLocalDraftOnSnapshot,
 } from '@/utils/collabReconcile';
 import {
   dedupeLegacyHostsAgainstInfras,
@@ -24,11 +25,14 @@ import {
   type SpawnRuntimeId,
 } from '@/utils/spawnRuntimeAuth';
 import {
+  applyTextOp,
   assignCollaboratorColor,
   CollabDraftOtSession,
   transformCursorRange,
 } from '@/utils/collabTextOt';
 import AeCollabCursorsOverlay from '@/components/AeCollabCursorsOverlay.vue';
+import AgentCapsulesModal from '@/components/AgentCapsulesModal.vue';
+import { base64ToUint8Array, formatCapsuleBytes } from '@/utils/agentCapsules';
 import { durableStorage } from '@/services/storage';
 import {
   formatCompactDuration,
@@ -44,6 +48,16 @@ import {
   deduplicateSessionName,
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
+import {
+  CUSTOM_MODEL_VALUE,
+  formatSessionModelBadge,
+  getEffortOptionsForRuntime,
+  getModelOptionsForRuntime,
+  normalizeModelRuntimeKey,
+  parseStoredModelSelection,
+  resolveModelAndEffortForSubmission,
+  type ModelRuntimeKey,
+} from '@/utils/modelCatalog';
 import { queueTrayHint } from '@/utils/queueHint';
 import { compareManualOrder, pruneManualOrder, reorderSessionKeys } from '@/utils/sessionOrder';
 import {
@@ -58,15 +72,38 @@ import {
   browserScrollWorkTiming,
   createScrollWorkScheduler,
 } from '@/utils/scrollWorkScheduler';
-import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
+import {
+  backgroundPillCompactLabel,
+  backgroundPillLabel,
+  splitBackgroundActivity,
+} from '@/utils/backgroundActivity';
 import { sendProgress } from '@/utils/sendProgress';
+import {
+  computeProgressRingMetrics,
+  nextSimulatedUploadProgress,
+  resolveAttachmentsForSend,
+  type AttachmentUploadResult,
+  type AttachmentUploadStatus,
+} from '@/utils/attachmentUpload';
+import {
+  RESUME_IMPORTANT_AWAY_MS,
+  evaluateSessionSyncIndicator,
+  mergeSessionSyncReason,
+  shouldSkipRedundantTranscriptFetch,
+  type SessionSyncReason,
+} from '@/utils/sessionSyncIndicator';
 import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
   loadPersistedLocalPending,
+  normalizePendingBubbleId,
   resolveBubbleDeliveryStage,
   savePersistedLocalPending,
 } from '@/utils/messageDelivery';
+import {
+  resolveInfraRowUpdateState,
+  resolveSelfRowUpdateState,
+} from '@/utils/machineUpdateState';
 import { transcriptHasCommand } from '@/utils/promptIdentity';
 import {
   applyPendingSpawnRename,
@@ -84,7 +121,11 @@ import {
 import {
   buildQueuedPromptNormSet,
   echoCandidatesForPendingPrompt,
+  isLocalSlashCommand,
+  isPendingPromptReflected,
   newestDeliveredUserTimestamp,
+  newestTranscriptMessageTimestamp,
+  normalizeQueuedPromptText,
   recentUserPromptNorms,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
@@ -128,10 +169,13 @@ import {
   shouldMarkRead,
 } from '@/utils/unreadDivider';
 import {
+  evaluateTranscriptSupersession,
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
 } from '@/utils/pendingPromptLifecycle';
 import {
+  formatSubwaySyncError,
+  formatTranscriptFetchError,
   transcriptLoadLabel,
   transcriptLoadState,
   transcriptShowsSkeleton,
@@ -177,6 +221,12 @@ import {
   inferActivityFromTranscriptMessages,
 } from '@/utils/agentActivity';
 import {
+  isPalerThinkingStatus,
+  resolveSessionRowStateLabel,
+  resolveSessionStateClass,
+  resolveSessionStatusDotClass,
+} from '@/utils/sessionStatusDisplay';
+import {
   correlateTranscript,
   parseUserMessageParts,
   trailingInterruptDivider,
@@ -190,12 +240,15 @@ import {
 import { mergeTranscriptSnapshotForPersistence } from '@/utils/notesReconcile';
 import { safeHttpUrl } from '@/utils/urlSafety';
 import {
+  isNativeDaemonTerminal,
+  resolveActiveProjectTerminal,
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
 } from '@/utils/sessionGrouping';
 import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
+  trimTranscriptWindowToTail,
 } from '@/utils/transcriptPagination';
 import {
   formatOutboxOriginHost,
@@ -426,23 +479,33 @@ function ctxSetAsDefaultSession() {
   );
 }
 
+const inFlightInterruptByAgent = new Map<string, Promise<void>>();
+
 async function interruptActiveSession(targetEntityId?: string) {
   const entityId = targetEntityId ?? activeSession.value?.entityId;
   if (!entityId || interrupting.value) return;
   interrupting.value = true;
-  try {
-    if (localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      if (localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      await app.interruptAgent(entityId);
+      if (activeSession.value?.entityId === entityId) {
+        void fetchLiveTranscript(entityId, false);
+      }
+    } catch (err) {
+      app.addToast('danger', 'Interrupt failed', String(err));
+    } finally {
+      interrupting.value = false;
+      if (inFlightInterruptByAgent.get(entityId) === run) {
+        inFlightInterruptByAgent.delete(entityId);
+      }
     }
-    await app.interruptAgent(entityId);
-    if (activeSession.value?.entityId === entityId) {
-      void fetchLiveTranscript(entityId, false);
-    }
-  } catch (err) {
-    app.addToast('danger', 'Interrupt failed', String(err));
-  } finally {
-    interrupting.value = false;
-  }
+  })();
+  inFlightInterruptByAgent.set(entityId, run);
+  await run;
 }
 
 async function ctxForkSession() {
@@ -458,6 +521,137 @@ async function ctxForkSession() {
   } finally {
     ctxBusyFork.value = false;
   }
+}
+
+const ctxBusyMcpReconnect = ref(false);
+
+async function ctxReconnectSessionMcp() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyMcpReconnect.value) return;
+  ctxBusyMcpReconnect.value = true;
+  try {
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(s.entityId)}/mcp/reconnect`,
+      { method: 'POST', body: '{}' },
+      true,
+      60_000
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `MCP reconnect failed (${resp.status})`);
+    }
+    closeSessionContextMenu();
+    app.addToast(
+      'success',
+      'MCP reconnected',
+      `${s.label} (${data?.transport || 'session'}) refreshed with latest MetroDeck tools`
+    );
+    if (activeSession.value?.entityId === s.entityId) {
+      void fetchLiveTranscript(s.entityId, false, false, 'reconnect');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'MCP reconnect failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    ctxBusyMcpReconnect.value = false;
+  }
+}
+
+const showCapsulesModal = ref(false);
+const capsulesModalInitialTab = ref<'capsules' | 'pool'>('capsules');
+const capsulesTransferAgentId = ref<string | null>(null);
+const capsulesTransferAgentLabel = ref<string | null>(null);
+const capsulesSeedPoolAgentId = ref<string | null>(null);
+const capsulesSeedPoolAgentLabel = ref<string | null>(null);
+const ctxBusyCapsule = ref(false);
+
+function openCapsulesModal(opts?: {
+  tab?: 'capsules' | 'pool';
+  transferAgentId?: string | null;
+  transferAgentLabel?: string | null;
+  seedPoolAgentId?: string | null;
+  seedPoolAgentLabel?: string | null;
+}) {
+  capsulesModalInitialTab.value = opts?.tab || 'capsules';
+  capsulesTransferAgentId.value = opts?.transferAgentId ?? null;
+  capsulesTransferAgentLabel.value = opts?.transferAgentLabel ?? null;
+  capsulesSeedPoolAgentId.value = opts?.seedPoolAgentId ?? null;
+  capsulesSeedPoolAgentLabel.value = opts?.seedPoolAgentLabel ?? null;
+  showCapsulesModal.value = true;
+}
+
+async function ctxSaveSessionCapsule() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyCapsule.value) return;
+  ctxBusyCapsule.value = true;
+  try {
+    const res = await app.api.createAgentCapsule(s.entityId, {
+      label: `${s.label} snapshot`,
+    });
+    closeSessionContextMenu();
+    app.addToast(
+      'success',
+      'Agent capsule saved',
+      `${res.capsule.label} (${res.capsule.file_count} files, ${formatCapsuleBytes(res.capsule.size_bytes)})`
+    );
+  } catch (err) {
+    app.addToast('danger', 'Capsule snapshot failed', String(err));
+  } finally {
+    ctxBusyCapsule.value = false;
+  }
+}
+
+async function ctxExportSessionCapsule() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyCapsule.value) return;
+  ctxBusyCapsule.value = true;
+  try {
+    const created = await app.api.createAgentCapsule(s.entityId, {
+      label: `${s.label} export`,
+    });
+    const exp = await app.api.exportCapsuleJson(created.capsule.capsule_id);
+    const bytes = base64ToUint8Array(exp.mdk_agent_base64);
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = exp.filename || `${created.capsule.capsule_id}.mdk-agent`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5_000);
+    closeSessionContextMenu();
+    app.addToast('success', 'Capsule exported', `Saved ${exp.filename}`);
+  } catch (err) {
+    app.addToast('danger', 'Capsule export failed', String(err));
+  } finally {
+    ctxBusyCapsule.value = false;
+  }
+}
+
+function ctxOpenTransferModal() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId) return;
+  closeSessionContextMenu();
+  openCapsulesModal({
+    tab: 'capsules',
+    transferAgentId: s.entityId,
+    transferAgentLabel: s.label,
+  });
+}
+
+function ctxPromoteToSubagentPool() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId) return;
+  closeSessionContextMenu();
+  openCapsulesModal({
+    tab: 'pool',
+    seedPoolAgentId: s.entityId,
+    seedPoolAgentLabel: s.label,
+  });
 }
 
 function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
@@ -696,7 +890,7 @@ async function submitRenameSession() {
     app.addToast('danger', 'Rename unavailable', 'External sessions cannot be renamed from MetroDeck.');
     return;
   }
-  if (settings.simulatedOffline || (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+  if (settings.simulatedOffline || app.hasNoDaemonBackend) {
     app.addToast('danger', 'Rename failed', 'Reconnect to your daemon to save a session rename.');
     return;
   }
@@ -742,7 +936,7 @@ const activeSecurityConversionNote = computed<string | null>(() => {
   if (spec?.transport === 'acp') {
     return 'Applies on this session’s next turn — the conversation is preserved.';
   }
-  return 'This tmux session keeps its launch-time permissions until it is restarted.';
+  return 'This terminal session keeps its launch-time permissions until it is restarted.';
 });
 
 async function submitSecurityChange() {
@@ -762,7 +956,7 @@ async function submitSecurityChange() {
       app.addToast(
         'warning',
         `${s.label} is now ${next.title}`,
-        'This tmux session keeps its current permissions until it is restarted.'
+        'This terminal session keeps its current permissions until it is restarted.'
       );
     }
   } catch (err) {
@@ -773,6 +967,141 @@ async function submitSecurityChange() {
     );
   } finally {
     convertingSecurity.value = false;
+  }
+}
+
+// --- Changing a live session's model & reasoning effort ---
+const showModelModal = ref(false);
+const modelTargetSession = ref<UnifiedSession | null>(null);
+const modelDraftChoice = ref('');
+const modelDraftCustom = ref('');
+const modelDraftEffort = ref('');
+const savingModel = ref(false);
+
+const activeSessionModelRuntime = computed<ModelRuntimeKey | null>(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return null;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+});
+
+/** Model the active session's newest assistant reply reports (the version actually running). */
+const activeSessionReportedModel = computed<string | null>(() => {
+  const id = activeSession.value?.entityId;
+  const msgs = id ? transcriptCache[id]?.messages : undefined;
+  if (!msgs) return null;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === 'assistant' && m.model?.trim()) return m.model.trim();
+  }
+  return null;
+});
+
+const activeSessionModelBadge = computed<string>(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return 'Default';
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return formatSessionModelBadge(
+    spec?.runtime ?? s.runtime,
+    spec?.model,
+    spec?.effort,
+    activeSessionReportedModel.value
+  );
+});
+
+const modelModalRuntime = computed<ModelRuntimeKey | null>(() => {
+  const s = modelTargetSession.value;
+  if (!s?.entityId) return null;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+});
+
+const modelModalTargetTransport = computed<'acp' | 'tmux'>(() => {
+  const s = modelTargetSession.value;
+  if (!s?.entityId) return 'tmux';
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return spec?.transport === 'acp' ? 'acp' : 'tmux';
+});
+
+const modelModalOptions = computed(() =>
+  modelModalRuntime.value ? getModelOptionsForRuntime(modelModalRuntime.value) : []
+);
+
+const modelModalEffortOptions = computed(() =>
+  modelModalRuntime.value ? getEffortOptionsForRuntime(modelModalRuntime.value) : []
+);
+
+const modelModalCanSubmit = computed(() => {
+  if (savingModel.value || !modelModalRuntime.value) return false;
+  if (modelDraftChoice.value === CUSTOM_MODEL_VALUE && !modelDraftCustom.value.trim()) {
+    return false;
+  }
+  return true;
+});
+
+function openModelModal(session?: UnifiedSession) {
+  const s = session ?? activeSession.value;
+  closeSessionContextMenu();
+  if (!s?.entityId) return;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  const rk = normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+  if (!rk) return;
+  const parsed = parseStoredModelSelection(rk, spec?.model, spec?.effort);
+  modelTargetSession.value = s;
+  modelDraftChoice.value = parsed.modelChoice;
+  modelDraftCustom.value = parsed.customModel;
+  modelDraftEffort.value = parsed.effort;
+  showModelModal.value = true;
+}
+
+async function submitModelChange(restartTmux = false) {
+  const s = modelTargetSession.value;
+  const rk = modelModalRuntime.value;
+  if (!s?.entityId || !rk || savingModel.value) return;
+  if (modelDraftChoice.value === CUSTOM_MODEL_VALUE && !modelDraftCustom.value.trim()) {
+    return;
+  }
+  const resolved = resolveModelAndEffortForSubmission(
+    rk,
+    modelDraftChoice.value,
+    modelDraftCustom.value,
+    modelDraftEffort.value
+  );
+  savingModel.value = true;
+  try {
+    const res = await app.setAgentModel(s.entityId, {
+      model: resolved.model,
+      effort: resolved.effort,
+      restartTmux,
+    });
+    showModelModal.value = false;
+    modelTargetSession.value = null;
+    const label = formatSessionModelBadge(rk, res.agent?.model ?? resolved.model, res.agent?.effort ?? resolved.effort);
+    if (res.tmuxRestarted) {
+      app.addToast(
+        'success',
+        `${s.label} restarted with ${label}`,
+        'Terminal session relaunched with the updated model and resumed your conversation.'
+      );
+    } else if (res.appliedLive) {
+      app.addToast('success', `${s.label} switched to ${label}`, 'Applied live on the running ACP session.');
+    } else if (res.appliesNow) {
+      app.addToast('success', `${s.label} set to ${label}`, 'Applies on this session’s next turn.');
+    } else {
+      app.addToast(
+        'info',
+        `${s.label} saved as ${label}`,
+        'This terminal session keeps its current model until restarted.'
+      );
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Could not update model',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    savingModel.value = false;
   }
 }
 
@@ -918,7 +1247,9 @@ const sessions = computed<UnifiedSession[]>(() => {
     const effectiveStatus: ClawtreeStatus =
       rawStatus === 'waiting_on_subagents' && knownBg && knownBg.active_count === 0
         ? 'idle'
-        : rawStatus;
+        : rawStatus === 'idle' && knownBg && knownBg.active_count > 0
+          ? 'waiting_on_subagents'
+          : rawStatus;
     out.push({
       key: `agent:${a.entity_id}`,
       label: displayLabel,
@@ -1238,11 +1569,42 @@ const composerCursorLayoutTick = ref(0);
 
 const COMPOSER_MAX_HEIGHT_PX = 180;
 
+let composerResizeRafId: number | null = null;
+
+function scheduleComposerResize() {
+  if (typeof requestAnimationFrame !== 'function') {
+    autoResizeComposer();
+    return;
+  }
+  if (composerResizeRafId !== null) return;
+  composerResizeRafId = requestAnimationFrame(() => {
+    composerResizeRafId = null;
+    autoResizeComposer();
+  });
+}
+
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
-  composerCursorLayoutTick.value += 1;
+  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  if (settings.collabEnabled && collabComposerCursorPeers.value.length > 0) {
+    composerCursorLayoutTick.value += 1;
+  }
+  if (!changed) return;
+  const stream = streamEl.value;
+  if (
+    isUserNearBottom.value &&
+    !isStreamPointerDown &&
+    !isStreamTouching &&
+    isStreamDomLive(stream)
+  ) {
+    const maxScroll = Math.max(0, stream.scrollHeight - stream.clientHeight);
+    if (maxScroll - stream.scrollTop > 1) {
+      applyProgrammaticScroll(stream, maxScroll, true, selectedKey.value, false);
+    } else {
+      lastStreamClientHeight = stream.clientHeight;
+    }
+  }
 }
 
 function focusComposerInput() {
@@ -1263,12 +1625,13 @@ function onComposerFocus() {
     app.acknowledgeSessionNotification(activeSession.value.entityId);
   }
   scheduleCollabCursorPresence(true);
-  if (!isUserNearBottom.value || isStreamTouching) return;
+  if (!isUserNearBottom.value || isStreamTouching || isStreamPointerDown) return;
   const focusedAt = Date.now();
   setTimeout(() => {
     if (
       !isUserNearBottom.value ||
       isStreamTouching ||
+      isStreamPointerDown ||
       userScrolledUpAt >= focusedAt ||
       lastStreamTouchEndAt >= focusedAt
     ) {
@@ -1284,13 +1647,99 @@ interface PastedImageItem {
   mimeType: string;
   sizeBytes: number;
   dataUrl: string;
+  status: AttachmentUploadStatus;
+  progress: number;
+  uploadedPath?: string | null;
+  uploadedUrl?: string | null;
+  uploadedForAgentId?: string | null;
+  uploadError?: string | null;
+  uploadPromise?: Promise<AttachmentUploadResult> | null;
 }
 
 const pastedImages = ref<PastedImageItem[]>([]);
+const attachmentProgressTimers = new Map<string, ReturnType<typeof setInterval>>();
 const uploadingImages = ref(false);
 const dragOverComposer = ref(false);
 const imageInputEl = ref<HTMLInputElement | null>(null);
 const lightboxImageUrl = ref<string | null>(null);
+
+function stopAttachmentProgressTimer(id: string) {
+  const timer = attachmentProgressTimers.get(id);
+  if (timer) {
+    clearInterval(timer);
+    attachmentProgressTimers.delete(id);
+  }
+}
+
+function updatePastedImage(id: string, patch: Partial<PastedImageItem>) {
+  const idx = pastedImages.value.findIndex((item) => item.id === id);
+  if (idx < 0) return;
+  const next = pastedImages.value.slice();
+  next[idx] = { ...next[idx], ...patch };
+  pastedImages.value = next;
+}
+
+function startAttachmentUpload(item: PastedImageItem, entityId: string): Promise<AttachmentUploadResult> {
+  stopAttachmentProgressTimer(item.id);
+  updatePastedImage(item.id, {
+    status: 'uploading',
+    progress: 12,
+    uploadedForAgentId: entityId,
+    uploadError: null,
+  });
+
+  const timer = setInterval(() => {
+    const current = pastedImages.value.find((p) => p.id === item.id);
+    if (!current || current.status !== 'uploading') {
+      stopAttachmentProgressTimer(item.id);
+      return;
+    }
+    updatePastedImage(item.id, {
+      progress: nextSimulatedUploadProgress(current.progress),
+    });
+  }, 180);
+  attachmentProgressTimers.set(item.id, timer);
+
+  const uploadPromise: Promise<AttachmentUploadResult> = app
+    .uploadAgentAttachment(entityId, {
+      filename: item.name,
+      mime_type: item.mimeType,
+      data_base64: item.dataUrl,
+    })
+    .then((res) => {
+      stopAttachmentProgressTimer(item.id);
+      updatePastedImage(item.id, {
+        status: 'uploaded',
+        progress: 100,
+        uploadedPath: res.path,
+        uploadedUrl: res.url,
+        uploadedForAgentId: entityId,
+        uploadError: null,
+        uploadPromise: null,
+      });
+      return { path: res.path, url: res.url };
+    })
+    .catch((err) => {
+      stopAttachmentProgressTimer(item.id);
+      const msg = err instanceof Error ? err.message : String(err);
+      updatePastedImage(item.id, {
+        status: 'error',
+        progress: 0,
+        uploadError: msg,
+        uploadPromise: null,
+      });
+      throw err;
+    });
+
+  updatePastedImage(item.id, { uploadPromise });
+  return uploadPromise;
+}
+
+function retryPastedImageUpload(item: PastedImageItem) {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
+  void startAttachmentUpload(item, entityId).catch(() => {});
+}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1304,6 +1753,13 @@ function readFileAsDataUrl(file: File): Promise<string> {
 async function addImageFiles(files: FileList | File[]) {
   const arr = Array.from(files).filter((f) => f.type.startsWith('image/'));
   if (arr.length === 0) return;
+  const liveEntityId =
+    activeSession.value && !activeSession.value.pending && activeSession.value.entityId
+      ? activeSession.value.entityId
+      : null;
+  const canEagerUpload = Boolean(
+    liveEntityId && !app.hasNoDaemonBackend && app.syncState !== 'offline'
+  );
   for (const file of arr) {
     if (file.size > 20 * 1024 * 1024) {
       app.addToast('warning', 'Image too large', `${file.name || 'Image'} exceeds 20 MB limit`);
@@ -1312,13 +1768,22 @@ async function addImageFiles(files: FileList | File[]) {
     try {
       const dataUrl = await readFileAsDataUrl(file);
       if (!dataUrl) continue;
-      pastedImages.value.push({
+      const item: PastedImageItem = {
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name || `pasted-image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`,
         mimeType: file.type || 'image/png',
         sizeBytes: file.size,
         dataUrl,
-      });
+        status: canEagerUpload ? 'uploading' : 'pending',
+        progress: canEagerUpload ? 12 : 0,
+        uploadedForAgentId: liveEntityId,
+      };
+      pastedImages.value = [...pastedImages.value, item];
+      if (canEagerUpload && liveEntityId) {
+        void startAttachmentUpload(item, liveEntityId).catch(() => {
+          // Error badge is rendered directly on the thumbnail; retryable via click or Send.
+        });
+      }
     } catch {
       app.addToast('danger', 'Failed to read pasted image');
     }
@@ -1326,6 +1791,7 @@ async function addImageFiles(files: FileList | File[]) {
 }
 
 function removePastedImage(id: string) {
+  stopAttachmentProgressTimer(id);
   pastedImages.value = pastedImages.value.filter((img) => img.id !== id);
 }
 
@@ -1426,7 +1892,7 @@ async function onWindowPaste(e: ClipboardEvent) {
       });
       paths.push(res.path);
     }
-    if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+    if (app.hasNoDaemonBackend) return;
     for (const p of paths) {
       await workAuthorizedFetch(
         `/api/v1/agents/${encodeURIComponent(entityId)}/tmux/send`,
@@ -1443,19 +1909,9 @@ async function onWindowPaste(e: ClipboardEvent) {
   }
 }
 
-const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
-
-function stripAttachedImageLines(s: string): string {
-  return s
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .filter((line) => !ATTACH_IMAGE_LINE_RE.test(line.trim()))
-    .join('\n');
-}
-
-/** Base the feed resolves image attachments against; empty on Android against a local daemon. */
+/** Base the feed resolves image attachments against; empty when running without a daemon backend. */
 const attachmentBaseUrl = computed(() =>
-  isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)
+  app.hasNoDaemonBackend
     ? ''
     : settings.serverUrl.replace(/\/+$/, '')
 );
@@ -1507,9 +1963,8 @@ function onComposerKeydown(e: KeyboardEvent) {
       return;
     }
     // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
-    // empty composer that is the prompt just queued, which is otherwise only reachable by opening
-    // the tray and finding it: pressing Enter on a busy session empties the composer, and the
-    // "Send now" button beside it disappears along with the text that justified showing it.
+    // empty composer that is the first (FIFO head) queued prompt, so pressing Ctrl+Enter drains
+    // queued messages in order without opening the tray.
     const target = resolveSendNowTarget({
       composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
       isRecalling: isRecalling.value,
@@ -2070,7 +2525,7 @@ async function toggleActiveSessionTransport() {
     if (next === 'acp') {
       workMode.value = 'chat';
     }
-    void fetchLiveTranscript(spec.entity_id, false);
+    void fetchLiveTranscript(spec.entity_id, false, false, 'reconnect');
   } catch (err) {
     app.addToast(
       'danger',
@@ -2083,7 +2538,7 @@ async function toggleActiveSessionTransport() {
 }
 
 watch(
-  () => [activeSession.value?.entityId, activeSessionTransport.value] as const,
+  [() => activeSession.value?.entityId, activeSessionTransport],
   ([, transport]) => {
     if (transport === 'acp' && workMode.value === 'tmux') {
       workMode.value = 'chat';
@@ -2112,7 +2567,8 @@ async function recoverDegradedSession() {
         method: 'POST',
         body: JSON.stringify({ force: true }),
       },
-      true
+      true,
+      60_000
     );
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -2121,7 +2577,7 @@ async function recoverDegradedSession() {
     const ag = app.agents.find((a) => a.entity_id === aid);
     if (ag) ag.status = 'idle';
     app.addToast('success', 'Session recovered', activeSession.value?.label || aid);
-    void fetchLiveTranscript(aid, false);
+    void fetchLiveTranscript(aid, false, false, 'reconnect');
   } catch (err) {
     app.addToast('danger', 'Recovery failed', err instanceof Error ? err.message : String(err));
   } finally {
@@ -2147,6 +2603,7 @@ interface TranscriptMessage {
   created_at?: string;
   queued?: boolean;
   images?: string[];
+  command_id?: string | null;
 }
 
 interface LocalPendingPrompt {
@@ -2160,11 +2617,15 @@ interface LocalPendingPrompt {
    * its echo, compared server-clock to server-clock so skew plays no part.
    */
   afterServerTs: string | null;
+  /** Newest non-synthetic transcript message timestamp (user or assistant) at send time. */
+  baselineServerTs?: string | null;
   /**
    * Outbox command that carried this prompt. Its absence from the outbox is the daemon's ack —
    * the signal that the prompt is not lost, independent of whether the transcript has echoed it.
    */
   commandId?: string;
+  /** Whether the daemon already acked the command carrying this prompt (persisted across reload). */
+  accepted?: boolean;
   /** Explicit daemon rejection or delivery failure message so the user can retry without losing text. */
   failedError?: string;
 }
@@ -2221,28 +2682,89 @@ interface CachedTranscript {
   totalCount: number;
   startIndex: number;
   hasMore: boolean;
+  partial?: boolean;
 }
 
-const transcriptCache = reactive<Record<string, CachedTranscript>>({});
+const transcriptCache = shallowReactive<Record<string, CachedTranscript>>({});
 const loadingOlderByAgent = reactive<Record<string, boolean>>({});
+const transcriptErrorByAgent = reactive<Record<string, string | null>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>(
   loadPersistedLocalPending(settings.serverUrl)
 );
+let switchingPendingServer = false;
 watch(
-  () => ({
-    url: settings.serverUrl,
-    snapshot: Object.entries(localPendingPrompts).map(([k, v]) => [
+  () => settings.serverUrl,
+  (nextUrl, prevUrl) => {
+    if (nextUrl === prevUrl) return;
+    if (prevUrl) {
+      savePersistedLocalPending(prevUrl, localPendingPrompts);
+    }
+    switchingPendingServer = true;
+    try {
+      for (const k of Object.keys(localPendingPrompts)) {
+        delete localPendingPrompts[k];
+      }
+      const reloaded = loadPersistedLocalPending(nextUrl);
+      for (const [k, list] of Object.entries(reloaded)) {
+        localPendingPrompts[k] = list;
+      }
+    } finally {
+      switchingPendingServer = false;
+    }
+  },
+  { flush: 'sync' }
+);
+watch(
+  () =>
+    Object.entries(localPendingPrompts).map(([k, v]) => [
       k,
-      v.map((p) => `${p.id}:${p.commandId ?? ''}:${p.failedError ?? ''}`),
+      v.map(
+        (p) => `${p.id}:${p.commandId ?? ''}:${p.accepted ? '1' : '0'}:${p.failedError ?? ''}`
+      ),
     ]),
-  }),
   () => {
+    if (switchingPendingServer) return;
     savePersistedLocalPending(settings.serverUrl, localPendingPrompts);
   },
   { deep: true }
 );
+
+// Lightweight reactive clock ticked ONLY while `localPendingPrompts` is non-empty so age-based
+// settling/expiration and grace transitions in `feedItems` fire without waiting on unrelated state.
+const pendingClockNow = ref(Date.now());
+let pendingClockTimer: ReturnType<typeof setInterval> | null = null;
+const hasAnyLocalPendingPrompts = computed(() =>
+  Object.values(localPendingPrompts).some((list) => Array.isArray(list) && list.length > 0)
+);
+watch(
+  hasAnyLocalPendingPrompts,
+  (active) => {
+    if (active) {
+      pendingClockNow.value = Date.now();
+      if (!pendingClockTimer) {
+        pendingClockTimer = setInterval(() => {
+          pendingClockNow.value = Date.now();
+          const activeId = activeSession.value?.entityId;
+          if (activeId && localPendingPrompts[activeId]?.length) {
+            pruneLocalPendingForAgent(activeId, displayMessages.value);
+          }
+        }, 3_000);
+      }
+    } else if (pendingClockTimer) {
+      clearInterval(pendingClockTimer);
+      pendingClockTimer = null;
+    }
+  },
+  { immediate: true }
+);
+onUnmounted(() => {
+  if (pendingClockTimer) {
+    clearInterval(pendingClockTimer);
+    pendingClockTimer = null;
+  }
+});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
 const dismissedInteractivePromptKey = ref<string | null>(null);
@@ -2350,6 +2872,7 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
     totalCount: pre.totalCount ?? msgs.length,
     startIndex: pre.startIndex ?? 0,
     hasMore: Boolean(pre.hasMore),
+    partial: pre.partial ?? (Boolean(pre.hasMore) && (pre.startIndex ?? 0) <= 0),
   };
   const prevBlock = extractLastBlockPreview(msgs);
   if (prevBlock) {
@@ -2358,70 +2881,27 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
   markTranscriptFetched(agentId);
 }
 
-// Reactively hydrate cached/prefetched transcripts as soon as app.init() or offline snapshot populates them
+// Reactively hydrate cached/prefetched transcripts as soon as app.init() or offline snapshot populates them.
+// Watches top-level map entries (shallow) rather than deep-traversing every nested message & tool_call payload.
 watch(
-  () => app.prefetchedTranscripts,
-  (map) => {
-    if (!map) return;
-    for (const preId of Object.keys(map)) {
+  () => Object.entries(app.prefetchedTranscripts),
+  (entries) => {
+    for (const [preId] of entries) {
       hydratePrefetchedTranscript(preId);
     }
   },
-  { deep: true, immediate: true }
+  { immediate: true }
 );
 
-function normalizePromptText(s: string): string {
-  return stripAttachedImageLines(s)
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .join('\n');
-}
-
-function stripAttachedImageMarkersForMatch(text: string): string {
-  return text
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .filter((line) => {
-      const t = line.trim();
-      return !(t.startsWith('[Attached image:') && t.endsWith(']'));
-    })
-    .join('\n');
-}
-
-function isPendingPromptReflected(pendingText: string, transcriptUserText: string): boolean {
-  const norm = normalizePromptText(stripAttachedImageMarkersForMatch(pendingText));
-  const uNorm = normalizePromptText(stripAttachedImageMarkersForMatch(transcriptUserText));
-  if (!norm || !uNorm) return false;
-  if (uNorm === norm || uNorm.split('\n').includes(norm)) return true;
-  // For multi-paragraph / mega prompts, allow minor whitespace/wrapper differences between the
-  // optimistic bubble and the persisted JSONL entry so a single mega prompt never renders twice.
-  if (norm.length >= 120 && uNorm.length >= 120) {
-    const head = norm.slice(0, 100);
-    const tail = norm.slice(-60);
-    if (uNorm.includes(head) && uNorm.includes(tail)) return true;
-    const uHead = uNorm.slice(0, 100);
-    const uTail = uNorm.slice(-60);
-    if (norm.includes(uHead) && norm.includes(uTail)) return true;
-  }
-  return false;
+function normalizePromptText(s: string, extraImages?: readonly string[]): string {
+  return normalizeQueuedPromptText(s, extraImages);
 }
 
 /**
  * Drop the local copies of prompts that now exist somewhere durable.
  *
- * Age deliberately does not drop anything. It used to — any item older than 15s was swept
- * whether or not it had been reflected — which deleted the only copy of a message that never
- * landed, silently. An unacknowledged prompt is now kept and labelled instead; see
- * `pendingPromptLifecycle`.
- */
-/**
- * Whether the daemon acked the command that carried this prompt.
- *
- * `SyncEngine` splices an entry out of the outbox the moment the server acks it ok, and marks it
- * `failed` when the server rejects it. So "gone from the outbox" is acceptance, and anything still
- * sitting there — queued, in flight, ambiguously retrying, or failed — is not.
+ * Unaccepted/offline prompts are kept and labelled rather than silently dropped; accepted prompts
+ * settle once reflected, superseded by newer transcript turns, or expired past the hard ceiling.
  */
 function localPendingOutboxEntry(item: LocalPendingPrompt) {
   if (!item.commandId) return null;
@@ -2429,8 +2909,10 @@ function localPendingOutboxEntry(item: LocalPendingPrompt) {
 }
 
 function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
-  if (!item.commandId || item.failedError) return false;
-  return !app.outbox.some((e) => e.command.command_id === item.commandId);
+  if (item.failedError) return false;
+  if (item.accepted) return true;
+  if (!item.commandId) return false;
+  return app.isCommandAcked(item.commandId);
 }
 
 /**
@@ -2469,18 +2951,25 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
     const tailUsers = echoCandidatesForPendingPrompt(messages, {
       afterServerTs: item.afterServerTs,
     });
+    const supersession = evaluateTranscriptSupersession(messages, {
+      sentAtMs: item.sentAt,
+      afterServerTs: item.afterServerTs,
+      baselineServerTs: item.baselineServerTs,
+    });
     return shouldKeepPendingPrompt(
       pendingPromptDisposition({
         // Identity first: the daemon says which message this command became, so the text match
         // below is only a fallback for prompts it could not attribute.
         reflected:
           transcriptHasCommand(messages, item.commandId) ||
-          tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
+          tailUsers.some((u) => isPendingPromptReflected(item.text, u)),
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
         inOutbox: localPendingIsInOutbox(item),
         turnActive: agentTurnActive(agentId),
+        supersededByUser: supersession.supersededByUser,
+        supersededByAssistant: supersession.supersededByAssistant,
       })
     );
   });
@@ -2501,10 +2990,18 @@ function fingerprintTranscript(
   const tail = lastText.length > 64 ? lastText.slice(-64) : lastText;
   const toolLen = last.tool_calls?.length ?? 0;
   let queuedCount = 0;
+  let commandIdCount = 0;
+  const overlaySig: string[] = [];
   for (let i = 0; i < n; i++) {
-    if (messages[i].queued) queuedCount++;
+    const m = messages[i];
+    if (m.queued) queuedCount++;
+    if (m.command_id) commandIdCount++;
+    if (m.queued || m.id.startsWith('pending-ev-')) {
+      overlaySig.push(`${i}:${m.id}:${m.queued ? 1 : 0}:${(m.text ?? '').length}`);
+    }
   }
-  return `${source ?? 'none'}:${n}:q${queuedCount}:${first.id}:${last.id}:${lastText.length}:${toolLen}:${tail}`;
+  const overlayPart = overlaySig.length > 0 ? `:ov[${overlaySig.join(',')}]` : '';
+  return `${source ?? 'none'}:${n}:q${queuedCount}:c${commandIdCount}${overlayPart}:${first.id}:${last.id}:${lastText.length}:${toolLen}:${tail}`;
 }
 
 function extractLastBlockPreview(
@@ -2827,8 +3324,9 @@ function sessionSkeletonWidth(key: string): string {
 function isSessionPreviewLoading(s: UnifiedSession): boolean {
   if (!s.entityId) return false;
   if (transcriptFetchedIds.value.has(s.entityId)) return false;
+  if (transcriptErrorByAgent[s.entityId]) return false;
   if (isClientOffline()) return false;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return false;
+  if (app.hasNoDaemonBackend) return false;
   return true;
 }
 
@@ -2854,6 +3352,7 @@ interface SessionRowView {
     tooltip: string;
   } | null;
   dotClass: string;
+  palerThinking: boolean;
   stateLabel: string;
   stateClass: string;
   tooltip: string;
@@ -2870,14 +3369,6 @@ interface SessionRowView {
   timing: SessionResponseTiming | null;
 }
 
-function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
-  if (s.pending) return 'starting';
-  if (s.status === 'working') return 'working';
-  if (s.status === 'needs_input') return 'input';
-  if (s.status === 'waiting_on_subagents') return 'waiting';
-  return completed ? 'done' : s.runtime;
-}
-
 function liveActivityForSession(s: UnifiedSession | null | undefined) {
   if (!s || s.pending || s.status !== 'working' || !s.entityId) return null;
   return (
@@ -2891,6 +3382,37 @@ const activeSessionWorkingDisplay = computed(() =>
     activeSession.value?.runtime ?? 'agent',
     liveActivityForSession(activeSession.value)
   )
+);
+
+const activeSessionStatusVisual = computed(() => {
+  const s = activeSession.value;
+  if (!s) {
+    return {
+      status: 'idle' as ClawtreeStatus,
+      completed: false,
+      activityKind: null as string | null,
+      activeBackgroundCount: 0,
+    };
+  }
+  const liveActivity = liveActivityForSession(s);
+  return {
+    status: s.status,
+    completed: isCompleted(s),
+    activityKind: liveActivity?.kind ?? null,
+    activeBackgroundCount: s.entityId ? (bgActivityByAgent[s.entityId]?.active_count ?? 0) : 0,
+  };
+});
+
+const isActiveSessionPalerThinking = computed(() =>
+  isPalerThinkingStatus(activeSessionStatusVisual.value)
+);
+
+const activeSessionDotClass = computed(() =>
+  resolveSessionStatusDotClass(activeSessionStatusVisual.value)
+);
+
+const activeSessionStateClass = computed(() =>
+  resolveSessionStateClass(activeSessionStatusVisual.value)
 );
 
 const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
@@ -2927,12 +3449,24 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
         : null;
     const timing = sessionLastResponseTiming(s);
     const liveActivity = liveActivityForSession(s);
+    const activeBackgroundCount = s.entityId ? (bgActivityByAgent[s.entityId]?.active_count ?? 0) : 0;
+    const statusVisual = {
+      status: s.status,
+      completed,
+      activityKind: liveActivity?.kind ?? null,
+      activeBackgroundCount,
+    };
     out.set(s.key, {
       completed,
       notification,
-      dotClass: statusDotClass(s.status, completed),
-      stateLabel: sessionRowStateLabel(s, completed),
-      stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
+      dotClass: resolveSessionStatusDotClass(statusVisual),
+      palerThinking: isPalerThinkingStatus(statusVisual),
+      stateLabel: resolveSessionRowStateLabel({
+        ...statusVisual,
+        pending: s.pending,
+        runtime: s.runtime,
+      }),
+      stateClass: resolveSessionStateClass(statusVisual),
       tooltip: sessionRowTooltip(s, timing, notifAlert),
       isOrchestrator: app.isOrchestratorRole(s.role),
       isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
@@ -2954,6 +3488,7 @@ const FALLBACK_ROW_VIEW: SessionRowView = {
   completed: false,
   notification: null,
   dotClass: 'sdot--idle',
+  palerThinking: false,
   stateLabel: '',
   stateClass: 'state-text--idle',
   tooltip: '',
@@ -2975,34 +3510,101 @@ function rowView(key: string): SessionRowView {
   return sessionRowViews.value.get(key) ?? FALLBACK_ROW_VIEW;
 }
 
+let prefetchPreviewsTimer: ReturnType<typeof setTimeout> | null = null;
+let lastStreamUserScrollActivityAt = 0;
+
 async function prefetchSessionPreviews() {
+  if (Date.now() - lastStreamUserScrollActivityAt < 900) {
+    schedulePrefetchSessionPreviews(1000);
+    return;
+  }
   const targets = sessions.value
-    .filter((s) => s.entityId && s.entityId !== activeSession.value?.entityId)
-    .slice(0, 12);
-  await Promise.all(
-    targets.map((s) =>
-      s.entityId ? fetchLiveTranscript(s.entityId, false, true) : Promise.resolve()
+    .filter(
+      (s) =>
+        s.entityId &&
+        s.entityId !== activeSession.value?.entityId &&
+        !transcriptCache[s.entityId] &&
+        !app.prefetchedTranscripts[s.entityId]
     )
-  );
+    .slice(0, 8);
+  if (targets.length === 0) return;
+  // Concurrency 1: sequential low-priority background prefetch so the active session's
+  // transcript and queue ALWAYS win the HTTP/1.1 connection slots, and defer whenever the
+  // user is actively scrolling so prefetch state updates never cause scroll frame spikes.
+  for (const next of targets) {
+    if (!isWorkViewActive.value || isClientOffline()) return;
+    if (Date.now() - lastStreamUserScrollActivityAt < 900) {
+      schedulePrefetchSessionPreviews(1000);
+      return;
+    }
+    if (next?.entityId && !transcriptCache[next.entityId]) {
+      await fetchLiveTranscript(next.entityId, false, true);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  }
+}
+
+function schedulePrefetchSessionPreviews(delayMs = 2000) {
+  if (prefetchPreviewsTimer) clearTimeout(prefetchPreviewsTimer);
+  prefetchPreviewsTimer = setTimeout(() => {
+    prefetchPreviewsTimer = null;
+    if (!isWorkViewActive.value) return;
+    void prefetchSessionPreviews();
+  }, delayMs);
 }
 
 watch(
   () => sessions.value.map((s) => s.entityId).filter(Boolean).join(','),
   () => {
     if (!isWorkViewActive.value) return;
-    void prefetchSessionPreviews();
+    schedulePrefetchSessionPreviews(2000);
   },
   { immediate: true }
 );
 
 
 let activeTranscriptFetchAgentId: string | null = null;
-let pendingTranscriptRefresh: { agentId: string; forceScroll: boolean } | null = null;
+let pendingTranscriptRefresh: {
+  agentId: string;
+  forceScroll: boolean;
+  reason: SessionSyncReason;
+} | null = null;
+const activeTranscriptSyncByAgent = reactive<
+  Record<string, { startedAt: number; reason: SessionSyncReason }>
+>({});
+const lastFullTranscriptFetchedAtByAgent = new Map<string, number>();
+let lastWorkAwayAt = 0;
+
+function shouldSkipFreshTranscriptSync(
+  agentId: string,
+  reason: SessionSyncReason,
+  forceScroll = false,
+  awayMs = 0
+): boolean {
+  const cached = transcriptCache[agentId];
+  const ag =
+    app.agents.find((a) => a.entity_id === agentId) ??
+    app.clawtreeSessions.find((c) => c.entity_id === agentId);
+  return shouldSkipRedundantTranscriptFetch({
+    reason,
+    nowMs: Date.now(),
+    lastFullFetchedAtMs: lastFullTranscriptFetchedAtByAgent.get(agentId) ?? null,
+    hasFullCache: Boolean(cached && !cached.partial),
+    hasError: Boolean(transcriptErrorByAgent[agentId]),
+    forceScroll,
+    liveSseHealthy: app.syncState === 'live_sse' && app.syncTransportMode === 'sse',
+    sessionStatus: ag?.status,
+    hasActiveGoal: activeGoalByAgent[agentId]?.status === 'active',
+    isFinalizing: activeSession.value?.entityId === agentId && isFinalizingResponse.value,
+    awayMs,
+  });
+}
 
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
-  prefetchOnly = false
+  prefetchOnly = false,
+  reason: SessionSyncReason = 'background'
 ) {
   if (!agentId) return;
   const fetchStartedAt = Date.now();
@@ -3010,7 +3612,7 @@ async function fetchLiveTranscript(
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) {
+  if (app.hasNoDaemonBackend) {
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
@@ -3019,21 +3621,34 @@ async function fetchLiveTranscript(
     if (inFlightPrefetches.has(agentId)) return;
     inFlightPrefetches.add(agentId);
   } else {
+    delete transcriptErrorByAgent[agentId];
     // Coalesce bursty refresh triggers for the SAME agent instead of aborting the in-flight GET:
     // aborting on every back-to-back SSE event (`agent.transcript_updated` + `agent.status_changed`)
     // starved Chat whenever a fetch took >50ms. Only abort when switching to a different session.
     if (activeTranscriptFetchAgentId === agentId) {
+      const currentSync = activeTranscriptSyncByAgent[agentId];
+      if (currentSync) {
+        currentSync.reason = mergeSessionSyncReason(currentSync.reason, reason);
+      }
       pendingTranscriptRefresh = {
         agentId,
         forceScroll:
           Boolean(
             pendingTranscriptRefresh?.agentId === agentId && pendingTranscriptRefresh.forceScroll
           ) || forceScroll,
+        reason: mergeSessionSyncReason(
+          pendingTranscriptRefresh?.agentId === agentId ? pendingTranscriptRefresh.reason : null,
+          reason
+        ),
       };
       return;
     }
+    if (activeTranscriptFetchAgentId && activeTranscriptFetchAgentId !== agentId) {
+      delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
+    }
     fetchToken = ++nextFetchToken;
     activeFetchTokenByAgent.set(agentId, fetchToken);
+    activeTranscriptSyncByAgent[agentId] = { startedAt: fetchStartedAt, reason };
     if (!transcriptCache[agentId]) {
       setTranscriptLoading(agentId, true);
     }
@@ -3062,8 +3677,8 @@ async function fetchLiveTranscript(
       app.setAgentActivity(agentId, null);
     }
     if (data.interactive_prompt !== undefined) {
-      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
       if (data.interactive_prompt) {
+        updateLiveInteractivePrompt(agentId, data.interactive_prompt);
         const liveAgPrompt = app.agents.find((a) => a.entity_id === agentId);
         if (liveAgPrompt && liveAgPrompt.status !== 'needs_input') {
           liveAgPrompt.status = 'needs_input';
@@ -3072,8 +3687,12 @@ async function fetchLiveTranscript(
         if (liveCtPrompt && liveCtPrompt.status !== 'needs_input') {
           liveCtPrompt.status = 'needs_input';
         }
+      } else if (!prefetchOnly) {
+        // Sidebar prefetches (`limit=10`) skip tmux pane capture and always return
+        // `interactive_prompt: null`; never let a prefetch clear an active live prompt.
+        updateLiveInteractivePrompt(agentId, null);
       }
-    } else if (data.status && data.status !== 'needs_input') {
+    } else if (!prefetchOnly && data.status && data.status !== 'needs_input') {
       updateLiveInteractivePrompt(agentId, null);
     }
     // Only apply `/transcript` queue snapshot if no newer SSE `agent.queue_updated`, ack, or
@@ -3151,23 +3770,49 @@ async function fetchLiveTranscript(
             };
           })()
         : pageMerged;
-    const nextMsgs = mergedWindow.messages;
+    const isActiveStream =
+      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
+    const isPinnedAtBottom =
+      isActiveStream &&
+      isUserNearBottom.value &&
+      !isStreamTouching &&
+      !loadingOlderByAgent[agentId] &&
+      !(selectedKey.value && pendingScrollRestoreKey === selectedKey.value);
+    const nextPartial =
+      prefetchOnly && prev && prev.messages.length > pageMerged.messages.length
+        ? Boolean(prev.partial)
+        : Boolean(data.partial) && mergedWindow.startIndex === 0;
+    const maxDomMsgs = isAndroidMobile.value ? 140 : 240;
+    const keepTail = isAndroidMobile.value ? 60 : 90;
+    const trimmedWindow =
+      isPinnedAtBottom && mergedWindow.messages.length > maxDomMsgs
+        ? trimTranscriptWindowToTail(mergedWindow, keepTail, maxDomMsgs)
+        : mergedWindow;
+    const finalWindow =
+      nextPartial && trimmedWindow !== mergedWindow
+        ? {
+            ...trimmedWindow,
+            startIndex: 0,
+            totalCount: trimmedWindow.messages.length,
+            hasMore: true,
+          }
+        : trimmedWindow;
+    const nextMsgs = finalWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
     // so the first full fetch after a session switch prepends ~65 turns), which is handled by
     // anchoring on a visible turn below, exactly like "Load older messages" does.
-    const isActiveStream =
-      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
     const anchorEl = isActiveStream ? streamEl.value : null;
-    const grewUpward = Boolean(prev) && mergedWindow.startIndex < (prev?.startIndex ?? 0);
+    const grewUpward = Boolean(prev) && finalWindow.startIndex < (prev?.startIndex ?? 0);
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
     const changed =
       shouldApply &&
       (!prev ||
         prev.fingerprint !== nextFp ||
-        prev.hasMore !== mergedWindow.hasMore ||
-        prev.totalCount !== mergedWindow.totalCount);
+        prev.hasMore !== finalWindow.hasMore ||
+        prev.totalCount !== finalWindow.totalCount ||
+        Boolean(prev.partial) !== nextPartial);
 
     if (changed) {
       delete locallySettledIdleFp[agentId];
@@ -3175,9 +3820,10 @@ async function fetchLiveTranscript(
         source: nextSource,
         messages: nextMsgs,
         fingerprint: nextFp,
-        totalCount: mergedWindow.totalCount,
-        startIndex: mergedWindow.startIndex,
-        hasMore: mergedWindow.hasMore,
+        totalCount: finalWindow.totalCount,
+        startIndex: finalWindow.startIndex,
+        hasMore: finalWindow.hasMore,
+        partial: nextPartial,
       };
       transcriptStablePolls.set(agentId, 0);
       const prevBlock = extractLastBlockPreview(nextMsgs);
@@ -3195,25 +3841,19 @@ async function fetchLiveTranscript(
         source: persistSrc,
         messages: nextMsgs,
         fingerprint: nextFp,
-        totalCount: mergedWindow.totalCount,
-        startIndex: mergedWindow.startIndex,
-        hasMore: mergedWindow.hasMore,
+        totalCount: finalWindow.totalCount,
+        startIndex: finalWindow.startIndex,
+        hasMore: finalWindow.hasMore,
       });
     } else {
       transcriptStablePolls.set(agentId, (transcriptStablePolls.get(agentId) ?? 0) + 1);
     }
+    delete transcriptErrorByAgent[agentId];
     markTranscriptFetched(agentId);
-    pruneLocalPendingForAgent(agentId, nextMsgs);
-    // When the daemon returned an instant tail-only cold slice while hydrating the full transcript
-    // cache in the background, schedule one quiet refresh so `totalCount`/`startIndex` settle to
-    // canonical indices before the operator scrolls up for older turns.
-    if (data.partial && !prefetchOnly && activeSession.value?.entityId === agentId) {
-      setTimeout(() => {
-        if (activeSession.value?.entityId === agentId && !isClientOffline()) {
-          void fetchLiveTranscript(agentId, false, false);
-        }
-      }, 260);
+    if (!prefetchOnly) {
+      lastFullTranscriptFetchedAtByAgent.set(agentId, Date.now());
     }
+    pruneLocalPendingForAgent(agentId, nextMsgs);
 
     // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
     // stuck showing "working…" after tmux finishes or hides live `needs_input` permission cards.
@@ -3279,10 +3919,11 @@ async function fetchLiveTranscript(
         scrollChatToBottom(effectiveForce);
       }
     }
-  } catch {
-    // Aborted or offline/unreachable: keep warm cache / fall back to local durable eventLog
-    if (!signal?.aborted) {
-      markTranscriptFetched(agentId);
+  } catch (err) {
+    // NEVER call markTranscriptFetched(agentId) inside catch: an empty-cache failure must
+    // surface an honest error + Retry button instead of a blank Welcome screen or stuck skeleton!
+    if (!signal?.aborted && !prefetchOnly) {
+      transcriptErrorByAgent[agentId] = formatTranscriptFetchError(err);
     }
   } finally {
     if (prefetchOnly) {
@@ -3291,6 +3932,7 @@ async function fetchLiveTranscript(
       if (activeTranscriptFetchAgentId === agentId) {
         activeTranscriptFetchAgentId = null;
       }
+      delete activeTranscriptSyncByAgent[agentId];
       setTranscriptLoading(agentId, false);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
@@ -3308,7 +3950,7 @@ async function fetchLiveTranscript(
           activeSession.value?.entityId === agentId &&
           !isClientOffline()
         ) {
-          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false);
+          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false, queued.reason);
         }
       }
     }
@@ -3325,7 +3967,7 @@ const activeTranscriptPagination = computed(() => {
     return { hasMore: false, remainingCount: 0, loading: false, offline };
   }
   const cached = transcriptCache[entityId];
-  if (!cached || !cached.hasMore || cached.startIndex <= 0) {
+  if (!cached || !cached.hasMore || (cached.startIndex <= 0 && !cached.partial)) {
     return {
       hasMore: false,
       remainingCount: 0,
@@ -3390,6 +4032,7 @@ function applyTurnAnchor(container: HTMLElement, anchor: ScrollAnchor): boolean 
   container.scrollTop = next;
   programmaticScrollTargetTop = container.scrollTop;
   lastStreamScrollTop = container.scrollTop;
+  lastStreamClientHeight = container.clientHeight;
   streamPeakScrollTop = container.scrollTop;
   return true;
 }
@@ -3428,42 +4071,77 @@ function holdTurnAnchorThroughGrowth(container: HTMLElement, anchor: ScrollAncho
 
 async function loadOlderTranscriptMessages(agentId = activeSession.value?.entityId) {
   if (!agentId || isClientOffline()) return;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  if (app.hasNoDaemonBackend) return;
   const cached = transcriptCache[agentId];
-  if (!cached || !cached.hasMore || cached.startIndex <= 0 || loadingOlderByAgent[agentId]) {
+  if (
+    !cached ||
+    !cached.hasMore ||
+    (cached.startIndex <= 0 && !cached.partial) ||
+    loadingOlderByAgent[agentId]
+  ) {
     return;
   }
   loadingOlderByAgent[agentId] = true;
   const pageSize = isAndroidMobile.value ? 45 : 75;
+  const needsPartialHydration = cached.startIndex <= 0 && Boolean(cached.partial);
+  const anchorId = needsPartialHydration
+    ? cached.messages.find(
+        (m) => !m.id.startsWith('pending-ev-') && !m.id.startsWith('claude-q-')
+      )?.id
+    : undefined;
   try {
-    const data = await app.getAgentTranscript(agentId, {
-      limit: pageSize,
-      beforeIndex: cached.startIndex,
-    });
+    const data = await app.getAgentTranscript(
+      agentId,
+      needsPartialHydration
+        ? anchorId
+          ? { limit: pageSize, beforeId: anchorId }
+          : { limit: pageSize }
+        : { limit: pageSize, beforeIndex: cached.startIndex }
+    );
     const latestCached = transcriptCache[agentId];
     if (!latestCached) return;
-    const prepended = prependOlderTranscriptPage(latestCached, {
-      messages: (data.messages ?? []) as TranscriptMessage[],
-      totalCount: data.total_count,
-      startIndex: data.start_index,
-      hasMore: data.has_more,
-    });
-    const nextFp = fingerprintTranscript(latestCached.source, prepended.messages);
+    const incomingMsgs = (data.messages ?? []) as TranscriptMessage[];
+    const existingIds = new Set(latestCached.messages.map((m) => m.id));
+    const allIncomingOverlapCached =
+      incomingMsgs.length > 0 && incomingMsgs.every((m) => existingIds.has(m.id));
+    const isOlderDaemonTailFallback =
+      needsPartialHydration &&
+      !data.partial &&
+      allIncomingOverlapCached &&
+      typeof data.start_index === 'number' &&
+      data.start_index > 0;
+
+    const updated = isOlderDaemonTailFallback
+      ? mergeTailTranscriptPage(latestCached, {
+          messages: incomingMsgs,
+          totalCount: data.total_count,
+          startIndex: data.start_index,
+          hasMore: data.has_more,
+        })
+      : prependOlderTranscriptPage(latestCached, {
+          messages: incomingMsgs,
+          totalCount: data.total_count,
+          startIndex: data.start_index,
+          hasMore: data.has_more,
+        });
+    const nextPartial = Boolean(data.partial) && updated.startIndex === 0;
+    const nextFp = fingerprintTranscript(latestCached.source, updated.messages);
     transcriptCache[agentId] = {
       source: latestCached.source,
-      messages: prepended.messages,
+      messages: updated.messages,
       fingerprint: nextFp,
-      totalCount: prepended.totalCount,
-      startIndex: prepended.startIndex,
-      hasMore: prepended.hasMore,
+      totalCount: updated.totalCount,
+      startIndex: updated.startIndex,
+      hasMore: updated.hasMore,
+      partial: nextPartial,
     };
     void durableStorage.saveTranscriptSnapshot(agentId, {
       source: latestCached.source,
-      messages: prepended.messages,
+      messages: updated.messages,
       fingerprint: nextFp,
-      totalCount: prepended.totalCount,
-      startIndex: prepended.startIndex,
-      hasMore: prepended.hasMore,
+      totalCount: updated.totalCount,
+      startIndex: updated.startIndex,
+      hasMore: updated.hasMore,
     });
     // Keep the turn the reader is on exactly where it is. Measured here rather than before the
     // request: during a slow fetch the reader keeps scrolling, and the old code restored them to
@@ -3581,6 +4259,12 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       if (e.command.action.type !== 'prompt_agent' || e.command.action.agent_id !== curEntityId) {
         continue;
       }
+      const stranded = isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras);
+      // Single-home invariant: non-stranded failed `prompt_agent` entries live exclusively in
+      // the chat feed (with Retry/Dismiss), never duplicated in the Queue Tray.
+      if (e.status === 'failed' && !stranded) {
+        continue;
+      }
       const pText = e.command.action.request.prompt;
       const norm = normalizePromptText(pText);
       if (!norm || curLocalNorms.has(norm)) continue;
@@ -3592,7 +4276,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           isDisconnected: isDisconnectedForTray,
           isSyncing: isSyncingForTray,
           nowMs: nowTrayMs,
-          isStranded: isOutboxEntryStranded(e, settings.serverUrl),
+          isStranded: stranded,
+          hasLocalPendingBubble: false,
         })
       ) {
         visibleTrayOfflinePrompts.push({ prompt: pText });
@@ -3617,10 +4302,15 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const clientOfflineNow =
     isClientOffline() || app.syncState === 'offline' || app.syncState === 'reconnecting';
   if (localList.length > 0) {
-    const nowMs = Date.now();
+    const nowMs = pendingClockNow.value;
     for (const lp of localList) {
       const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
         afterServerTs: lp.afterServerTs,
+      });
+      const supersession = evaluateTranscriptSupersession(displayMessages.value, {
+        sentAtMs: lp.sentAt,
+        afterServerTs: lp.afterServerTs,
+        baselineServerTs: lp.baselineServerTs,
       });
       const outboxEntry = localPendingOutboxEntry(lp);
       const effectiveError =
@@ -3629,12 +4319,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       const disposition = pendingPromptDisposition({
         reflected:
           transcriptHasCommand(displayMessages.value, lp.commandId) ||
-          tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
+          tailUsers.some((u) => isPendingPromptReflected(lp.text, u)),
         queued: !effectiveError && isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
         accepted,
         inOutbox: localPendingIsInOutbox(lp),
         turnActive: entityId ? agentTurnActive(entityId) : false,
+        supersededByUser: supersession.supersededByUser,
+        supersededByAssistant: supersession.supersededByAssistant,
       });
       const stage = resolveBubbleDeliveryStage({
         disposition,
@@ -3688,6 +4380,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         queuedAt: e.command.queued_at,
         status: e.status,
         lastError: e.lastError,
+        serverOrigin: e.serverOrigin,
+        stranded: isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras),
       }));
     const orphaned = findOrphanedOutboxPrompts({
       entityId,
@@ -3695,6 +4389,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       localPending: localList,
       queueTrayNorms: activeQueueNorms,
       transcriptMessages: displayMessages.value,
+      activeServerUrl: settings.serverUrl,
+      knownInfras: app.managedInfras,
     });
     for (const entry of orphaned) {
       const stage = resolveBubbleDeliveryStage({
@@ -3786,6 +4482,7 @@ let programmaticScrollTargetTop: number | null = null;
 let userScrolledUpAt = 0;
 let ignoreProgrammaticScrollUntil = 0;
 let isStreamTouching = false;
+let isStreamPointerDown = false;
 let streamTouchStartX = 0;
 let streamTouchStartY = 0;
 let streamTouchLastX = 0;
@@ -3863,6 +4560,7 @@ function applyProgrammaticScroll(
   el.scrollTop = targetTop;
   programmaticScrollTargetTop = el.scrollTop;
   lastStreamScrollTop = el.scrollTop;
+  lastStreamClientHeight = el.clientHeight;
   streamPeakScrollTop = el.scrollTop;
   isUserNearBottom.value = atBottom;
   if (atBottom) {
@@ -3926,8 +4624,21 @@ function settleStreamToBottom(key: string | null) {
 function pinStreamToBottomIfFollowing() {
   if (!isWorkViewActive.value || workMode.value !== 'chat') return;
   if (activeVmTerminal.value || activeBrowserTab.value) return;
-  if (isStreamTouching || !isUserNearBottom.value) return;
   if (pendingScrollRestoreKey) return;
+  if (
+    !shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: isUserNearBottom.value,
+      hasActiveSelection: hasActiveDomSelection(),
+      nowMs: Date.now(),
+      userScrolledUpAtMs: userScrolledUpAt,
+      isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
+      lastTouchEndAtMs: lastStreamTouchEndAt,
+    })
+  ) {
+    return;
+  }
 
   const el = streamEl.value;
   if (!isStreamDomLive(el)) return;
@@ -3977,6 +4688,10 @@ watch([streamFeedEl, streamEl], () => observeStreamFeed(streamFeedEl.value), {
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
   releaseTurnAnchorHold();
   ignoreProgrammaticScrollUntil = 0;
   programmaticScrollTargetTop = null;
@@ -3992,8 +4707,17 @@ function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   }
 }
 
+function clearStreamPointerDown() {
+  isStreamPointerDown = false;
+}
+
 function onStreamPointerDown() {
+  isStreamPointerDown = true;
   cancelAutoRestoreOnUserInteraction(false);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerup', clearStreamPointerDown, { once: true });
+    window.addEventListener('pointercancel', clearStreamPointerDown, { once: true });
+  }
 }
 
 function onStreamTouchStart(e: TouchEvent) {
@@ -4056,6 +4780,7 @@ function onStreamTouchCancel() {
 }
 
 function onStreamWheel(ev: WheelEvent) {
+  lastStreamUserScrollActivityAt = Date.now();
   if (ev.deltaY < 0) {
     cancelAutoRestoreOnUserInteraction(true);
   } else if (ev.deltaY > 0) {
@@ -4086,13 +4811,15 @@ function runStreamScrollFrame() {
       ignoreUntilMonoMs: ignoreProgrammaticScrollUntil,
       hasPendingRestore: Boolean(key && pendingScrollRestoreKey === key),
       isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
       currentScrollTop: top,
       lastScrollTop: lastStreamScrollTop,
       programmaticTargetTop: programmaticScrollTargetTop,
     })
   ) {
     lastStreamScrollTop = top;
-    streamPeakScrollTop = top;
+    lastStreamClientHeight = el.clientHeight;
+    streamPeakScrollTop = Math.max(streamPeakScrollTop, top);
     return;
   }
 
@@ -4157,13 +4884,16 @@ function runStreamScrollFrame() {
  * restoring a session, so measuring it while the scroll is still moving was pure waste.
  */
 function onStreamScroll() {
+  lastStreamUserScrollActivityAt = Date.now();
   streamScrollWork.notify();
 }
 
 function hasActiveDomSelection(): boolean {
   if (typeof window === 'undefined') return false;
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'TEXTAREA' || activeTag === 'INPUT') return false;
   const sel = window.getSelection();
-  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+  return Boolean(sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().length > 0);
 }
 
 function requestSessionScrollRestore(key: string | null) {
@@ -4280,6 +5010,7 @@ function scrollChatToBottom(force = false) {
       nowMs: Date.now(),
       userScrolledUpAtMs: userScrolledUpAt,
       isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
       lastTouchEndAtMs: lastStreamTouchEndAt,
     })
   ) {
@@ -4302,6 +5033,7 @@ function scrollChatToBottom(force = false) {
         nowMs: Date.now(),
         userScrolledUpAtMs: userScrolledUpAt,
         isTouching: isStreamTouching,
+        isPointerDown: isStreamPointerDown,
         lastTouchEndAtMs: lastStreamTouchEndAt,
       })
     ) {
@@ -4312,6 +5044,38 @@ function scrollChatToBottom(force = false) {
   });
 }
 
+function maybeTrimPinnedTranscriptCache(agentId: string | undefined) {
+  if (!agentId || activeSession.value?.entityId !== agentId) return;
+  if (workMode.value !== 'chat') return;
+  if (!isUserNearBottom.value || isStreamTouching || loadingOlderByAgent[agentId]) return;
+  const cached = transcriptCache[agentId];
+  if (!cached) return;
+  const maxDomMsgs = isAndroidMobile.value ? 140 : 240;
+  const keepTail = isAndroidMobile.value ? 60 : 90;
+  if (cached.messages.length <= maxDomMsgs) return;
+  const trimmed = trimTranscriptWindowToTail(cached, keepTail, maxDomMsgs);
+  if (trimmed === cached) return;
+  const isPartial = Boolean(cached.partial) && cached.startIndex === 0;
+  const nextWindow = isPartial
+    ? {
+        ...trimmed,
+        startIndex: 0,
+        totalCount: trimmed.messages.length,
+        hasMore: true,
+      }
+    : trimmed;
+  const nextFp = fingerprintTranscript(cached.source, nextWindow.messages);
+  transcriptCache[agentId] = {
+    source: cached.source,
+    messages: nextWindow.messages,
+    fingerprint: nextFp,
+    totalCount: nextWindow.totalCount,
+    startIndex: nextWindow.startIndex,
+    hasMore: nextWindow.hasMore,
+    partial: isPartial,
+  };
+}
+
 function jumpToBottomSmooth() {
   cancelPendingRestoreRaf();
   pendingScrollRestoreKey = null;
@@ -4320,6 +5084,7 @@ function jumpToBottomSmooth() {
   streamTouchDraggedUp = false;
   unseenMessagesCount.value = 0;
   isUserNearBottom.value = true;
+  maybeTrimPinnedTranscriptCache(activeSession.value?.entityId);
   void nextTick(() => {
     const el = streamEl.value;
     if (!isStreamDomLive(el)) return;
@@ -4328,6 +5093,7 @@ function jumpToBottomSmooth() {
     const bottomTop = Math.max(0, el.scrollHeight - el.clientHeight);
     programmaticScrollTargetTop = bottomTop;
     lastStreamScrollTop = bottomTop;
+    lastStreamClientHeight = el.clientHeight;
     streamPeakScrollTop = bottomTop;
     if (selectedKey.value) {
       sessionScrollStore.markPinnedToBottom(selectedKey.value, {
@@ -4339,62 +5105,42 @@ function jumpToBottomSmooth() {
   });
 }
 
-// Automatically ensure & reconnect tmux sessions for all agents in the currently open project
-// in the background so dormant/dead sessions recover immediately without waiting to open Tmux tab.
+// Ensure tmux on demand (only when opening the Tmux tab or sending a prompt, NEVER on
+// passive chat mount), with a strict 6s AbortController timeout.
 const ensuredTmuxAt = new Map<string, number>();
 
-async function ensureProjectTmuxSessions(agentIds: string[]) {
-  if (settings.simulatedOffline || agentIds.length === 0) return;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+async function ensureSingleTmuxSession(agentId: string) {
+  if (settings.simulatedOffline) return;
+  if (app.hasNoDaemonBackend) return;
+  const spec = app.agents.find((a) => a.entity_id === agentId);
+  if (spec?.transport === 'acp') return;
   const now = Date.now();
-  const base = settings.serverUrl.replace(/\/+$/, '');
-  const headers: Record<string, string> = {};
-  if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-
-  for (const agentId of agentIds) {
-    const spec = app.agents.find((a) => a.entity_id === agentId);
-    if (spec?.transport === 'acp') continue;
-    const prev = ensuredTmuxAt.get(agentId) ?? 0;
-    if (now - prev < 15000) continue;
-    ensuredTmuxAt.set(agentId, now);
-    void fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
-      method: 'POST',
-      headers,
-    }).catch(() => {
-      // allow retry on next trigger if daemon was momentarily unreachable
+  const prev = ensuredTmuxAt.get(agentId) ?? 0;
+  if (now - prev < 60_000) return;
+  ensuredTmuxAt.set(agentId, now);
+  try {
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`,
+      { method: 'POST' },
+      false,
+      6_000
+    );
+    if (!resp.ok) {
       ensuredTmuxAt.delete(agentId);
-    });
+    }
+  } catch {
+    ensuredTmuxAt.delete(agentId);
   }
 }
 
-watch(
-  () => [
-    activeProject.value?.id ?? '',
-    sessions.value
-      .map((s) => s.entityId)
-      .filter((id): id is string => Boolean(id))
-      .join(','),
-  ] as const,
-  ([projId, idsStr], prev) => {
-    if (!isWorkViewActive.value || !projId || !idsStr) return;
-    const prevProjId = prev?.[0];
-    const ids = idsStr.split(',').filter(Boolean);
-    if (projId !== prevProjId) {
-      // Clear cooldown for this project's sessions on project switch so reconnect runs immediately
-      for (const id of ids) ensuredTmuxAt.delete(id);
-    }
-    void ensureProjectTmuxSessions(ids);
-  },
-  { immediate: true }
-);
-
 // Keep per-session transcript cache warm without ever wiping messages to empty on switch!
 watch(
-  () => [workMode.value, activeSession.value?.entityId] as const,
+  [workMode, () => activeSession.value?.entityId],
   ([mode, entityId], prev) => {
     const prevMode = prev?.[0];
     const prevEntityId = prev?.[1];
     const switchedTarget = entityId !== prevEntityId || mode !== prevMode;
+    if (!switchedTarget && prev !== undefined) return;
     if (entityId !== prevEntityId) {
       isFinalizingResponse.value = false;
       if (finalizingResetTimer) {
@@ -4403,12 +5149,20 @@ watch(
       }
       qaFreeAnswer.value = '';
     }
+    if (isWorkViewActive.value && mode === 'tmux' && typeof entityId === 'string') {
+      void ensureSingleTmuxSession(entityId);
+    }
     if (isWorkViewActive.value && mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
       if (switchedTarget && selectedKey.value) {
         requestSessionScrollRestore(selectedKey.value);
       }
-      void fetchLiveTranscript(entityId, false);
+      // Fetch lightweight queue immediately in parallel (~15ms) so queued prompts appear
+      // right away after reload/switch without waiting for full remote transcript parsing.
+      void app.loadAgentQueue(entityId);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'switch', false)) {
+        void fetchLiveTranscript(entityId, false, false, 'switch');
+      }
     }
   },
   { immediate: true }
@@ -4431,7 +5185,7 @@ const pendingPrompts = computed(() => {
   const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
-      if (isOutboxEntryStranded(e, settings.serverUrl)) return false;
+      if (isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras)) return false;
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
@@ -4471,6 +5225,7 @@ const sessionTranscriptState = computed<TranscriptLoadState>(() => {
     hasCache: Boolean(transcriptCache[s.entityId]),
     clientOffline: isClientOffline(),
     syncState: app.syncState,
+    hasError: Boolean(transcriptErrorByAgent[s.entityId]),
   });
 });
 
@@ -4485,11 +5240,151 @@ const sessionTranscriptLoadLabel = computed(() =>
 /** Offline with nothing stored for this session, so there is nothing coming and nothing to show. */
 const isSessionTranscriptOffline = computed(() => sessionTranscriptState.value === 'offline');
 
+/** Last transcript fetch failed with nothing cached; surface honest error + Retry button. */
+const isSessionTranscriptError = computed(() => sessionTranscriptState.value === 'error');
+const activeTranscriptError = computed(() => {
+  const id = activeSession.value?.entityId;
+  return id ? transcriptErrorByAgent[id] ?? null : null;
+});
+
+function retryActiveTranscript() {
+  const id = activeSession.value?.entityId;
+  if (!id) return;
+  delete transcriptErrorByAgent[id];
+  void fetchLiveTranscript(id, false, false, 'manual');
+}
+
+const sessionSyncIndicator = ref<{
+  visible: boolean;
+  label: 'Syncing…' | 'Reconnecting…';
+  tone: 'syncing' | 'reconnecting';
+  tooltip: string;
+}>({
+  visible: false,
+  label: 'Syncing…',
+  tone: 'syncing',
+  tooltip: '',
+});
+let syncIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+let syncIndicatorVisibleSince: number | null = null;
+let syncIndicatorLastReason: SessionSyncReason | null = null;
+let syncIndicatorLastTone: 'syncing' | 'reconnecting' | null = null;
+let syncIndicatorAgentId: string | null = null;
+let reconnectingSinceMs: number | null = null;
+const lastBgSyncHiddenAtByAgent = new Map<string, number>();
+
+function clearSyncIndicatorTimer() {
+  if (syncIndicatorTimer) {
+    clearTimeout(syncIndicatorTimer);
+    syncIndicatorTimer = null;
+  }
+}
+
+function resetSyncIndicatorState() {
+  clearSyncIndicatorTimer();
+  syncIndicatorVisibleSince = null;
+  syncIndicatorLastReason = null;
+  syncIndicatorLastTone = null;
+  sessionSyncIndicator.value = {
+    visible: false,
+    label: 'Syncing…',
+    tone: 'syncing',
+    tooltip: '',
+  };
+}
+
+function recomputeSessionSyncIndicator() {
+  clearSyncIndicatorTimer();
+  const agentId = workMode.value === 'chat' ? activeSession.value?.entityId ?? null : null;
+  const nowMs = Date.now();
+
+  if (agentId !== syncIndicatorAgentId) {
+    syncIndicatorAgentId = agentId;
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  const isGlobalReconnecting =
+    app.syncState === 'reconnecting' || app.syncState === 'ambiguous_retry';
+  if (isGlobalReconnecting) {
+    if (reconnectingSinceMs === null) reconnectingSinceMs = nowMs;
+  } else {
+    reconnectingSinceMs = null;
+  }
+
+  const inFlight = agentId ? activeTranscriptSyncByAgent[agentId] ?? null : null;
+  const view = evaluateSessionSyncIndicator({
+    agentId,
+    showsSkeleton: isSessionTranscriptLoading.value,
+    clientOffline: isClientOffline(),
+    syncState: app.syncState,
+    hasContent: feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+    inFlightStartedAt: inFlight?.startedAt ?? null,
+    inFlightReason: inFlight?.reason ?? null,
+    reconnectingSince: reconnectingSinceMs,
+    visibleSince: syncIndicatorVisibleSince,
+    lastVisibleReason: syncIndicatorLastReason,
+    lastVisibleTone: syncIndicatorLastTone,
+    lastBackgroundHiddenAt: agentId ? lastBgSyncHiddenAtByAgent.get(agentId) ?? null : null,
+    nowMs,
+  });
+
+  if (view.visible) {
+    if (syncIndicatorVisibleSince === null) {
+      syncIndicatorVisibleSince = nowMs;
+    }
+    syncIndicatorLastReason = inFlight?.reason ?? (isGlobalReconnecting ? 'reconnect' : syncIndicatorLastReason);
+    syncIndicatorLastTone = view.tone;
+  } else if (syncIndicatorVisibleSince !== null) {
+    if (agentId && syncIndicatorLastReason === 'background') {
+      lastBgSyncHiddenAtByAgent.set(agentId, nowMs);
+    }
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  sessionSyncIndicator.value = {
+    visible: view.visible,
+    label: view.label,
+    tone: view.tone,
+    tooltip: view.tooltip,
+  };
+
+  if (view.nextCheckInMs !== null) {
+    syncIndicatorTimer = setTimeout(() => {
+      syncIndicatorTimer = null;
+      recomputeSessionSyncIndicator();
+    }, view.nextCheckInMs);
+  }
+}
+
+watch(
+  [
+    () => activeSession.value?.entityId,
+    workMode,
+    () => {
+      const id = activeSession.value?.entityId;
+      const entry = id ? activeTranscriptSyncByAgent[id] : undefined;
+      return entry ? `${entry.startedAt}:${entry.reason}` : '';
+    },
+    isSessionTranscriptLoading,
+    () => settings.simulatedOffline,
+    () => app.syncState,
+    () => feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+  ],
+  () => {
+    recomputeSessionSyncIndicator();
+  },
+  { immediate: true }
+);
+
 const isWorkspaceHydrating = computed(
   () =>
     !isClientOffline() &&
     sessions.value.length === 0 &&
-    (app.loading || app.attachingInfra || app.cloudSyncing || !app.initialSyncDone)
+    (app.loading || !app.initialSyncDone)
 );
 
 watch(
@@ -4504,7 +5399,7 @@ watch(
       (nextSync === 'live_sse' || nextSync === 'syncing') &&
       (prevSync === 'offline' || prevSync === 'reconnecting' || prevSync === 'ambiguous_retry')
     ) {
-      void fetchLiveTranscript(entityId, !transcriptCache[entityId]);
+      void fetchLiveTranscript(entityId, !transcriptCache[entityId], false, 'reconnect');
     }
   }
 );
@@ -4572,13 +5467,13 @@ watch(
 );
 
 watch(
-  () => [
-    workMode.value,
-    selectedKey.value,
-    feedItems.value.length,
-    isSessionTranscriptLoading.value,
-    activeSession.value?.status,
-  ] as const,
+  [
+    workMode,
+    selectedKey,
+    () => feedItems.value.length,
+    isSessionTranscriptLoading,
+    () => activeSession.value?.status,
+  ],
   ([mode, key, nextFeedLen], prev) => {
     const prevKey = prev?.[1];
     const prevFeedLen = typeof prev?.[2] === 'number' ? prev[2] : nextFeedLen;
@@ -4661,7 +5556,7 @@ const showFinalizingSkeleton = computed(() => {
 });
 
 watch(
-  () => [activeSession.value?.entityId, activeSession.value?.status] as const,
+  [() => activeSession.value?.entityId, () => activeSession.value?.status],
   ([entityId, nextStatus], prev) => {
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
@@ -4707,8 +5602,62 @@ watch(
 let lastProcessedEventSeq = 0;
 let lastWatchedActiveEntityId: string | undefined;
 let lastWatchedActiveStatus: string | undefined;
+const TRANSCRIPT_RELEVANT_EVENT_TYPES = new Set([
+  'agent.transcript_updated',
+  'agent.output',
+  'agent.prompted',
+  'agent.status_changed',
+  'agent.interactive_prompt',
+  'agent.approval_responded',
+  'agent.interactive_prompt_cleared',
+]);
+
+let lastStreamTranscriptFetchAt = 0;
+let streamTranscriptThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleThrottledTranscriptRefresh(entityId: string) {
+  if (!isWorkViewActive.value || workMode.value !== 'chat' || isClientOffline()) return;
+  const elapsed = Date.now() - lastStreamTranscriptFetchAt;
+  if (elapsed >= 350) {
+    lastStreamTranscriptFetchAt = Date.now();
+    void fetchLiveTranscript(entityId, false);
+    return;
+  }
+  if (streamTranscriptThrottleTimer !== null) return;
+  streamTranscriptThrottleTimer = setTimeout(() => {
+    streamTranscriptThrottleTimer = null;
+    if (
+      isWorkViewActive.value &&
+      workMode.value === 'chat' &&
+      activeSession.value?.entityId === entityId &&
+      !isClientOffline()
+    ) {
+      lastStreamTranscriptFetchAt = Date.now();
+      void fetchLiveTranscript(entityId, false);
+    }
+  }, Math.max(50, 350 - elapsed));
+}
+
+// Live ephemeral `agent.transcript_updated` pings bump `app.transcriptVersions[entityId]`
+// without writing to SQLite or mutating `app.eventLog`; watch only the active session's counter.
 watch(
-  () => [app.eventLog.length, app.eventLog[0]?.seq ?? 0, activeSession.value?.status] as const,
+  () => {
+    const eid = activeSession.value?.entityId;
+    return eid ? (app.transcriptVersions[eid] ?? 0) : 0;
+  },
+  (ver, prev) => {
+    const entityId = activeSession.value?.entityId;
+    if (!entityId || !ver || ver === prev) return;
+    scheduleThrottledTranscriptRefresh(entityId);
+  }
+);
+
+watch(
+  [
+    () => app.eventLog.length,
+    () => app.eventLog[0]?.seq ?? 0,
+    () => activeSession.value?.status,
+  ],
   ([, , nextStatus]) => {
     const entityId = activeSession.value?.entityId;
     let hasRelevantEventForActive = false;
@@ -4733,7 +5682,9 @@ watch(
         if (latest.entity_id !== entityId) {
           continue;
         }
-        hasRelevantEventForActive = true;
+        if (TRANSCRIPT_RELEVANT_EVENT_TYPES.has(latest.event_type)) {
+          hasRelevantEventForActive = true;
+        }
         if (!latest.payload || typeof latest.payload !== 'object') {
           continue;
         }
@@ -4753,17 +5704,11 @@ watch(
           const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
           if (liveCt && liveCt.status !== 'needs_input') liveCt.status = 'needs_input';
         } else if (
-          latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded'
+          (latest.event_type === 'agent.prompted' && p.queued !== true) ||
+          latest.event_type === 'agent.approval_responded' ||
+          latest.event_type === 'agent.interactive_prompt_cleared'
         ) {
           updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
-        } else if (
-          latest.event_type === 'agent.interactive_prompt_cleared' ||
-          (latest.event_type === 'agent.status_changed' &&
-            typeof p.status === 'string' &&
-            p.status !== 'needs_input')
-        ) {
-          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -4823,7 +5768,7 @@ async function commitVoiceTranscript(text: string) {
         true
       );
     } catch {
-      app.addToast('warning', 'Voice → Tmux', 'Could not deliver voice input to tmux.');
+      app.addToast('warning', 'Voice → Terminal', 'Could not deliver voice input to terminal.');
     }
     return;
   }
@@ -5520,13 +6465,18 @@ function apiBaseAndHeaders(json = false): { base: string; headers: Record<string
   if (settings.authToken && isSafeBearerEndpoint(base)) {
     headers.Authorization = `Bearer ${settings.authToken}`;
   }
+  const loopbackToken = app.loopbackTokenForUrl(base);
+  if (loopbackToken) {
+    headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
+  }
   return { base, headers };
 }
 
 async function workAuthorizedFetch(
   path: string,
   init: RequestInit = {},
-  json = false
+  json = false,
+  timeoutMs = 6_000
 ): Promise<Response> {
   const { base, headers: baseHeaders } = apiBaseAndHeaders(json);
   const url = `${base}${path}`;
@@ -5534,14 +6484,31 @@ async function workAuthorizedFetch(
     ...baseHeaders,
     ...((init.headers as Record<string, string> | undefined) ?? {}),
   };
-  let resp = await transportAwareFetch(url, { ...init, headers });
+  const runOnce = async (reqHeaders: Record<string, string>): Promise<Response> => {
+    const controller = new AbortController();
+    const outerSignal = init.signal;
+    const onOuterAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) controller.abort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const tid = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await transportAwareFetch(
+        url,
+        { ...init, headers: reqHeaders, signal: controller.signal },
+        timeoutMs
+      );
+    } finally {
+      clearTimeout(tid);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    }
+  };
+  let resp = await runOnce(headers);
   if (resp.status === 401 && isSafeBearerEndpoint(url)) {
     const fresh = await app.refreshOidcAuthToken().catch(() => null);
     if (fresh) {
-      resp = await transportAwareFetch(url, {
-        ...init,
-        headers: { ...headers, Authorization: `Bearer ${fresh}` },
-      });
+      resp = await runOnce({ ...headers, Authorization: `Bearer ${fresh}` });
     }
   }
   return resp;
@@ -5553,7 +6520,7 @@ async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
   goalActionBusy.value = action;
   try {
     let resp: Response | null = null;
-    if (!isClientOffline() && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+    if (!isClientOffline() && !app.hasNoDaemonBackend) {
       resp = await workAuthorizedFetch(
         `/api/v1/agents/${encodeURIComponent(entityId)}/goal`,
         {
@@ -5606,7 +6573,7 @@ let lastBgPollAt = 0;
 function desiredPollIntervalMs(): number {
   const st = activeSession.value?.status;
   const hasActiveGoal = activeSessionGoal.value?.status === 'active';
-  const liveSse = app.syncState === 'live_sse';
+  const liveSse = app.syncState === 'live_sse' && app.syncTransportMode === 'sse';
   const mobile = isAndroidMobile.value;
   if (
     st === 'working' ||
@@ -5614,8 +6581,8 @@ function desiredPollIntervalMs(): number {
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    if (liveSse) return mobile ? 2500 : 1500;
-    return 1500;
+    if (liveSse) return mobile ? 6000 : 5000;
+    return 2000;
   }
   if (st === 'needs_input') {
     return liveSse ? 6000 : 3500;
@@ -5643,13 +6610,22 @@ function scheduleTranscriptPoll() {
     if (!isWorkViewActive.value) return;
     if (isClientOffline()) return;
     const entityId = activeSession.value?.entityId;
-    if (workMode.value === 'chat' && entityId) {
-      await fetchLiveTranscript(entityId, false);
+    if (
+      workMode.value === 'chat' &&
+      entityId &&
+      !shouldSkipFreshTranscriptSync(entityId, 'background', false)
+    ) {
+      await fetchLiveTranscript(entityId, false, false, 'background');
     }
     const now = Date.now();
+    // During an active chat turn with the panel closed, `bgDuringTurnTimer` already polls with
+    // adaptive backoff & in-flight dedup — avoid firing a second parallel `/background` poll here.
+    const handledByTurnBgTimer =
+      workMode.value === 'chat' && isSessionActivelyWorking.value && !showBgPanel.value;
     const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
     if (
       entityId &&
+      !handledByTurnBgTimer &&
       bgDue &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
@@ -5664,55 +6640,37 @@ function scheduleTranscriptPoll() {
 }
 
 watch(
-  () => [
-    activeSession.value?.entityId,
-    activeSession.value?.status,
-    activeSessionGoal.value?.status,
-    workMode.value,
-    settings.simulatedOffline,
-    isFinalizingResponse.value,
-    app.syncState,
+  [
+    () => activeSession.value?.entityId,
+    () => activeSession.value?.status,
+    () => activeSessionGoal.value?.status,
+    workMode,
+    () => settings.simulatedOffline,
+    isFinalizingResponse,
+    () => app.syncState,
+    () => app.syncTransportMode,
   ],
   () => {
     scheduleTranscriptPoll();
   }
 );
 
-// Switching to a session must not wait out the (up to 25s) idle poll interval before its full
-// window loads — the rail prefetch only keeps a 10-message tail warm. Fetch right away, debounced
-// so arrowing through the list doesn't fire a request per row.
-let switchFetchTimer: ReturnType<typeof setTimeout> | null = null;
-watch(
-  () => activeSession.value?.entityId,
-  (entityId) => {
-    if (switchFetchTimer) {
-      clearTimeout(switchFetchTimer);
-      switchFetchTimer = null;
-    }
-    if (!isWorkViewActive.value || !entityId || workMode.value !== 'chat' || isClientOffline()) return;
-    switchFetchTimer = setTimeout(() => {
-      switchFetchTimer = null;
-      if (!isWorkViewActive.value || activeSession.value?.entityId !== entityId) return;
-      void fetchLiveTranscript(entityId, false);
-    }, 90);
-  }
-);
-
-onUnmounted(() => {
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
-  }
-});
-
 function handleWorkResumeSync() {
   if (!isWorkViewActive.value) return;
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
-  void app.refreshAll(true);
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
+  // App.vue & syncEngine already trigger the coalesced workspace refresh on resume;
+  // only refresh the active session's live queue, transcript, and background activity here.
   const entityId = activeSession.value?.entityId;
   if (entityId) {
-    void fetchLiveTranscript(entityId, false);
+    void app.loadAgentQueue(entityId);
+    if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+      const reason: SessionSyncReason =
+        awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+      void fetchLiveTranscript(entityId, false, false, reason);
+    }
     void fetchBackgroundActivity(entityId);
   }
   scheduleTranscriptPoll();
@@ -5720,6 +6678,7 @@ function handleWorkResumeSync() {
 
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    lastWorkAwayAt = Date.now();
     flushCurrentDraft();
     clearTranscriptPoll();
     return;
@@ -5743,8 +6702,13 @@ function onSignOutClearCaches() {
   for (const k of Object.keys(liveInteractivePrompts)) delete liveInteractivePrompts[k];
   for (const k of Object.keys(bgActivityByAgent)) delete bgActivityByAgent[k];
   for (const k of Object.keys(loadingOlderByAgent)) delete loadingOlderByAgent[k];
+  for (const k of Object.keys(transcriptErrorByAgent)) delete transcriptErrorByAgent[k];
   for (const k of Object.keys(locallySettledIdleFp)) delete locallySettledIdleFp[k];
   for (const k of Object.keys(draftCache)) delete draftCache[k];
+  for (const k of Object.keys(activeTranscriptSyncByAgent)) delete activeTranscriptSyncByAgent[k];
+  lastFullTranscriptFetchedAtByAgent.clear();
+  lastBgSyncHiddenAtByAgent.clear();
+  resetSyncIndicatorState();
   transcriptFetchedIds.value = new Set();
   transcriptLoadingIds.value = new Set();
   transcriptStablePolls.clear();
@@ -5774,25 +6738,51 @@ onMounted(() => {
   scheduleTranscriptPoll();
 });
 
+let hasCompletedInitialActivation = false;
+
 onActivated(() => {
   isWorkViewActive.value = true;
   if (selectedKey.value && hydratedDraftKey !== selectedKey.value) {
     void loadDraftIntoComposer(selectedKey.value);
+  }
+  // On initial mount under <KeepAlive>, onActivated runs right after onMounted where immediate
+  // watchers ALREADY dispatched refreshWorkspaceTerminals, loadAgentQueue, fetchLiveTranscript,
+  // and schedulePrefetchSessionPreviews. Skip duplicate boot fetches on the first activation!
+  if (!hasCompletedInitialActivation) {
+    hasCompletedInitialActivation = true;
+    scheduleTranscriptPoll();
+    if (
+      selectedKey.value &&
+      workMode.value === 'chat' &&
+      !activeVmTerminal.value &&
+      !activeBrowserTab.value
+    ) {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+    return;
   }
   void refreshWorkspaceTerminals();
   const activeIds = sessions.value
     .map((s) => s.entityId)
     .filter((id): id is string => Boolean(id));
   if (activeIds.length > 0) {
-    void ensureProjectTmuxSessions(activeIds);
-    void prefetchSessionPreviews();
+    schedulePrefetchSessionPreviews(2000);
   }
   const entityId = activeSession.value?.entityId;
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
   if (entityId) {
     // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
     // without clearing the kept-alive transcript cache or flashing a loading state.
+    void app.loadAgentQueue(entityId);
     if (workMode.value === 'chat') {
-      void fetchLiveTranscript(entityId, false);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+        const reason: SessionSyncReason =
+          awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+        void fetchLiveTranscript(entityId, false, false, reason);
+      }
+    } else if (workMode.value === 'tmux') {
+      void ensureSingleTmuxSession(entityId);
     }
     void fetchBackgroundActivity(entityId);
   }
@@ -5808,17 +6798,23 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  lastWorkAwayAt = Date.now();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   flushCurrentDraft();
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
+  resetSyncIndicatorState();
+  if (activeTranscriptFetchAgentId) {
+    delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
   }
   isStreamTouching = false;
+  isStreamPointerDown = false;
   streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
   if (hotkeyHeld.value || recordingVoice.value) {
@@ -5836,11 +6832,18 @@ onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
   streamResizeObserver?.disconnect();
   streamResizeObserver = null;
   releaseTurnAnchorHold();
   isStreamTouching = false;
+  isStreamPointerDown = false;
   streamTouchDraggedUp = false;
+  window.removeEventListener('pointerup', clearStreamPointerDown);
+  window.removeEventListener('pointercancel', clearStreamPointerDown);
   stopRailResize();
   window.removeEventListener('keydown', onKeyDown, true);
   window.removeEventListener('keyup', onKeyUp, true);
@@ -5851,6 +6854,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-sign-out-clear-caches', onSignOutClearCaches);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
+  resetSyncIndicatorState();
   clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
@@ -6066,9 +7070,10 @@ function flushDraftSync(
       pendingCollabDraftPublish = null;
     }
     clearRemoteDraftTyping(sessionKey);
+    dirtyOfflineDraftKeys.delete(sessionKey);
     const ot = collabOtSessions.get(sessionKey);
-    const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
-    collabDraftVersions[sessionKey] = nextVer;
+    const nextVer = Math.max(collabDraftVersions.get(sessionKey) ?? 0, ot?.serverVersion ?? 0) + 1;
+    collabDraftVersions.set(sessionKey, nextVer);
     // Keep ot.serverVersion at the last server-confirmed version (never locally bump ahead of the
     // server, which would cause the next peer edit to be dropped as `version <= serverVersion`).
     ot?.handleClear(ot.serverVersion);
@@ -6117,7 +7122,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
-  getCollabOtSession(nextKey, promptText.value).syncLocalOnly(promptText.value);
+  getCollabOtSession(nextKey, '').syncLocalOnly(promptText.value);
   setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
@@ -6135,7 +7140,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
       suppressDraftWatch = true;
       promptText.value = loaded;
       suppressDraftWatch = false;
-      getCollabOtSession(nextKey, loaded).syncLocalOnly(loaded);
+      getCollabOtSession(nextKey, '').syncLocalOnly(loaded);
       void nextTick(() => autoResizeComposer());
     } else if (!Object.prototype.hasOwnProperty.call(draftCache, nextKey)) {
       draftCache[nextKey] = promptText.value;
@@ -6200,12 +7205,19 @@ watch(promptText, (val) => {
 // --- Optional WebSocket Realtime Collaboration (Google-Docs OT Prompt Drafts & Live Multi-Cursors) ---
 const activeCollabDraftRoom = ref<string | null>(null);
 const activeCollabProjectRoom = ref<string | null>(null);
-const collabDraftVersions: Record<string, number> = {};
+const collabDraftVersions = new Map<string, number>();
 const collabOtSessions = new Map<string, CollabDraftOtSession>();
+/**
+ * Tracks session keys that the user explicitly edited locally while collab was disconnected.
+ * Prevents a sleeping/waking device from resurrecting an already-cleared pre-sleep draft on
+ * reconnect while still publishing genuine offline-authored drafts when back online.
+ */
+const dirtyOfflineDraftKeys = new Set<string>();
 const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
 let collabAckFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let hubSupportsDraftAck = false;
 let lastCollabDraftSendAt = 0;
 let pendingCollabDraftPublish: {
   roomId: string;
@@ -6227,12 +7239,30 @@ const collabDraftPeers = computed(() =>
   activeCollabDraftRoom.value ? collab.getOtherPeersInRoom(activeCollabDraftRoom.value) : []
 );
 
+function isSameCollabUserActor(actor: import('@/types/protocol').CollabActor | null | undefined): boolean {
+  if (!actor) return false;
+  const self = collab.selfActor;
+  if (!self) return false;
+  if (actor.user_id === self.user_id) return true;
+  // In Personal scope, also match verified same-email actors in case one device authenticated via
+  // OIDC and another via a local profile fallback on the same personal hub.
+  if (
+    collab.scope?.kind === 'personal' &&
+    self.email?.trim() &&
+    actor.email?.trim() &&
+    self.email.trim().toLowerCase() === actor.email.trim().toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const collabComposerCursorPeers = computed(() => {
-  const selfUid = collab.selfActor?.user_id;
+  const self = collab.selfActor;
   return collabDraftPeers.value.filter(
     (p) =>
       typeof p.cursor_start === 'number' &&
-      (!selfUid || p.actor.user_id === selfUid)
+      (!self || isSameCollabUserActor(p.actor))
   );
 });
 
@@ -6245,9 +7275,15 @@ function getCollabOtSession(sessionKey: string, initialText = ''): CollabDraftOt
   let sess = collabOtSessions.get(sessionKey);
   if (!sess) {
     sess = new CollabDraftOtSession(myClientId, initialText);
+    if (hubSupportsDraftAck) {
+      sess.markServerSupportsAck(true);
+    }
     collabOtSessions.set(sessionKey, sess);
   } else {
     sess.setSelfClientId(myClientId);
+    if (hubSupportsDraftAck) {
+      sess.markServerSupportsAck(true);
+    }
   }
   return sess;
 }
@@ -6261,8 +7297,11 @@ function clearCollabAckFallbackTimer() {
 
 function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey: string) {
   clearCollabAckFallbackTimer();
+  // Once the connected hub has emitted any `draft_ack`, never run the legacy pre-OT fallback timer.
+  if (hubSupportsDraftAck) return;
   collabAckFallbackTimer = setTimeout(() => {
     collabAckFallbackTimer = null;
+    if (hubSupportsDraftAck) return;
     if (collab.connectionState !== 'connected' || activeCollabDraftRoom.value !== roomId) return;
     const ot = collabOtSessions.get(sessionKey);
     if (!ot) return;
@@ -6276,17 +7315,17 @@ function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey
         op: nextOp,
       });
     }
-  }, 380);
+  }, 1500);
 }
 
 function resetCollabDraftVersions() {
   clearCollabAckFallbackTimer();
-  for (const k of Object.keys(collabDraftVersions)) {
-    delete collabDraftVersions[k];
-  }
+  hubSupportsDraftAck = false;
+  collabDraftVersions.clear();
   for (const [key, sess] of collabOtSessions.entries()) {
     const curText =
       selectedKey.value === key ? promptText.value : (draftCache[key] ?? '');
+    sess.markServerSupportsAck(false);
     sess.resetTransportState(curText);
   }
   lastSentCursorSig = '';
@@ -6299,26 +7338,44 @@ function sendCollabDraftOpNow(payload: {
   text: string;
   op: import('@/types/protocol').CollabTextOp;
 }) {
-  if (!settings.collabEnabled || !settings.collabDraftSync) return;
-  if (collab.connectionState !== 'connected') return;
-  if (!payload.roomId || payload.sessionKey.startsWith('pending:')) return;
   const ot = collabOtSessions.get(payload.sessionKey);
+  if (!settings.collabEnabled || !settings.collabDraftSync || collab.connectionState !== 'connected') {
+    // Never leave a stranded `inFlight` op blocking future keystrokes if a transient disconnect
+    // or settings toggle intercepted a throttled publish.
+    if (ot) {
+      ot.resetTransportState(ot.localText);
+      if (ot.localText.trim()) {
+        dirtyOfflineDraftKeys.add(payload.sessionKey);
+      } else {
+        dirtyOfflineDraftKeys.delete(payload.sessionKey);
+      }
+    }
+    return;
+  }
+  if (!payload.roomId || payload.sessionKey.startsWith('pending:')) return;
   const liveOp =
     ot?.inFlight && ot.inFlight.client_op_id === payload.op.client_op_id
       ? ot.inFlight
       : payload.op;
-  const liveText = ot ? ot.localText : payload.text;
-  const nextVer = Math.max(collabDraftVersions[payload.sessionKey] ?? 0, liveOp.base_version) + 1;
-  collabDraftVersions[payload.sessionKey] = nextVer;
+  // Send the EXACT op-consistent document (`applyTextOp(syncedText, liveOp)`), never `ot.localText`
+  // which may already contain unsent `pendingOps` — otherwise a server diff fallback would bake
+  // `pendingOps` into `ack.text`, and `handleAck` would re-apply `pendingOps` a second time (doubling!).
+  const opConsistentText = ot ? applyTextOp(ot.syncedText, liveOp) : payload.text;
+  const nextVer = Math.max(collabDraftVersions.get(payload.sessionKey) ?? 0, liveOp.base_version) + 1;
+  collabDraftVersions.set(payload.sessionKey, nextVer);
   const el = selectedKey.value === payload.sessionKey ? composerEl.value : null;
-  const cursorStart = typeof el?.selectionStart === 'number' ? el.selectionStart : liveText.length;
-  const cursorEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : cursorStart;
+  const rawCursorStart =
+    typeof el?.selectionStart === 'number' ? el.selectionStart : opConsistentText.length;
+  const rawCursorEnd =
+    typeof el?.selectionEnd === 'number' ? el.selectionEnd : rawCursorStart;
+  const cursorStart = Math.max(0, Math.min(opConsistentText.length, rawCursorStart));
+  const cursorEnd = Math.max(0, Math.min(opConsistentText.length, rawCursorEnd));
   lastCollabDraftSendAt = Date.now();
   collab.publishDraftUpdate({
     roomId: payload.roomId,
     projectId: payload.projectId,
     sessionKey: payload.sessionKey,
-    text: liveText,
+    text: opConsistentText,
     cursorStart,
     cursorEnd,
     version: nextVer,
@@ -6442,13 +7499,77 @@ function persistMergedCollabDraft(sessionKey: string, text: string) {
   void durableStorage.saveDraft(`work:${sessionKey}`, text);
 }
 
+function applyComposerTextPreservingCaret(opts: {
+  sessionKey: string;
+  nextText: string;
+  prevSelStart: number | null;
+  prevSelEnd: number | null;
+  ops: ReadonlyArray<import('@/types/protocol').CollabTextOp>;
+  biasAfterInsertAtPos: boolean;
+}) {
+  const { sessionKey, nextText, prevSelStart, prevSelEnd, ops, biasAfterInsertAtPos } = opts;
+  const el = composerEl.value;
+  const wasFocused = Boolean(el && document.activeElement === el);
+  const nextSel =
+    prevSelStart !== null && prevSelEnd !== null
+      ? transformCursorRange(
+          prevSelStart,
+          prevSelEnd,
+          ops,
+          nextText.length,
+          biasAfterInsertAtPos
+        )
+      : null;
+
+  hydratedDraftKey = sessionKey;
+  suppressDraftWatch = true;
+  try {
+    promptText.value = nextText;
+    // Apply DOM value + selection SYNCHRONOUSLY in the same JS turn so fast keystrokes cannot
+    // sneak between `promptText.value = ...` and `nextTick` and get their caret yanked backward.
+    if (el && selectedKey.value === sessionKey) {
+      if (el.value !== nextText) {
+        el.value = nextText;
+      }
+      if (wasFocused && nextSel) {
+        el.setSelectionRange(nextSel.start, nextSel.end);
+      }
+    }
+  } finally {
+    suppressDraftWatch = false;
+  }
+
+  void nextTick(() => {
+    autoResizeComposer();
+    const curEl = composerEl.value;
+    // Only re-apply selection if the user hasn't already typed newer text since this update.
+    if (
+      curEl &&
+      selectedKey.value === sessionKey &&
+      curEl.value === nextText &&
+      wasFocused &&
+      nextSel &&
+      document.activeElement === curEl &&
+      (curEl.selectionStart !== nextSel.start || curEl.selectionEnd !== nextSel.end)
+    ) {
+      curEl.setSelectionRange(nextSel.start, nextSel.end);
+    }
+  });
+}
+
 function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraftAck) {
   const sessionKey = ack.session_key;
   if (!sessionKey) return;
+  if (!hubSupportsDraftAck) {
+    hubSupportsDraftAck = true;
+    for (const sess of collabOtSessions.values()) {
+      sess.markServerSupportsAck(true);
+    }
+  }
   clearCollabAckFallbackTimer();
   const ot = collabOtSessions.get(sessionKey);
   if (!ot) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ack.version);
+    collabDraftVersions.set(sessionKey, Math.max(collabDraftVersions.get(sessionKey) ?? 0, ack.version));
     return;
   }
   const isSelected = selectedKey.value === sessionKey;
@@ -6456,42 +7577,36 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   const prevSelStart = typeof el?.selectionStart === 'number' ? el.selectionStart : null;
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
-  const { nextOpToSend, reconciledText } = ot.handleAck(ack);
-  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+  const { nextOpToSend, reconciledText, reconciledOps } = ot.handleAck(ack);
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
 
   if (reconciledText !== null) {
     persistMergedCollabDraft(sessionKey, reconciledText);
     if (isSelected && !isRecalling.value && promptText.value !== reconciledText) {
-      hydratedDraftKey = sessionKey;
-      suppressDraftWatch = true;
-      promptText.value = reconciledText;
-      suppressDraftWatch = false;
-      void nextTick(() => {
-        autoResizeComposer();
-        const curEl = composerEl.value;
-        if (
-          curEl &&
-          selectedKey.value === sessionKey &&
-          prevSelStart !== null &&
-          prevSelEnd !== null &&
-          document.activeElement === curEl
-        ) {
-          const clampedStart = Math.min(prevSelStart, reconciledText.length);
-          const clampedEnd = Math.min(prevSelEnd, reconciledText.length);
-          curEl.setSelectionRange(clampedStart, clampedEnd);
-        }
+      applyComposerTextPreservingCaret({
+        sessionKey,
+        nextText: reconciledText,
+        prevSelStart,
+        prevSelEnd,
+        ops: reconciledOps,
+        biasAfterInsertAtPos: true,
       });
     }
   }
 
   if (nextOpToSend && activeCollabDraftRoom.value === ack.room_id) {
-    dispatchCollabDraftOp({
-      roomId: ack.room_id,
-      projectId: ack.project_id,
-      sessionKey,
-      text: ot.localText,
-      op: nextOpToSend,
-    });
+    // Jupiter OT already enforces at-most-one op in flight; flush the coalesced next batch
+    // immediately on ack without adding an extra 25ms defer timer.
+    dispatchCollabDraftOp(
+      {
+        roomId: ack.room_id,
+        projectId: ack.project_id,
+        sessionKey,
+        text: applyTextOp(ot.syncedText, nextOpToSend),
+        op: nextOpToSend,
+      },
+      true
+    );
   }
 }
 
@@ -6502,7 +7617,10 @@ function applyIncomingCollabDraft(
   const sessionKey = incoming.session_key;
   if (!sessionKey) return;
   if (incoming.updated_by.client_id === collab.effectiveClientId) {
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
+    collabDraftVersions.set(
+      sessionKey,
+      Math.max(collabDraftVersions.get(sessionKey) ?? 0, incoming.version)
+    );
     const existingOt = collabOtSessions.get(sessionKey);
     if (existingOt && opts?.fromSnapshot) {
       existingOt.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
@@ -6510,9 +7628,7 @@ function applyIncomingCollabDraft(
     return;
   }
 
-  const selfUserId = collab.selfActor?.user_id;
-  const isSameUser = Boolean(selfUserId && incoming.updated_by.user_id === selfUserId);
-  if (!isSameUser) {
+  if (!isSameCollabUserActor(incoming.updated_by)) {
     // Org teammate draft: never modify local composer (shown as teammate preview chip).
     return;
   }
@@ -6531,7 +7647,8 @@ function applyIncomingCollabDraft(
       return;
     }
     const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+    collabDraftVersions.set(sessionKey, ot.serverVersion);
+    dirtyOfflineDraftKeys.delete(sessionKey);
     if (!hydrated.changed) return;
     persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
     if (!hydrated.nextLocalText.trim()) {
@@ -6540,8 +7657,11 @@ function applyIncomingCollabDraft(
     if (isSelected && !isRecalling.value) {
       hydratedDraftKey = sessionKey;
       suppressDraftWatch = true;
-      promptText.value = hydrated.nextLocalText;
-      suppressDraftWatch = false;
+      try {
+        promptText.value = hydrated.nextLocalText;
+      } finally {
+        suppressDraftWatch = false;
+      }
       void nextTick(() => autoResizeComposer());
     }
     return;
@@ -6553,7 +7673,8 @@ function applyIncomingCollabDraft(
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const merged = ot.handleRemoteBroadcast(incoming);
-  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+  collabDraftVersions.set(sessionKey, ot.serverVersion);
+  dirtyOfflineDraftKeys.delete(sessionKey);
 
   // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
   if (merged.remoteCursorStart !== null) {
@@ -6574,29 +7695,13 @@ function applyIncomingCollabDraft(
   if (merged.changed) {
     persistMergedCollabDraft(sessionKey, merged.nextLocalText);
     if (isSelected && !isRecalling.value) {
-      hydratedDraftKey = sessionKey;
-      suppressDraftWatch = true;
-      promptText.value = merged.nextLocalText;
-      suppressDraftWatch = false;
-      void nextTick(() => {
-        autoResizeComposer();
-        const curEl = composerEl.value;
-        if (
-          curEl &&
-          selectedKey.value === sessionKey &&
-          prevSelStart !== null &&
-          prevSelEnd !== null &&
-          document.activeElement === curEl
-        ) {
-          const nextSel = transformCursorRange(
-            prevSelStart,
-            prevSelEnd,
-            merged.remoteOpsAppliedToLocal,
-            merged.nextLocalText.length,
-            false
-          );
-          curEl.setSelectionRange(nextSel.start, nextSel.end);
-        }
+      applyComposerTextPreservingCaret({
+        sessionKey,
+        nextText: merged.nextLocalText,
+        prevSelStart,
+        prevSelEnd,
+        ops: merged.remoteOpsAppliedToLocal,
+        biasAfterInsertAtPos: false,
       });
       collabMirrorSourceLabel.value = formatCollaboratorLabel(
         incoming.updated_by,
@@ -6622,7 +7727,7 @@ function applyIncomingCollabDraftClear(payload: {
   const sessionKey = payload.sessionKey;
   if (!sessionKey) return;
   const res = reconcileIncomingDraftClear({
-    localVersion: collabDraftVersions[sessionKey] ?? 0,
+    localVersion: collabDraftVersions.get(sessionKey) ?? 0,
     incomingVersion: payload.version,
     clearedByUserId: payload.clearedBy.user_id,
     clearedByClientId: payload.clearedBy.client_id,
@@ -6630,8 +7735,9 @@ function applyIncomingCollabDraftClear(payload: {
     selfClientId: collab.effectiveClientId,
   });
   if (res.action === 'clear_local') {
-    collabDraftVersions[sessionKey] = res.version;
+    collabDraftVersions.set(sessionKey, res.version);
     collabOtSessions.get(sessionKey)?.handleClear(res.version);
+    dirtyOfflineDraftKeys.delete(sessionKey);
     draftCache[sessionKey] = '';
     setDraftPreview(sessionKey, '');
     clearRemoteDraftTyping(sessionKey);
@@ -6681,19 +7787,34 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       return;
     }
     const localVal = promptText.value;
-    const selfUid = collab.selfActor?.user_id;
     const hubHasOwnUserDraft = drafts.some(
-      (d) => d.text.trim().length > 0 && (!selfUid || d.updated_by.user_id === selfUid)
+      (d) => d.text.trim().length > 0 && (!collab.selfActor || isSameCollabUserActor(d.updated_by))
     );
-    if (localVal.trim() && !hubHasOwnUserDraft) {
+    if (!hubHasOwnUserDraft) {
+      // Authoritative snapshot says the hub has no active draft for this user (e.g. room was
+      // evicted, hub restarted, or another device cleared/sent it). Reset stale version tracking.
+      // Only auto-publish local text if it was genuinely edited offline on this visible window —
+      // never resurrect a stale pre-sleep draft from a sleeping/waking laptop!
+      collabDraftVersions.set(sessionKey, 0);
       const ot = getCollabOtSession(sessionKey, '');
-      ot.resetTransportState('');
-      const { opToSend } = ot.applyLocalEdit(localVal);
-      if (opToSend) {
-        dispatchCollabDraftOp(
-          { roomId, projectId: pid, sessionKey, text: localVal, op: opToSend },
-          true
-        );
+      const shouldPublish = shouldAutoPublishLocalDraftOnSnapshot({
+        localText: localVal,
+        hubHasOwnUserDraft,
+        hasUnsyncedOfflineEdit: dirtyOfflineDraftKeys.has(sessionKey),
+        isDocumentHidden: typeof document !== 'undefined' && document.hidden === true,
+      });
+      if (shouldPublish) {
+        dirtyOfflineDraftKeys.delete(sessionKey);
+        ot.resetTransportState('');
+        const { opToSend } = ot.applyLocalEdit(localVal);
+        if (opToSend) {
+          dispatchCollabDraftOp(
+            { roomId, projectId: pid, sessionKey, text: localVal, op: opToSend },
+            true
+          );
+        }
+      } else {
+        ot.resetTransportState(localVal);
       }
     }
     if (composerEl.value && document.activeElement === composerEl.value) {
@@ -6715,8 +7836,14 @@ function scheduleCollabDraftPublish(sessionKey: string, val: string) {
   const ot = getCollabOtSession(sessionKey, '');
   if (collab.connectionState !== 'connected') {
     ot.syncLocalOnly(val);
+    if (val.trim()) {
+      dirtyOfflineDraftKeys.add(sessionKey);
+    } else {
+      dirtyOfflineDraftKeys.delete(sessionKey);
+    }
     return;
   }
+  dirtyOfflineDraftKeys.delete(sessionKey);
   const pid = activeProject.value?.id ?? 'global';
   const { opToSend, appliedLocalOps } = ot.applyLocalEdit(val);
   if (appliedLocalOps.length > 0) {
@@ -6828,7 +7955,8 @@ const offlineBannerText = computed(() => {
     const sec = app.reconnectInSec;
     const base =
       sec && sec > 0 ? `Reconnecting to daemon in ${sec}s…` : 'Reconnecting to daemon…';
-    return app.syncError ? `${base} (${app.syncError})` : base;
+    const cleanErr = formatSubwaySyncError(app.syncError);
+    return cleanErr ? `${base} (${cleanErr})` : base;
   }
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
@@ -6957,11 +8085,17 @@ function approvalIsMultiSelect(item: { preview: unknown }): boolean {
   return isMultiSelectQuestion(approvalPreviewObj(item));
 }
 
+let lastRenderedQuestionApprovalId: string | null = null;
 watch(
   () => activeSessionInteractiveApproval.value?.id ?? null,
-  () => {
-    qaSelectedOptions.value = [];
-    qaFreeAnswer.value = '';
+  (nextId) => {
+    // Only reset draft selections/text when switching to a DIFFERENT question ID; never wipe
+    // in-progress answers if an identical question ever re-renders after a transient sync gap.
+    if (nextId && nextId !== lastRenderedQuestionApprovalId) {
+      qaSelectedOptions.value = [];
+      qaFreeAnswer.value = '';
+      lastRenderedQuestionApprovalId = nextId;
+    }
   }
 );
 
@@ -6973,11 +8107,10 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
   if (dismissedInteractivePromptKey.value === key) return null;
-  // Keep displaying a freshly-sighted live prompt even if a background `refreshAll` briefly
-  // flashes stale `working` status; `updateLiveInteractivePrompt` clears it immediately on
-  // `agent.approval_responded` / `agent.interactive_prompt_cleared` or after hysteresis.
-  const recentlySighted = Date.now() - (interactivePromptSeenAt.get(aid) ?? 0) < 6000;
-  if (s.status && s.status !== 'needs_input' && !recentlySighted) return null;
+  // Once sighted, keep the prompt docked steadily (like queued prompts) even while other
+  // actions/subagents emit `working`/`waiting_on_subagents` status updates; it clears cleanly
+  // on `agent.approval_responded`, `agent.interactive_prompt_cleared`, `agent.prompted`, or
+  // consecutive non-prefetch transcript confirmations.
   return p;
 });
 
@@ -7295,7 +8428,7 @@ const activeBgActivity = computed<AgentBackgroundActivity>(() => {
 
 async function fetchBackgroundActivity(agentId?: string, manual = false) {
   const aid = agentId ?? activeSession.value?.entityId;
-  if (!aid || isClientOffline() || (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+  if (!aid || isClientOffline() || app.hasNoDaemonBackend) {
     return;
   }
   if (manual) {
@@ -7305,7 +8438,7 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
     const resp = await workAuthorizedFetch(`/api/v1/agents/${encodeURIComponent(aid)}/background`);
     if (!resp.ok) return;
     const data = (await resp.json()) as Partial<AgentBackgroundActivity>;
-    bgActivityByAgent[aid] = {
+    const nextBg: AgentBackgroundActivity = {
       agent_id: aid,
       shells: Array.isArray(data.shells) ? data.shells : [],
       subagents: Array.isArray(data.subagents) ? data.subagents : [],
@@ -7314,6 +8447,18 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
           ? data.active_count
           : (data.shells?.length ?? 0) + (data.subagents?.length ?? 0),
     };
+    const prevBg = bgActivityByAgent[aid];
+    const bgUnchanged =
+      prevBg &&
+      prevBg.active_count === nextBg.active_count &&
+      prevBg.shells.length === nextBg.shells.length &&
+      prevBg.subagents.length === nextBg.subagents.length &&
+      (nextBg.shells.length === 0 && nextBg.subagents.length === 0
+        ? true
+        : JSON.stringify(prevBg) === JSON.stringify(nextBg));
+    if (!bgUnchanged) {
+      bgActivityByAgent[aid] = nextBg;
+    }
   } catch {
     // ignore background poll errors
   } finally {
@@ -7333,14 +8478,20 @@ const verifiedWaitingBgAt = new Map<string, string>();
 watch(
   () =>
     app.agents
-      .filter((a) => mapEntityStatusToClawtree(a.status) === 'waiting_on_subagents')
-      .map((a) => `${a.entity_id}:${a.updated_at}`)
+      .filter(
+        (a) =>
+          mapEntityStatusToClawtree(a.status) === 'waiting_on_subagents' ||
+          (bgActivityByAgent[a.entity_id]?.active_count ?? 0) > 0
+      )
+      .map((a) => `${a.entity_id}:${a.status}:${a.updated_at}`)
       .join(','),
   () => {
     if (!isWorkViewActive.value) return;
     for (const a of app.agents) {
-      if (mapEntityStatusToClawtree(a.status) !== 'waiting_on_subagents') continue;
-      const stamp = String(a.updated_at ?? '');
+      const mapped = mapEntityStatusToClawtree(a.status);
+      const hasCachedBg = (bgActivityByAgent[a.entity_id]?.active_count ?? 0) > 0;
+      if (mapped !== 'waiting_on_subagents' && !hasCachedBg) continue;
+      const stamp = `${a.status}:${String(a.updated_at ?? '')}`;
       if (verifiedWaitingBgAt.get(a.entity_id) === stamp) continue;
       verifiedWaitingBgAt.set(a.entity_id, stamp);
       void fetchBackgroundActivity(a.entity_id);
@@ -7363,7 +8514,9 @@ function isKnownChildSession(subagentId: string): boolean {
 function openSubagentSession(subagentId: string) {
   const target = app.agents.find((a) => a.entity_id === subagentId);
   if (!target) {
-    workMode.value = 'tmux';
+    if (activeSessionTransport.value !== 'acp') {
+      workMode.value = 'tmux';
+    }
     return;
   }
   if (target.project_id && target.project_id !== app.activeProject?.id) {
@@ -7375,11 +8528,12 @@ function openSubagentSession(subagentId: string) {
 
 // Keep background-activity badge fresh on initial load, when switching sessions, or when status changes
 watch(
-  () => [activeSession.value?.entityId, activeSession.value?.status] as const,
+  [() => activeSession.value?.entityId, () => activeSession.value?.status],
   ([entityId, status], prev) => {
     if (!isWorkViewActive.value || !entityId) return;
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
+    if (prev !== undefined && entityId === prevId && status === prevStatus) return;
     if (
       entityId !== prevId ||
       status === 'working' ||
@@ -7942,7 +9096,18 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
-    const stranded = isOutboxEntryStranded(entry, settings.serverUrl);
+    const stranded = isOutboxEntryStranded(entry, settings.serverUrl, app.managedInfras);
+    // Single-home invariant: non-stranded failed `prompt_agent` outbox entries surface with
+    // Retry/Dismiss exclusively in the chat feed (`feedItems`), never duplicated in the Queue Tray.
+    if (
+      entry.status === 'failed' &&
+      !stranded &&
+      entry.command.action.type === 'prompt_agent' &&
+      entityId &&
+      entry.command.action.agent_id === entityId
+    ) {
+      continue;
+    }
     if (
       !shouldShowOutboxEntryInQueueTray({
         status: entry.status,
@@ -7952,6 +9117,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
         isSyncing,
         nowMs,
         isStranded: stranded,
+        hasLocalPendingBubble: false,
       })
     ) {
       continue;
@@ -8011,6 +9177,12 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      // If a Stop/Esc interrupt is still in flight for this session, wait for it before firing
+      // Send Now so the lagging POST /interrupt cannot overtake and cancel the newly sent item.
+      const pendingInterrupt = inFlightInterruptByAgent.get(entityId);
+      if (pendingInterrupt) {
+        await pendingInterrupt;
+      }
       const previousQueue = [...(app.agentQueues[entityId] ?? [])];
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
@@ -8018,7 +9190,8 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
         // so the message never appears in both Queued (N) and the chat stream simultaneously.
         app.setAgentQueue(
           entityId,
-          previousQueue.filter((q) => q.id !== item.id)
+          previousQueue.filter((q) => q.id !== item.id),
+          { replaceOptimistic: true }
         );
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
@@ -8029,6 +9202,8 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           createdAt: new Date().toISOString(),
           sentAt: Date.now(),
           afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+          baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
+          commandId: item.command_id,
         });
         scrollChatToBottom(true);
 
@@ -8044,13 +9219,56 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           if (matchingQueuedOutbox) {
             await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
           }
-          await app.promptAgent(entityId, {
+          const promptRes = await app.promptAgent(entityId, {
             prompt: item.prompt,
             source: 'workspace',
             metadata: { immediate: 'true' },
           });
+          const cmdId = promptRes?.command?.command_id;
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried && cmdId) {
+            carried.commandId = cmdId;
+          }
+          if (cmdId) {
+            void app.waitForCommandAck(cmdId).then((ack) => {
+              if (ack?.ok) {
+                app.recordAckedCommandId(cmdId);
+                const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+                if (lp) lp.accepted = true;
+              }
+              const outcome = interpretPromptAck<QueuedPromptItem>(ack);
+              if (outcome.rejected) {
+                const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+                if (lp) lp.failedError = outcome.error || 'Prompt rejected by daemon';
+              } else if (ack?.ok && !outcome.queued && isLocalSlashCommand(item.prompt)) {
+                if (localPendingPrompts[entityId]) {
+                  localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+                    (lp) => lp.id !== localId
+                  );
+                }
+              }
+              void fetchLiveTranscript(entityId, false);
+            });
+          }
         } else {
-          await app.sendQueuedPromptNow(entityId, item.id);
+          const res = await app.sendQueuedPromptNow(entityId, item.id);
+          const resolvedCmdId =
+            (res as { command_id?: string } | null | undefined)?.command_id ||
+            item.command_id ||
+            item.id;
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried) {
+            carried.commandId = resolvedCmdId;
+            carried.accepted = true;
+          }
+          if (resolvedCmdId) {
+            app.recordAckedCommandId(resolvedCmdId);
+          }
+          if (isLocalSlashCommand(item.prompt) && localPendingPrompts[entityId]) {
+            localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+              (lp) => lp.id !== localId
+            );
+          }
         }
         void fetchLiveTranscript(entityId, false);
         setTimeout(() => {
@@ -8128,7 +9346,8 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         entityId,
         (app.agentQueues[entityId] ?? []).map((q) =>
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
-        )
+        ),
+        { replaceOptimistic: true }
       );
       cancelEditQueuedPrompt();
       return;
@@ -8193,7 +9412,8 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
-        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
+        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id),
+        { replaceOptimistic: true }
       );
     } else {
       await app.deleteQueuedPrompt(entityId, item.id);
@@ -8348,6 +9568,16 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
   return findQueueItemForText(text, activeQueuedPrompts.value);
 }
 
+function onFeedEditQueued(text: string) {
+  const q = findMatchingServerQueueItem(text);
+  if (q) startEditQueuedPrompt(q);
+}
+
+function onFeedRevokeQueued(text: string) {
+  const q = findMatchingServerQueueItem(text);
+  if (q) void removeQueuedPrompt(q);
+}
+
 async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnPrompt[]) {
   for (let i = 0; i < prompts.length; i++) {
     const item = prompts[i];
@@ -8392,22 +9622,37 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         createdAt: item.createdAt,
         sentAt: Date.now(),
         afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+        baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
       });
       scrollChatToBottom(true);
     }
 
     try {
+      void ensureSingleTmuxSession(entityId);
       const promptRes = await app.promptAgent(entityId, {
         prompt: text,
         source: 'workspace',
         metadata: item.immediate ? { immediate: 'true' } : undefined,
       });
+      const cmdId = promptRes?.command?.command_id;
+      if (localId && cmdId) {
+        const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+        if (carried) {
+          carried.commandId = cmdId;
+        }
+      }
       // The outbox resolves before the round trip, so the server's actual answer has to be waited
       // for. Read off the ack rather than the entry: `OutboxEntry` has no `result`, and the cast
       // that used to pretend otherwise meant this branch never ran.
-      const outcome = interpretPromptAck<QueuedPromptItem>(
-        await app.waitForCommandAck(promptRes.command.command_id)
-      );
+      const ack = await app.waitForCommandAck(promptRes.command.command_id);
+      if (ack?.ok) {
+        app.recordAckedCommandId(promptRes.command.command_id);
+        if (localId) {
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried) carried.accepted = true;
+        }
+      }
+      const outcome = interpretPromptAck<QueuedPromptItem>(ack);
       if (outcome.queued) {
         if (localId && localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
@@ -8415,7 +9660,13 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
           );
         }
         if (outcome.items) {
-          app.setAgentQueue(entityId, outcome.items);
+          app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+        }
+      } else if (ack?.ok && isLocalSlashCommand(text)) {
+        if (localId && localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+            (lp) => lp.id !== localId
+          );
         }
       }
     } catch (err) {
@@ -8504,16 +9755,21 @@ async function sendPrompt(immediate = false) {
 
   let text = rawText;
   if (imagesToUpload.length > 0 && s.entityId) {
-    uploadingImages.value = true;
+    const targetEntityId = s.entityId;
+    const needsWait = imagesToUpload.some(
+      (img) =>
+        img.status !== 'uploaded' ||
+        !img.uploadedPath ||
+        img.uploadedForAgentId !== targetEntityId
+    );
+    if (needsWait) {
+      uploadingImages.value = true;
+    }
     try {
-      const uploaded = await Promise.all(
-        imagesToUpload.map((img) =>
-          app.uploadAgentAttachment(s.entityId!, {
-            filename: img.name,
-            mime_type: img.mimeType,
-            data_base64: img.dataUrl,
-          })
-        )
+      const uploaded = await resolveAttachmentsForSend(
+        imagesToUpload,
+        targetEntityId,
+        (img, entityId) => startAttachmentUpload(img, entityId)
       );
       const attachLines = uploaded.map((u) => `[Attached image: ${u.path}]`).join('\n');
       text = text ? `${text}\n\n${attachLines}` : attachLines;
@@ -8529,6 +9785,10 @@ async function sendPrompt(immediate = false) {
     }
   }
 
+  for (const img of imagesToUpload) {
+    stopAttachmentProgressTimer(img.id);
+  }
+
   suppressDraftWatch = true;
   promptText.value = '';
   suppressDraftWatch = false;
@@ -8538,6 +9798,12 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    // If an interrupt for this session is still in flight, wait for it to finish before firing
+    // POST /prompt so the interrupt cannot overtake and cancel the brand-new message.
+    const pendingInterrupt = inFlightInterruptByAgent.get(targetId);
+    if (pendingInterrupt) {
+      await pendingInterrupt;
+    }
     delete locallySettledIdleFp[targetId];
     suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
@@ -8563,10 +9829,14 @@ async function sendPrompt(immediate = false) {
     if (isClientDisconnected) {
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
     } else if (willQueue) {
+      void ensureSingleTmuxSession(targetId);
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
       const normText = normalizePromptText(text);
       const nowMs = Date.now();
+      const optQueueId = `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const sendAfterServerTs = newestDeliveredUserTimestamp(displayMessages.value);
+      const sendBaselineServerTs = newestTranscriptMessageTimestamp(displayMessages.value);
       const alreadyQueuedRecently = currentQueue.some(
         (q) =>
           normalizePromptText(q.prompt) === normText &&
@@ -8576,7 +9846,7 @@ async function sendPrompt(immediate = false) {
         app.setAgentQueue(targetId, [
           ...currentQueue,
           {
-            id: `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+            id: optQueueId,
             agent_id: targetId,
             prompt: text,
             source: 'workspace',
@@ -8585,7 +9855,87 @@ async function sendPrompt(immediate = false) {
           },
         ]);
       }
-      await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+      const promptRes = await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+      const cmdId = promptRes?.command?.command_id;
+      if (cmdId && !alreadyQueuedRecently) {
+        const curQ = app.agentQueues[targetId] ?? [];
+        if (curQ.some((q) => q.id === optQueueId)) {
+          app.setAgentQueue(
+            targetId,
+            curQ.map((q) => (q.id === optQueueId ? { ...q, command_id: cmdId } : q)),
+            { replaceOptimistic: true }
+          );
+        }
+      }
+      if (cmdId) {
+        void app.waitForCommandAck(cmdId).then((ack) => {
+          if (ack?.ok) {
+            app.recordAckedCommandId(cmdId);
+          }
+          const outcome = interpretPromptAck<QueuedPromptItem>(ack);
+          if (outcome.rejected) {
+            app.setAgentQueue(
+              targetId,
+              (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+              { replaceOptimistic: true }
+            );
+            if (!localPendingPrompts[targetId]) localPendingPrompts[targetId] = [];
+            localPendingPrompts[targetId].push({
+              id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              text,
+              createdAt: new Date(nowMs).toISOString(),
+              sentAt: nowMs,
+              afterServerTs: sendAfterServerTs,
+              baselineServerTs: sendBaselineServerTs,
+              commandId: cmdId,
+              failedError: outcome.error || 'Prompt rejected by daemon',
+            });
+            app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
+          } else if (outcome.queued) {
+            if (outcome.items) {
+              app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+            }
+          } else if (outcome.unknown) {
+            // The VM/daemon did not ack within the wait window (e.g. overloaded VM or subway drop).
+            // Hand off from the temporary `opt-q-*` placeholder to the durable outbox entry so the
+            // Queue Tray shows honest `verifying`/`offline` status with working Retry/Discard controls.
+            if (app.outbox.some((e) => e.command.command_id === cmdId)) {
+              app.setAgentQueue(
+                targetId,
+                (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+                { replaceOptimistic: true }
+              );
+            }
+          } else if (ack?.ok && !outcome.unknown) {
+            // Race: agent went idle right before dispatch so server delivered immediately (`queued: false`).
+            // Promote from the optimistic Queue Tray into `localPendingPrompts` so the prompt stays
+            // visible until the transcript poll reflects it.
+            app.setAgentQueue(
+              targetId,
+              outcome.items ?? (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+              { serverSeq: ack?.event_seq ?? undefined, replaceOptimistic: true }
+            );
+            if (!isLocalSlashCommand(text)) {
+              const existingLocal = localPendingPrompts[targetId] ?? [];
+              if (!existingLocal.some((lp) => lp.commandId === cmdId)) {
+                if (!localPendingPrompts[targetId]) localPendingPrompts[targetId] = [];
+                localPendingPrompts[targetId].push({
+                  id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  text,
+                  createdAt: new Date(nowMs).toISOString(),
+                  sentAt: nowMs,
+                  afterServerTs: sendAfterServerTs,
+                  baselineServerTs: sendBaselineServerTs,
+                  commandId: cmdId,
+                  accepted: true,
+                });
+                scrollChatToBottom(true);
+              }
+            }
+          }
+          void fetchLiveTranscript(targetId, false);
+        });
+      }
       // Let `/api/v1/sync` ack + SSE `agent.queue_updated` update the queue cleanly instead of
       // racing an immediate `GET /transcript` before the command has even reached the server.
       setTimeout(() => {
@@ -8604,9 +9954,11 @@ async function sendPrompt(immediate = false) {
         createdAt: new Date().toISOString(),
         sentAt: Date.now(),
         afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+        baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
       });
       scrollChatToBottom(true);
 
+      void ensureSingleTmuxSession(targetId);
       const promptRes = await app.promptAgent(targetId, {
         prompt: text,
         source: 'workspace',
@@ -8614,9 +9966,7 @@ async function sendPrompt(immediate = false) {
       });
       // If the daemon queued this prompt (e.g., turn started right before send arrived),
       // drop the optimistic chat bubble immediately so it only lives in Queued (N).
-      // Remember which command carried this prompt. Once the daemon acks it, `SyncEngine` drops
-      // the entry from the outbox, and that absence is what tells us the prompt was accepted —
-      // so a slow transcript echo can no longer be mistaken for a message that never arrived.
+      // Remember which command carried this prompt so explicit ack tracking confirms acceptance.
       const carried = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
       if (carried) {
         carried.commandId = promptRes?.command?.command_id;
@@ -8625,6 +9975,13 @@ async function sendPrompt(immediate = false) {
       // immediately once the command is durably queued and dispatched (the optimistic bubble
       // continues showing its "sending" badge until the ack settles).
       void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
+        if (ack?.ok) {
+          app.recordAckedCommandId(promptRes.command.command_id);
+          const item = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
+          if (item) {
+            item.accepted = true;
+          }
+        }
         const outcome = interpretPromptAck<QueuedPromptItem>(ack);
         if (outcome.rejected) {
           const item = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
@@ -8640,7 +9997,15 @@ async function sendPrompt(immediate = false) {
             );
           }
           if (outcome.items) {
-            app.setAgentQueue(targetId, outcome.items);
+            app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+          }
+        } else if (ack?.ok && isLocalSlashCommand(text)) {
+          // Local slash commands (`/goal`, `/compact`, `/clear`, `/model`, `/status`, `/help`)
+          // execute immediately on server ack and do not produce a user echo in the transcript.
+          if (localPendingPrompts[targetId]) {
+            localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
+              (lp) => lp.id !== localId
+            );
           }
         }
         if (isGoalCmd) {
@@ -8665,7 +10030,8 @@ async function sendPrompt(immediate = false) {
 async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   const entityId = activeSession.value?.entityId;
   if (!entityId) return;
-  const cmdId = item.pendingCommandId;
+  const { baseId, outboxCommandId } = normalizePendingBubbleId(item.id);
+  const cmdId = item.pendingCommandId || outboxCommandId || undefined;
   const failedOutbox = cmdId
     ? app.outbox.find((e) => e.command.command_id === cmdId && e.status === 'failed')
     : null;
@@ -8673,7 +10039,7 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   // Clear the previous failed/unconfirmed local bubble before resending so it never duplicates.
   if (localPendingPrompts[entityId]) {
     localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
-      (lp) => lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
+      (lp) => lp.id !== baseId && lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
     );
   }
 
@@ -8692,9 +10058,11 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
     createdAt: new Date().toISOString(),
     sentAt: Date.now(),
     afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+    baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
   });
   scrollChatToBottom(true);
 
+  void ensureSingleTmuxSession(entityId);
   const promptRes = await app.promptAgent(entityId, {
     prompt: item.text,
     source: 'workspace',
@@ -8704,6 +10072,11 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
     carried.commandId = promptRes?.command?.command_id;
   }
   void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
+    if (ack?.ok) {
+      app.recordAckedCommandId(promptRes.command.command_id);
+      const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+      if (lp) lp.accepted = true;
+    }
     const outcome = interpretPromptAck<QueuedPromptItem>(ack);
     if (outcome.rejected) {
       const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
@@ -8714,7 +10087,13 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
       localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
         (lp) => lp.id !== localId
       );
-      if (outcome.items) app.setAgentQueue(entityId, outcome.items);
+      if (outcome.items) {
+        app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+      }
+    } else if (ack?.ok && isLocalSlashCommand(item.text) && localPendingPrompts[entityId]) {
+      localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+        (lp) => lp.id !== localId
+      );
     }
     void fetchLiveTranscript(entityId, false);
   });
@@ -8722,16 +10101,17 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
 
 async function handleDismissPendingBubble(item: CorrelatedTurnItem) {
   const entityId = activeSession.value?.entityId;
-  const cmdId = item.pendingCommandId;
+  const { baseId, outboxCommandId } = normalizePendingBubbleId(item.id);
+  const cmdId = item.pendingCommandId || outboxCommandId || undefined;
   if (entityId && localPendingPrompts[entityId]) {
     localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
-      (lp) => lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
+      (lp) => lp.id !== baseId && lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
     );
   }
   if (cmdId) {
     const outboxEntry = app.outbox.find((e) => e.command.command_id === cmdId);
-    if (outboxEntry?.status === 'failed') {
-      await app.dismissFailedCommand(cmdId);
+    if (outboxEntry) {
+      await app.discardOutboxCommand(cmdId);
     }
   }
 }
@@ -8901,14 +10281,6 @@ onUnmounted(() => {
   }
 });
 
-function statusDotClass(st: ClawtreeStatus, completed = false) {
-  if (st === 'needs_input') return 'sdot--amber sdot--pulse';
-  if (st === 'working') return 'sdot--blue sdot--working';
-  if (st === 'waiting_on_subagents') return 'sdot--violet sdot--pulse';
-  if (completed) return 'sdot--emerald sdot--completed';
-  return 'sdot--idle';
-}
-
 function statusLabel(st: ClawtreeStatus, completed = false) {
   if (st === 'needs_input') return 'Needs input';
   if (st === 'working') return 'Working';
@@ -8997,53 +10369,17 @@ function formatEventLine(ev: { event_type: string; payload: unknown }) {
 }
 
 
-const CLAUDE_MODEL_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-  { value: 'claude-opus-4-6', label: 'Opus 4.6' },
-  { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
-  { value: 'sonnet', label: 'Sonnet (latest)' },
-  { value: 'opus', label: 'Opus (latest)' },
-  { value: 'haiku', label: 'Haiku (latest)' },
-];
-
-const CLAUDE_EFFORT_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'max', label: 'Max' },
-];
-
-const AGY_MODEL_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
-  { value: 'gemini-4-argon', label: 'Gemini 4 Argon' },
-  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
-  { value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
-  { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
-  { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
-  { value: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B' },
-];
-
-const AGY_EFFORT_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'XHigh' },
-  { value: 'max', label: 'Max' },
-];
-
 const SPAWN_MODEL_PREFS_KEY = 'ae_spawn_model_prefs_v1';
 function loadSpawnModelPrefs(): {
   claude_model: string;
+  claude_custom_model: string;
   claude_effort: string;
   agy_model: string;
+  agy_custom_model: string;
   agy_effort: string;
+  codex_model: string;
+  codex_custom_model: string;
+  codex_effort: string;
 } {
   try {
     const raw = localStorage.getItem(SPAWN_MODEL_PREFS_KEY);
@@ -9051,15 +10387,30 @@ function loadSpawnModelPrefs(): {
       const p = JSON.parse(raw) as Record<string, string>;
       return {
         claude_model: p.claude_model ?? '',
+        claude_custom_model: p.claude_custom_model ?? '',
         claude_effort: p.claude_effort ?? '',
         agy_model: p.agy_model ?? '',
+        agy_custom_model: p.agy_custom_model ?? '',
         agy_effort: p.agy_effort ?? '',
+        codex_model: p.codex_model ?? '',
+        codex_custom_model: p.codex_custom_model ?? '',
+        codex_effort: p.codex_effort ?? '',
       };
     }
   } catch {
     // ignore
   }
-  return { claude_model: '', claude_effort: '', agy_model: '', agy_effort: '' };
+  return {
+    claude_model: '',
+    claude_custom_model: '',
+    claude_effort: '',
+    agy_model: '',
+    agy_custom_model: '',
+    agy_effort: '',
+    codex_model: '',
+    codex_custom_model: '',
+    codex_effort: '',
+  };
 }
 
 const initialModelPrefs = loadSpawnModelPrefs();
@@ -9106,9 +10457,14 @@ const spawnForm = reactive({
   execution_target: 'native' as SessionExecutionTarget,
   execution_distro: '',
   claude_model: initialModelPrefs.claude_model,
+  claude_custom_model: initialModelPrefs.claude_custom_model,
   claude_effort: initialModelPrefs.claude_effort,
   agy_model: initialModelPrefs.agy_model,
+  agy_custom_model: initialModelPrefs.agy_custom_model,
   agy_effort: initialModelPrefs.agy_effort,
+  codex_model: initialModelPrefs.codex_model,
+  codex_custom_model: initialModelPrefs.codex_custom_model,
+  codex_effort: initialModelPrefs.codex_effort,
 });
 
 const selectedSecurityProfile = computed(() => securityProfile(spawnForm.security_profile));
@@ -9133,21 +10489,31 @@ watch(selectedSpawnRuntime, (rt) => {
 });
 
 watch(
-  () => [
-    spawnForm.claude_model,
-    spawnForm.claude_effort,
-    spawnForm.agy_model,
-    spawnForm.agy_effort,
+  [
+    () => spawnForm.claude_model,
+    () => spawnForm.claude_custom_model,
+    () => spawnForm.claude_effort,
+    () => spawnForm.agy_model,
+    () => spawnForm.agy_custom_model,
+    () => spawnForm.agy_effort,
+    () => spawnForm.codex_model,
+    () => spawnForm.codex_custom_model,
+    () => spawnForm.codex_effort,
   ],
-  ([cm, ce, am, ae]) => {
+  ([cm, ccm, ce, am, acm, ae, xm, xcm, xe]) => {
     try {
       localStorage.setItem(
         SPAWN_MODEL_PREFS_KEY,
         JSON.stringify({
           claude_model: cm,
+          claude_custom_model: ccm,
           claude_effort: ce,
           agy_model: am,
+          agy_custom_model: acm,
           agy_effort: ae,
+          codex_model: xm,
+          codex_custom_model: xcm,
+          codex_effort: xe,
         })
       );
     } catch {
@@ -9156,29 +10522,59 @@ watch(
   }
 );
 
-function resolveAgyModelArg(baseModel: string, effort: string): string | null {
-  const m = baseModel.trim();
-  if (!m) return null;
-  // Orchestrator / already-qualified model IDs are passed directly
-  if (
-    m.startsWith('gemini-pro-orchestrator') ||
-    m.endsWith('-low') ||
-    m.endsWith('-medium') ||
-    m.endsWith('-high') ||
-    m.endsWith('-xhigh')
-  ) {
-    return m;
-  }
-  const hasXhigh = m === 'gemini-4-neon' || m === 'gemini-4-hydrogen';
-  const eff = effort.trim().toLowerCase();
-  if (eff === 'low' || eff === 'medium' || eff === 'high') {
-    return `${m}-${eff}`;
-  }
-  if (eff === 'xhigh' || eff === 'max') {
-    return `${m}-${hasXhigh ? 'xhigh' : 'high'}`;
-  }
-  return `${m}-medium`;
-}
+const spawnModelRuntimeKey = computed<ModelRuntimeKey | null>(() =>
+  normalizeModelRuntimeKey(selectedSpawnRuntime.value)
+);
+
+const spawnModelOptions = computed(() =>
+  spawnModelRuntimeKey.value ? getModelOptionsForRuntime(spawnModelRuntimeKey.value) : []
+);
+
+const spawnEffortOptions = computed(() =>
+  spawnModelRuntimeKey.value ? getEffortOptionsForRuntime(spawnModelRuntimeKey.value) : []
+);
+
+const activeSpawnModelChoice = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_model;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_model;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_model;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_model = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_model = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_model = v;
+  },
+});
+
+const activeSpawnCustomModel = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_custom_model;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_custom_model;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_custom_model;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_custom_model = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_custom_model = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_custom_model = v;
+  },
+});
+
+const activeSpawnEffortChoice = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_effort;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_effort;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_effort;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_effort = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_effort = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_effort = v;
+  },
+});
 
 interface SpawnTargetOption {
   key: string;
@@ -9351,6 +10747,8 @@ interface SessionVmFolder {
   name: string;
   kind: 'vm' | 'local';
   isOffline?: boolean;
+  isUpdating?: boolean;
+  updateNote?: string | null;
   sessions: UnifiedSession[];
   terminals: VmTerminalSession[];
 }
@@ -9362,8 +10760,12 @@ const LOCAL_SESSION_HOST_IDS = new Set([
   'windows-host',
 ]);
 
-// Unified Workspace VM Terminals (live SSH / local shells shown directly inside VM folders & focus stage)
-const wsTerminals = ref<VmTerminalSession[]>([]);
+// Unified Workspace VM Terminals (live SSH / local / federated peer shells synced via app.vmTerminals + SSE)
+const nativeWsTerminals = ref<VmTerminalSession[]>([]);
+const wsTerminals = computed<VmTerminalSession[]>(() => [
+  ...app.vmTerminals,
+  ...nativeWsTerminals.value,
+]);
 const spawningWsTerminalHostId = ref<string | null>(null);
 
 const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
@@ -9372,14 +10774,13 @@ const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
   return wsTerminals.value.filter((t) => !t.project_id || t.project_id === pid);
 });
 
-const activeVmTerminal = computed<VmTerminalSession | null>(() => {
-  if (!selectedTerminalId.value) return null;
-  return (
-    activeProjectWsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    wsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    null
-  );
-});
+const activeVmTerminal = computed<VmTerminalSession | null>(() =>
+  resolveActiveProjectTerminal(
+    selectedTerminalId.value,
+    activeProjectWsTerminals.value,
+    activeProject.value?.id ?? null
+  )
+);
 
 function toWsNativeTerminal(s: NativeSshSessionInfo): VmTerminalSession {
   return {
@@ -9402,28 +10803,38 @@ async function refreshWorkspaceTerminals() {
   const nativeSessions = isTauriRuntime()
     ? (await sshNativeList().catch(() => [])).map(toWsNativeTerminal)
     : [];
+  nativeWsTerminals.value = nativeSessions;
   if (app.syncState === 'offline' || app.isCloudSyncMode) {
-    wsTerminals.value = nativeSessions;
     return;
   }
   try {
     const pid = activeProject.value?.id ?? null;
-    const [termList, vmList] = await Promise.all([
+    const [, vmList] = await Promise.all([
       app.listVmTerminals(null).catch(() => []),
       pid && !pid.startsWith('offline_') ? app.listProjectVms(pid).catch(() => []) : Promise.resolve([]),
     ]);
-    wsTerminals.value = [...termList, ...nativeSessions];
     if (vmList.length > 0 && activeProject.value?.id === pid) {
       spawnProjectVms.value = vmList;
     }
   } catch {
-    wsTerminals.value = nativeSessions;
+    // keep latest synced terminals
   }
 }
 
+const healthyInfraSignature = computed(() =>
+  app.managedInfras
+    .map((m) => `${m.id}:${m.health}:${Boolean(app.updatingInfras[m.id]) ? 'u' : 'r'}`)
+    .sort()
+    .join('|')
+);
+
 watch(
-  () => [activeProject.value?.id, app.syncState] as const,
-  () => {
+  [() => activeProject.value?.id, () => app.syncState, healthyInfraSignature],
+  ([newPid], oldVal) => {
+    const oldPid = oldVal?.[0];
+    if (oldPid !== undefined && newPid !== oldPid) {
+      selectedTerminalId.value = null;
+    }
     void refreshWorkspaceTerminals();
   },
   { immediate: true }
@@ -9469,11 +10880,13 @@ async function openWorkspaceTerminalForHostId(hostId: string, preferredName?: st
       label,
       ssh_target: vmTarget?.ssh_target ?? null,
     });
-    wsTerminals.value = [...wsTerminals.value, created];
     selectedBrowserTabId.value = null;
     selectedTerminalId.value = created.id;
     // Ensure folder is expanded
-    const folderId = sessionVmFolders.value.find((f) => f.hostId === hostId)?.id;
+    const resolvedFolderHostId = created.host_id || hostId;
+    const folderId = sessionVmFolders.value.find(
+      (f) => f.hostId === resolvedFolderHostId || f.hostId === hostId
+    )?.id;
     if (folderId && collapsedSessionFolders.value.has(folderId)) {
       toggleSessionFolder(folderId);
     }
@@ -9496,13 +10909,17 @@ async function closeWorkspaceVmTerminal(id: string) {
   try {
     if (id.startsWith('native-ssh-')) {
       await sshNativeClose(id);
+      nativeWsTerminals.value = nativeWsTerminals.value.filter((t) => t.id !== id);
     } else {
       await app.closeVmTerminal(id);
     }
   } catch {
-    // ignore if already gone
+    if (id.startsWith('native-ssh-')) {
+      nativeWsTerminals.value = nativeWsTerminals.value.filter((t) => t.id !== id);
+    } else {
+      app.removeVmTerminalLocal(id);
+    }
   }
-  wsTerminals.value = wsTerminals.value.filter((t) => t.id !== id);
   if (selectedTerminalId.value === id) {
     const remaining = activeProjectWsTerminals.value;
     selectedTerminalId.value = remaining.length > 0 ? remaining[remaining.length - 1].id : null;
@@ -9510,7 +10927,16 @@ async function closeWorkspaceVmTerminal(id: string) {
 }
 
 function handleWorkspaceTerminalStatus(id: string, status: 'running' | 'exited') {
-  wsTerminals.value = wsTerminals.value.map((t) => (t.id === id ? { ...t, status } : t));
+  if (id.startsWith('native-ssh-')) {
+    nativeWsTerminals.value = nativeWsTerminals.value.map((t) =>
+      t.id === id ? { ...t, status } : t
+    );
+    return;
+  }
+  const existing = app.vmTerminals.find((t) => t.id === id);
+  if (existing && existing.status !== status) {
+    app.upsertVmTerminalLocal({ ...existing, status });
+  }
 }
 
 // Built-in Desktop Browser Preview Tabs (core.browser MCP extension + manual preview)
@@ -10059,13 +11485,10 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     }
   }
 
-  // 3. Group all active project VM SSH terminals into their matching VM folder
+  // 3. Group all active project VM & peer terminals into their matching machine folder
+  const localMachineInfraId = app.localInfra?.machine_infra_id ?? null;
   for (const term of activeProjectWsTerminals.value) {
-    const isLocalTerm =
-      LOCAL_SESSION_HOST_IDS.has(term.host_id) ||
-      term.transport === 'local_shell' ||
-      term.transport === 'windows_host' ||
-      term.transport === 'wsl_distro';
+    const isLocalTerm = isNativeDaemonTerminal(term, localMachineInfraId);
     if (isLocalTerm) {
       const nativeFolder = ensureNativeDaemonFolder();
       nativeFolder.terminals.push(term);
@@ -10085,6 +11508,45 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
           );
       }
       folder.terminals.push(term);
+    }
+  }
+
+  // 4. Resolve live machine-updating signals (both remote peers via auth-guarded telemetry/SSE
+  //    and the local connected daemon) so Work's sessions list shows "Machine is updating"
+  //    instead of silently dimming the machine as offline during an update/restart.
+  const localSelfUpd = app.isLocalDaemonUpdating
+    ? resolveSelfRowUpdateState({
+        jobState: app.localDaemonUpdateState?.state,
+        jobMessage: app.localDaemonUpdateState?.message,
+        desktopUpdateInFlight: app.desktopUpdateInFlight,
+      })
+    : { updating: false, label: '', note: null };
+
+  for (const folder of folders) {
+    const inf = app.managedInfras.find((m) => m.id === folder.hostId) ?? null;
+    const isNativeDaemonFolder =
+      folder.kind === 'local' ||
+      folder.hostId === 'local-workspace' ||
+      Boolean(inf && app.isInfraReachableLocally(inf)) ||
+      Boolean(connectedRemoteInfra && connectedRemoteInfra.id === folder.hostId);
+
+    const remoteUpd = inf
+      ? resolveInfraRowUpdateState({
+          updatingEntry: app.updatingInfras[inf.id] ?? null,
+          metadataUpdateState: inf.metadata?.update_state ?? null,
+          metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+          metadataUpdateMessage: inf.metadata?.update_message ?? null,
+        })
+      : { updating: false, label: '', note: null };
+
+    if (remoteUpd.updating) {
+      folder.isUpdating = true;
+      folder.updateNote = remoteUpd.note;
+      folder.isOffline = false;
+    } else if (isNativeDaemonFolder && localSelfUpd.updating) {
+      folder.isUpdating = true;
+      folder.updateNote = localSelfUpd.note;
+      folder.isOffline = false;
     }
   }
 
@@ -10844,8 +12306,6 @@ const spawnOptionsSummary = computed(() => {
     parts.push('own worktree');
   }
   if (spawnSeedShortLabel.value) parts.push(spawnSeedShortLabel.value);
-  const effort = spawnForm.claude_effort || spawnForm.agy_effort;
-  if (effort) parts.push(effort);
   if (spawnForm.initial_prompt.trim()) parts.push('prompt');
   if (settings.useAcpMode) parts.push('acp');
   return parts.join(' · ');
@@ -11157,18 +12617,31 @@ async function spawnWithRuntime(
         activeProjectRemoteRepoUrl.value ||
         null;
 
-  const chosenModel =
+  const resolvedModelChoice =
     rt === 'claude'
-      ? spawnForm.claude_model.trim() || null
+      ? resolveModelAndEffortForSubmission(
+          'claude',
+          spawnForm.claude_model,
+          spawnForm.claude_custom_model,
+          spawnForm.claude_effort
+        )
       : rt === 'agy'
-        ? resolveAgyModelArg(spawnForm.agy_model, spawnForm.agy_effort)
-        : null;
-  const chosenEffort =
-    rt === 'claude'
-      ? spawnForm.claude_effort.trim() || null
-      : rt === 'agy'
-        ? spawnForm.agy_effort.trim() || null
-        : null;
+        ? resolveModelAndEffortForSubmission(
+            'agy',
+            spawnForm.agy_model,
+            spawnForm.agy_custom_model,
+            spawnForm.agy_effort
+          )
+        : rt === 'codex'
+          ? resolveModelAndEffortForSubmission(
+              'codex',
+              spawnForm.codex_model,
+              spawnForm.codex_custom_model,
+              spawnForm.codex_effort
+            )
+          : { model: null, effort: null };
+  const chosenModel = resolvedModelChoice.model;
+  const chosenEffort = resolvedModelChoice.effort;
 
   // An override applies to this spawn only and never reaches `spawnForm`, whose
   // `security_profile` is watched and persisted — see `quickSpawn`.
@@ -11256,7 +12729,7 @@ async function spawnWithRuntime(
   };
 
   const canSpawnDirectly =
-    !settings.simulatedOffline && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl));
+    !settings.simulatedOffline && !app.hasNoDaemonBackend;
 
   if (!canSpawnDirectly) {
     try {
@@ -11354,7 +12827,6 @@ async function submitProject() {
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
     showProjectModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -11362,60 +12834,11 @@ async function submitProject() {
   }
 }
 
-// Active Project Git Status & Quick Actions (Fetch / Pull / Push / Hook up Git)
-const projectGitStatus = ref<GitStatusResponse | null>(null);
+// Active Project Git Quick Actions (Hook up Git modal)
 const gitBusyAction = ref<'status' | 'fetch' | 'pull' | 'push' | 'init' | null>(null);
 const showHookGitModal = ref(false);
 const hookGitForm = ref<ProjectGitFormState>(createDefaultGitFormState('clone'));
 const hookGitError = ref<string | null>(null);
-
-async function refreshProjectGitStatus() {
-  const pid = activeProject.value?.id;
-  if (!pid || pid.startsWith('offline_') || app.syncState === 'offline') {
-    projectGitStatus.value = null;
-    return;
-  }
-  try {
-    projectGitStatus.value = await app.projectGitStatus(pid);
-  } catch {
-    projectGitStatus.value = null;
-  }
-}
-
-watch(
-  () => [activeProject.value?.id, activeProject.value?.workspace_seed],
-  () => {
-    if (!isWorkViewActive.value) return;
-    void refreshProjectGitStatus();
-  },
-  { immediate: true }
-);
-
-async function runProjectGitAction(action: 'fetch' | 'pull' | 'push') {
-  const pid = activeProject.value?.id;
-  if (!pid || gitBusyAction.value) return;
-  gitBusyAction.value = action;
-  try {
-    if (action === 'fetch') await app.projectGitFetch(pid);
-    else if (action === 'pull') await app.projectGitPull(pid);
-    else await app.projectGitPush(pid);
-    await refreshProjectGitStatus();
-  } catch (err) {
-    app.addToast(
-      'danger',
-      `Git ${action} failed`,
-      err instanceof Error ? err.message : String(err)
-    );
-  } finally {
-    gitBusyAction.value = null;
-  }
-}
-
-function openHookGitModal() {
-  hookGitForm.value = createDefaultGitFormState('clone');
-  hookGitError.value = null;
-  showHookGitModal.value = true;
-}
 
 async function submitHookGit() {
   const pid = activeProject.value?.id;
@@ -11426,7 +12849,6 @@ async function submitHookGit() {
   try {
     await app.projectGitInit(pid, setup);
     showHookGitModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     hookGitError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -11762,15 +13184,33 @@ async function quickApproveSessionReview(approvalId: string) {
                 type="button"
                 class="rail-mini-btn"
                 title="New session in this project"
+                aria-label="New session in this project"
                 @click="openSpawnModal()"
               >
                 +
+              </button>
+              <button
+                type="button"
+                class="rail-mini-btn stage-mobile-only"
+                title="Close sessions drawer"
+                aria-label="Close sessions drawer"
+                @click="railOpen = false"
+              >
+                <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                  <path d="M3 3l6 6M9 3 3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
               </button>
             </div>
           </div>
 
           <div v-if="sessionVmFolders.length === 0" class="rail-muted">
-            {{ isWorkspaceHydrating ? 'Loading sessions…' : 'No sessions yet' }}
+            <div v-if="app.isLocalDaemonUpdating" class="ws-vm-folder__updating-row" role="status" aria-live="polite">
+              <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+              <span class="ws-vm-folder__updating-text">Machine is updating</span>
+            </div>
+            <template v-else>
+              {{ isWorkspaceHydrating ? 'Loading sessions…' : 'No sessions yet' }}
+            </template>
           </div>
 
           <div v-else class="ws-vm-tree" role="tree" aria-label="Project Sessions by VM">
@@ -11784,8 +13224,17 @@ async function quickApproveSessionReview(approvalId: string) {
               <!-- VM Folder Header Row (expanded by default; hover shows + session & >_ terminal) -->
               <div
                 class="ws-vm-folder__row"
-                :class="{ 'ws-vm-folder__row--offline': folder.isOffline }"
-                :title="folder.isOffline ? `${folder.name} (offline)` : folder.name"
+                :class="{
+                  'ws-vm-folder__row--offline': folder.isOffline && !folder.isUpdating,
+                  'ws-vm-folder__row--updating': folder.isUpdating,
+                }"
+                :title="
+                  folder.isUpdating
+                    ? `${folder.name} — Machine is updating${folder.updateNote ? ` (${folder.updateNote})` : ''}`
+                    : folder.isOffline
+                      ? `${folder.name} (offline)`
+                      : folder.name
+                "
                 @click="toggleSessionFolder(folder.id)"
                 @contextmenu.prevent="openVmFolderContextMenu($event, folder)"
               >
@@ -11821,7 +13270,16 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="ws-vm-folder__name">{{ folder.name }}</span>
 
                 <span
-                  v-if="folder.sessions.length + folder.terminals.length > 0"
+                  v-if="folder.isUpdating"
+                  class="ws-vm-folder__updating-pill mono"
+                  :title="folder.updateNote || 'Machine is updating'"
+                >
+                  <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+                  <span>Updating</span>
+                </span>
+
+                <span
+                  v-else-if="folder.sessions.length + folder.terminals.length > 0"
                   class="ws-vm-folder__count mono"
                 >
                   {{ folder.sessions.length + folder.terminals.length }}
@@ -11855,12 +13313,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 </div>
               </div>
 
-              <!-- Agentic sessions & SSH terminals inside this VM folder (empty if empty) -->
+              <!-- Agentic sessions & SSH terminals inside this VM folder (also shown while updating) -->
               <div
-                v-if="isSessionFolderExpanded(folder.id) && (folder.sessions.length > 0 || folder.terminals.length > 0)"
+                v-if="isSessionFolderExpanded(folder.id) && (folder.isUpdating || folder.sessions.length > 0 || folder.terminals.length > 0)"
                 class="ws-vm-folder__children session-list"
                 role="group"
               >
+                <div
+                  v-if="folder.isUpdating"
+                  class="ws-vm-folder__updating-row"
+                  role="status"
+                  aria-live="polite"
+                  :title="folder.updateNote || 'Machine is updating'"
+                >
+                  <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+                  <span class="ws-vm-folder__updating-text">Machine is updating</span>
+                </div>
                 <button
                   v-for="s in folder.sessions"
                   :key="s.key"
@@ -11993,6 +13461,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <span
                       v-else-if="rowView(s.key).activityLabel"
                       class="session-row__preview-text session-row__preview-text--activity"
+                      :class="{ 'session-row__preview-text--activity-pale': rowView(s.key).palerThinking }"
                       :title="rowView(s.key).activityLabel!"
                     >
                       {{ rowView(s.key).activityLabel }}
@@ -12246,7 +13715,7 @@ async function quickApproveSessionReview(approvalId: string) {
               @pointercancel="onSessionHeaderPointerUp"
               @contextmenu.prevent="openSessionContextMenu($event, activeSession)"
             >
-              <span class="sdot" :class="statusDotClass(activeSession.status, isCompleted(activeSession))" />
+              <span class="sdot" :class="activeSessionDotClass" />
               <span class="stage-title">{{ activeSession.label }}</span>
               <svg
                 viewBox="0 0 12 12"
@@ -12262,10 +13731,45 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-rt mono">{{ activeSession.runtime }}</span>
             <span
               class="stage-status"
-              :class="isCompleted(activeSession) ? 'state-text--completed' : `state-text--${activeSession.status}`"
+              :class="activeSessionStateClass"
             >
               {{ statusLabel(activeSession.status, isCompleted(activeSession)) }}
             </span>
+            <Transition name="stage-sync-fade">
+              <span
+                v-if="sessionSyncIndicator.visible"
+                class="stage-sync-pill mono"
+                :class="`stage-sync-pill--${sessionSyncIndicator.tone}`"
+                role="status"
+                aria-live="polite"
+                :title="sessionSyncIndicator.tooltip"
+              >
+                <svg
+                  class="stage-sync-pill__spinner"
+                  viewBox="0 0 14 14"
+                  width="11"
+                  height="11"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="7"
+                    cy="7"
+                    r="5"
+                    stroke="currentColor"
+                    stroke-opacity="0.24"
+                    stroke-width="1.5"
+                  />
+                  <path
+                    d="M7 2a5 5 0 0 1 5 5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <span>{{ sessionSyncIndicator.label }}</span>
+              </span>
+            </Transition>
             <button
               v-if="activeSessionNotification"
               type="button"
@@ -12333,8 +13837,8 @@ async function quickApproveSessionReview(approvalId: string) {
               }"
               :title="
                 settings.voiceMode === 'hold'
-                  ? `Hold to speak into tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
-                  : `Toggle voice to tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  ? `Hold to speak into terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  : `Toggle voice to terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
               "
               @pointerdown="onMicPointerDown"
               @pointerup="onMicPointerUp"
@@ -12358,22 +13862,24 @@ async function quickApproveSessionReview(approvalId: string) {
 
           <!-- Live Background Shells & Subagents Pill (visible immediately when active) -->
           <button
-            v-if="activeSession?.entityId && activeBgActivity.active_count > 0"
+            v-if="activeSession?.entityId && activeBgSplit.activeCount > 0"
             type="button"
             class="stage-bg-pill"
             :class="{ 'stage-bg-pill--open': showBgPanel }"
-            title="Show active background shells, tasks & subagents"
+            :title="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks & subagents`"
+            :aria-label="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks and subagents`"
             @click="toggleBgPanel"
           >
             <span class="stage-bg-pill__dot" aria-hidden="true" />
-            <span class="mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__full mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__compact mono">{{ backgroundPillCompactLabel(activeBgSplit) }}</span>
           </button>
 
           <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
           <div
             v-if="activeSession?.entityId && activeSessionTransport === 'acp'"
             class="stage-acp-pill mono"
-            title="Running over native Agent Client Protocol (JSON-RPC streaming, no tmux)"
+            title="Running over native Agent Client Protocol (JSON-RPC streaming, no terminal wrapper)"
           >
             <span class="stage-acp-pill__dot" aria-hidden="true" />
             <span>ACP</span>
@@ -12388,7 +13894,7 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'chat' }"
-              title="Clean message view of this tmux session"
+              title="Clean message view of this terminal session"
               @click="workMode = 'chat'"
             >
               Chat
@@ -12397,25 +13903,25 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'tmux' }"
-              title="Live interactive tmux terminal (same session)"
+              title="Live interactive terminal (same session)"
               @click="workMode = 'tmux'"
             >
-              Tmux
+              Terminal
             </button>
           </div>
 
-          <!-- Mobile: compact single-word Chat / Tmux mode swap button (hidden for ACP sessions) -->
+          <!-- Mobile: compact single-word Chat / Terminal mode swap button (hidden for ACP sessions) -->
           <button
             v-if="activeSession?.entityId && activeSessionTransport !== 'acp'"
             type="button"
             class="stage-mode-swap-btn stage-mobile-only"
             :class="{ 'stage-mode-swap-btn--tmux': workMode === 'tmux' }"
-            :title="workMode === 'chat' ? 'Switch to Tmux terminal' : 'Switch to Chat view'"
-            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Tmux' : 'Tmux mode — tap to switch to Chat'"
+            :title="workMode === 'chat' ? 'Switch to Terminal view' : 'Switch to Chat view'"
+            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Terminal' : 'Terminal mode — tap to switch to Chat'"
             @click="workMode = workMode === 'chat' ? 'tmux' : 'chat'"
           >
             <span class="stage-mode-swap-dot" />
-            <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
+            <span>{{ workMode === 'chat' ? 'Chat' : 'Terminal' }}</span>
           </button>
 
           <!-- Active session worktree badge -->
@@ -12434,11 +13940,11 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-worktree-pill__branch">{{ activeSessionWorktreeInfo.branch }}</span>
           </span>
 
-          <!-- Compact MCPs quick-manage button for active session -->
+          <!-- Compact MCPs quick-manage button for active session (Desktop; Mobile accesses via overflow menu) -->
           <button
             v-if="activeSession?.entityId"
             type="button"
-            class="stage-mcp-btn"
+            class="stage-mcp-btn stage-desktop-only"
             :class="{ 'stage-mcp-btn--active': activeSessionMcpCount > 0 }"
             title="Manage external MCP servers for this session"
             @click="showSessionMcpsModal = true"
@@ -12550,8 +14056,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 :aria-checked="activeSessionTransport === 'acp'"
                 :title="
                   activeSessionTransport === 'acp'
-                    ? 'ACP Mode active: click to hand off this conversation to tmux'
-                    : 'Tmux Mode active: click to hand off this conversation to native ACP'
+                    ? 'ACP Mode active: click to hand off this conversation to Terminal mode'
+                    : 'Terminal Mode active: click to hand off this conversation to native ACP'
                 "
                 @click="toggleActiveSessionTransport"
               >
@@ -12564,6 +14070,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="stage-more-badge mono">
                   {{ activeSessionTransport === 'acp' ? 'ON' : 'OFF' }}
                 </span>
+              </button>
+
+              <button
+                v-if="activeSession?.entityId && activeSessionModelRuntime"
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                title="Choose model version & reasoning effort for this session"
+                @click="openModelModal(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <rect x="3" y="3" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M6 6.5h4M6 9.5h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+                <span class="stage-more-item__label">Model</span>
+                <span class="stage-more-badge mono">{{ activeSessionModelBadge }}</span>
               </button>
 
               <button
@@ -12659,6 +14181,19 @@ async function quickApproveSessionReview(approvalId: string) {
               </button>
 
               <button
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                @click="openCapsulesModal({ tab: 'capsules' }); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M2.5 5.2 8 2.4l5.5 2.8v5.6L8 13.6 2.5 10.8V5.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                  <path d="M2.5 5.2 8 8l5.5-2.8M8 8v5.6" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">Capsules &amp; Subagent Pool</span>
+              </button>
+
+              <button
                 v-if="activeProject && !isAndroidMobile"
                 type="button"
                 class="stage-more-item stage-desktop-only"
@@ -12692,9 +14227,14 @@ async function quickApproveSessionReview(approvalId: string) {
           <button
             type="button"
             class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn stage-mobile-only"
+            title="New session"
+            aria-label="New session"
             @click="openSpawnModal()"
           >
-            + Session
+            <svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span class="stage-session-btn__label">Session</span>
           </button>
         </div>
       </div>
@@ -12809,7 +14349,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-btn ae-btn--ghost ae-btn--sm"
               @click="workMode = 'tmux'"
             >
-              Open in Tmux
+              Open Terminal
             </button>
             <button
               type="button"
@@ -12838,7 +14378,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="bg-item__meta mono">
                   {{ sh.pid > 0 ? `pid ${sh.pid} · ${sh.status || 'running'}` : (sh.status || 'running') }}
                 </span>
-                <div class="bg-item__btns">
+                <div v-if="activeSessionTransport !== 'acp'" class="bg-item__btns">
                   <button
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--xs"
@@ -12851,13 +14391,13 @@ async function quickApproveSessionReview(approvalId: string) {
                     class="ae-btn ae-btn--ghost ae-btn--xs"
                     @click="workMode = 'tmux'"
                   >
-                    Tmux
+                    Terminal
                   </button>
                 </div>
               </div>
               <pre v-if="sh.output_preview" class="bg-item__preview mono">{{ sh.output_preview }}</pre>
               <form
-                v-if="bgInputTargetId === sh.id"
+                v-if="activeSessionTransport !== 'acp' && bgInputTargetId === sh.id"
                 class="bg-input-row"
                 @submit.prevent="sendBgShellInput"
               >
@@ -12865,7 +14405,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   v-model="bgInputText"
                   type="text"
                   class="ae-input mono bg-input-field"
-                  placeholder="Send keys to tmux…"
+                  placeholder="Send keys to terminal…"
                 />
                 <button
                   type="submit"
@@ -12885,7 +14425,7 @@ async function quickApproveSessionReview(approvalId: string) {
             <div class="bg-panel__subhead mono">SUBAGENTS</div>
             <div v-for="sa in activeBgSplit.activeSubagents" :key="sa.id" class="bg-item">
               <div class="bg-item__row">
-                <span class="sdot sdot--violet sdot--pulse" />
+                <span class="sdot sdot--working-pale" />
                 <span class="bg-item__name">{{ sa.name }}</span>
                 <span v-if="sa.kind" class="bg-item__tag mono">{{ sa.kind }}</span>
                 <span class="bg-item__meta mono">{{ sa.status || 'active' }}</span>
@@ -12898,12 +14438,12 @@ async function quickApproveSessionReview(approvalId: string) {
                   Open
                 </button>
                 <button
-                  v-else
+                  v-else-if="activeSessionTransport !== 'acp'"
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--xs"
                   @click="workMode = 'tmux'"
                 >
-                  Tmux
+                  Terminal
                 </button>
               </div>
               <div v-if="sa.summary" class="bg-item__summary">{{ sa.summary }}</div>
@@ -13107,7 +14647,7 @@ async function quickApproveSessionReview(approvalId: string) {
         <div
           ref="streamEl"
           class="stage-stream"
-          @scroll="onStreamScroll"
+          @scroll.passive="onStreamScroll"
           @wheel.passive="onStreamWheel"
           @pointerdown.passive="onStreamPointerDown"
           @touchstart.passive="onStreamTouchStart"
@@ -13177,6 +14717,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </div>
               <div
+                v-else-if="isSessionTranscriptError"
+                class="welcome-error-note"
+                role="alert"
+              >
+                <div class="welcome-error-note__text">
+                  {{ activeTranscriptError }}
+                </div>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--sm welcome-error-note__retry"
+                  @click="retryActiveTranscript"
+                >
+                  Retry
+                </button>
+              </div>
+              <div
                 v-else-if="isSessionTranscriptOffline || activeTranscriptPagination.offline"
                 class="welcome-offline-note"
               >
@@ -13203,8 +14759,12 @@ async function quickApproveSessionReview(approvalId: string) {
                     activeTranscriptPagination.loading
                       ? 'Loading older messages…'
                       : activeTranscriptPagination.offline
-                        ? `Reconnect to load ${activeTranscriptPagination.remainingCount} earlier messages`
-                        : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                        ? activeTranscriptPagination.remainingCount > 0
+                          ? `Reconnect to load ${activeTranscriptPagination.remainingCount} earlier messages`
+                          : 'Reconnect to load earlier messages'
+                        : activeTranscriptPagination.remainingCount > 0
+                          ? `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                          : 'Load older messages'
                   }}
                 </span>
               </button>
@@ -13217,8 +14777,8 @@ async function quickApproveSessionReview(approvalId: string) {
               :attachment-base-url="attachmentBaseUrl"
               :can-manage-queued="findMatchingServerQueueItem"
               @turn-contextmenu="openFeedTurnContextMenu"
-              @edit-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) startEditQueuedPrompt(q); }"
-              @revoke-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) removeQueuedPrompt(q); }"
+              @edit-queued="onFeedEditQueued"
+              @revoke-queued="onFeedRevokeQueued"
               @resend-pending="handleResendPendingBubble"
               @dismiss-pending="handleDismissPendingBubble"
             />
@@ -13226,13 +14786,13 @@ async function quickApproveSessionReview(approvalId: string) {
             <div
               v-if="isSessionRunning"
               class="t3-working-row"
-              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork }"
+              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork || isActiveSessionPalerThinking }"
             >
               <span
                 class="sdot"
                 :class="
-                  isSessionAwaitingBackgroundWork
-                    ? 'sdot--violet sdot--pulse'
+                  isSessionAwaitingBackgroundWork || isActiveSessionPalerThinking
+                    ? 'sdot--working-pale'
                     : 'sdot--blue sdot--working'
                 "
               />
@@ -13266,7 +14826,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 :title="`Show background shells & subagents (${activeSessionBackgroundBadge})`"
                 @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
               >
-                <span class="sdot sdot--violet sdot--pulse" />
+                <span class="sdot sdot--working-pale" />
                 <span>{{ activeSessionBackgroundBadge }}</span>
               </button>
               <button
@@ -13277,7 +14837,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 title="Interrupt current turn (Esc)"
                 @click="interruptActiveSession()"
               >
-                {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+                <span class="t3-interrupt-link__full">{{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}</span>
+                <span class="t3-interrupt-link__short">{{ interrupting ? 'Stopping…' : 'Stop' }}</span>
               </button>
               <button
                 v-else-if="activeSession.entityId"
@@ -13637,7 +15198,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -13702,7 +15263,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -13719,7 +15280,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   queueTrayHint({
                     pending: activeSession.pending,
                     offline: showOfflineBanner,
-                    infraOffline: !!activeSessionOfflineInfra,
+                    infraOffline:
+                      !!activeSessionOfflineInfra ||
+                      activeQueuedPrompts.some((q) => Boolean(q.waiting_for_infra)),
                     status: activeSession.status,
                   })
                 }}
@@ -13836,7 +15399,9 @@ async function quickApproveSessionReview(approvalId: string) {
                       :title="
                         qItem.outboxStatus === 'failed'
                           ? 'Retry sending queued prompt'
-                          : 'Interrupt current turn & send immediately'
+                          : activeSessionTransport === 'acp'
+                            ? 'Push into active turn without interrupting'
+                            : 'Interrupt current turn & send immediately'
                       "
                       @click="quickSendQueuedPrompt(qItem)"
                     >
@@ -13849,13 +15414,11 @@ async function quickApproveSessionReview(approvalId: string) {
                         <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                       </svg>
                       <span>
-                        {{
-                          sendingQueueIds.has(qItem.id)
-                            ? 'Sending…'
-                            : qItem.outboxStatus === 'failed'
-                              ? 'Retry'
-                              : 'Send now (Ctrl+Enter sends the newest)'
-                        }}
+                        <template v-if="sendingQueueIds.has(qItem.id)">Sending…</template>
+                        <template v-else-if="qItem.outboxStatus === 'failed'">Retry</template>
+                        <template v-else>
+                          Send now<span class="t3-queue-send-hint"> (Ctrl+Enter sends the newest)</span>
+                        </template>
                       </span>
                     </button>
                     <button
@@ -13925,13 +15488,56 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
             <!-- Pasted / Attached Image Thumbnails -->
             <div v-if="pastedImages.length > 0" class="t3-attach-strip">
-              <div v-for="img in pastedImages" :key="img.id" class="t3-attach-thumb">
+              <div
+                v-for="img in pastedImages"
+                :key="img.id"
+                class="t3-attach-thumb"
+                :class="{
+                  't3-attach-thumb--uploading': img.status === 'uploading',
+                  't3-attach-thumb--error': img.status === 'error',
+                }"
+              >
                 <img
                   :src="img.dataUrl"
                   :alt="img.name"
                   class="t3-attach-thumb__img"
                   @click="lightboxImageUrl = img.dataUrl"
                 />
+                <div
+                  v-if="img.status === 'uploading'"
+                  class="t3-attach-thumb__overlay"
+                  role="progressbar"
+                  :aria-valuenow="Math.round(img.progress)"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-label="Uploading screenshot"
+                  title="Uploading to session host (you can still send)"
+                >
+                  <svg class="t3-attach-ring" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+                    <circle class="t3-attach-ring__track" cx="16" cy="16" r="12" />
+                    <circle
+                      class="t3-attach-ring__fill"
+                      cx="16"
+                      cy="16"
+                      r="12"
+                      :stroke-dasharray="computeProgressRingMetrics(img.progress, 12).circumference"
+                      :stroke-dashoffset="computeProgressRingMetrics(img.progress, 12).dashoffset"
+                    />
+                  </svg>
+                </div>
+                <button
+                  v-else-if="img.status === 'error'"
+                  type="button"
+                  class="t3-attach-thumb__overlay t3-attach-thumb__overlay--error"
+                  :title="`Upload failed: ${img.uploadError || 'Click to retry'}`"
+                  aria-label="Retry screenshot upload"
+                  @click.stop="retryPastedImageUpload(img)"
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <polyline points="21 3 21 9 15 9" />
+                  </svg>
+                </button>
                 <button
                   type="button"
                   class="t3-attach-thumb__remove"
@@ -14009,7 +15615,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 @click="scheduleCollabCursorPresence(false)"
                 @select="scheduleCollabCursorPresence(false)"
                 @paste="onComposerPaste"
-                @input="autoResizeComposer"
+                @input="scheduleComposerResize"
               />
             </div>
 
@@ -14100,7 +15706,22 @@ async function quickApproveSessionReview(approvalId: string) {
                   </button>
                 </div>
 
-                <span class="t3-dock-meta mono">{{ activeSession.runtime }}</span>
+                <button
+                  v-if="activeSession.entityId && activeSessionModelRuntime"
+                  type="button"
+                  class="t3-model-pill mono"
+                  :title="`Model & effort: ${activeSessionModelBadge} (click to change)`"
+                  aria-label="Choose model version and reasoning effort"
+                  @click="openModelModal()"
+                >
+                  <span class="t3-model-pill__rt">{{ activeSession.runtime }}</span>
+                  <span class="t3-model-pill__sep" aria-hidden="true">·</span>
+                  <span class="t3-model-pill__val">{{ activeSessionModelBadge }}</span>
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" class="t3-model-pill__chev" aria-hidden="true">
+                    <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <span v-else class="t3-dock-meta mono">{{ activeSession.runtime }}</span>
               </div>
 
               <div class="t3-composer-bar__right">
@@ -14127,7 +15748,11 @@ async function quickApproveSessionReview(approvalId: string) {
                   :class="{ 't3-quick-send-btn--armed': composerCtrlCue.highlightSendNow }"
                   :disabled="composerSendProgress.busy"
                   :aria-busy="composerSendProgress.busy"
-                  title="Interrupt current turn & send immediately (Ctrl+Enter)"
+                  :title="
+                    activeSessionTransport === 'acp'
+                      ? 'Push into active turn without interrupting (Ctrl+Enter)'
+                      : 'Interrupt current turn & send immediately (Ctrl+Enter)'
+                  "
                   @click="sendPrompt(true)"
                 >
                   <span
@@ -14503,7 +16128,7 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="ctxOpenMode('tmux')"
           >
-            <span>Open in Tmux</span>
+            <span>Open Terminal</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -14533,10 +16158,53 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="sessionCtxMenu.session.entityId"
             type="button"
             class="ctx-item"
+            :disabled="ctxBusyMcpReconnect || sessionCtxMenu.session.status === 'working'"
+            @click="ctxReconnectSessionMcp"
+          >
+            <span>{{ ctxBusyMcpReconnect ? 'Reconnecting MCP…' : 'Reconnect MCP' }}</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
             :disabled="ctxBusyFork"
             @click="ctxForkSession"
           >
             <span>{{ ctxBusyFork ? 'Forking…' : 'Fork Session' }}</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            :disabled="ctxBusyCapsule"
+            @click="ctxSaveSessionCapsule"
+          >
+            <span>{{ ctxBusyCapsule ? 'Saving Capsule…' : 'Save State Capsule' }}</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            @click="ctxOpenTransferModal"
+          >
+            <span>Transfer to Machine…</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            :disabled="ctxBusyCapsule"
+            @click="ctxExportSessionCapsule"
+          >
+            <span>Export Capsule (.mdk-agent)</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            @click="ctxPromoteToSubagentPool"
+          >
+            <span>Promote to Subagent Pool…</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -14569,12 +16237,12 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="
               ctxCopyText(
-                'tmux attach',
-                `tmux attach -t ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
+                'attach command',
+                `metrodeck attach ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
               )
             "
           >
-            <span>Copy tmux attach</span>
+            <span>Copy attach command</span>
           </button>
           <button type="button" class="ctx-item" @click="ctxOpenAgentsConfig">
             <span>Inspect in Agents</span>
@@ -15378,6 +17046,45 @@ async function quickApproveSessionReview(approvalId: string) {
             </p>
           </div>
 
+          <!-- 4. Model & Effort (visible top-level for Claude, AGY, and Codex) -->
+          <div v-if="spawnModelRuntimeKey" class="spawn-step">
+            <span class="spawn-step__label">Model</span>
+            <div class="spawn-model-single-row">
+              <select
+                v-model="activeSpawnModelChoice"
+                class="ae-select spawn-model-select"
+                :aria-label="`${selectedSpawnRuntimeTitle} model version`"
+              >
+                <option v-for="m in spawnModelOptions" :key="m.value" :value="m.value">
+                  {{ m.label }}
+                </option>
+              </select>
+              <select
+                v-model="activeSpawnEffortChoice"
+                class="ae-select spawn-effort-select"
+                :aria-label="`${selectedSpawnRuntimeTitle} reasoning effort`"
+              >
+                <option v-for="e in spawnEffortOptions" :key="e.value" :value="e.value">
+                  {{ e.value ? e.label : 'Effort: Default' }}
+                </option>
+              </select>
+            </div>
+            <input
+              v-if="activeSpawnModelChoice === CUSTOM_MODEL_VALUE"
+              v-model="activeSpawnCustomModel"
+              type="text"
+              class="ae-input mono spawn-model-custom-input"
+              :placeholder="
+                spawnModelRuntimeKey === 'claude'
+                  ? 'e.g. claude-opus-5-6'
+                  : spawnModelRuntimeKey === 'agy'
+                    ? 'e.g. gemini-4-neon-xhigh'
+                    : 'e.g. gpt-5.4'
+              "
+              aria-label="Custom model ID"
+            />
+          </div>
+
           <!-- Optional: everything else -->
           <div class="spawn-opts-wrap">
             <button
@@ -15470,51 +17177,6 @@ async function quickApproveSessionReview(approvalId: string) {
                       <span v-if="mcp.access_policy === 'no_agents'" class="spawn-mcp-badge mono">Off</span>
                     </button>
                   </template>
-                </div>
-              </div>
-
-              <div class="spawn-model-box">
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--amber">Claude</span>
-                  <select
-                    v-model="spawnForm.claude_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="Claude model version"
-                  >
-                    <option v-for="m in CLAUDE_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.claude_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="Claude reasoning effort"
-                  >
-                    <option v-for="e in CLAUDE_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? e.label : 'Effort' }}
-                    </option>
-                  </select>
-                </div>
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--indigo">AGY</span>
-                  <select
-                    v-model="spawnForm.agy_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="AGY model version"
-                  >
-                    <option v-for="m in AGY_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.agy_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="AGY reasoning effort"
-                  >
-                    <option v-for="e in AGY_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? e.label : 'Effort' }}
-                    </option>
-                  </select>
                 </div>
               </div>
 
@@ -15755,6 +17417,114 @@ async function quickApproveSessionReview(approvalId: string) {
               @click="submitSecurityChange"
             >
               {{ convertingSecurity ? 'Applying…' : 'Apply' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Switch model version & reasoning effort for an active ACP or tmux session -->
+    <Teleport to="body">
+      <div v-if="showModelModal" class="ae-scrim" @click.self="showModelModal = false">
+        <div class="ae-modal sec-modal model-modal" role="dialog" aria-modal="true" aria-label="Session model">
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">
+              Model · {{ modelTargetSession?.label }}
+            </h2>
+            <button
+              type="button"
+              class="spawn-head__close"
+              aria-label="Close"
+              @click="showModelModal = false"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="model-modal__fields">
+            <div class="ae-field">
+              <label class="ae-label">Model Version</label>
+              <select
+                v-model="modelDraftChoice"
+                class="ae-select"
+                aria-label="Session model version"
+              >
+                <option v-for="m in modelModalOptions" :key="m.value" :value="m.value">
+                  {{ m.label }}
+                </option>
+              </select>
+            </div>
+
+            <div v-if="modelDraftChoice === CUSTOM_MODEL_VALUE" class="ae-field">
+              <label class="ae-label">Custom Model ID</label>
+              <input
+                v-model="modelDraftCustom"
+                type="text"
+                class="ae-input mono"
+                :placeholder="
+                  modelModalRuntime === 'claude'
+                    ? 'e.g. claude-opus-5-6'
+                    : modelModalRuntime === 'agy'
+                      ? 'e.g. gemini-4-neon-xhigh'
+                      : 'e.g. gpt-5.4'
+                "
+                aria-label="Custom session model ID"
+              />
+            </div>
+
+            <div class="ae-field">
+              <label class="ae-label">Reasoning Effort</label>
+              <select
+                v-model="modelDraftEffort"
+                class="ae-select"
+                aria-label="Session reasoning effort"
+              >
+                <option v-for="e in modelModalEffortOptions" :key="e.value" :value="e.value">
+                  {{ e.label }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <p class="sec-caveat">
+            <template v-if="modelModalTargetTransport === 'acp'">
+              {{
+                modelModalRuntime === 'agy'
+                  ? 'Switches live on the running ACP session without interrupting background subagents (clearing back to Default applies on the next turn).'
+                  : 'Applies on this session’s next turn — conversation history is preserved.'
+              }}
+            </template>
+            <template v-else>
+              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the terminal session immediately with the new model while resuming your conversation.
+            </template>
+          </p>
+
+          <div class="sec-modal__actions">
+            <button type="button" class="ae-btn" @click="showModelModal = false">Cancel</button>
+            <button
+              v-if="modelModalTargetTransport === 'tmux'"
+              type="button"
+              class="ae-btn"
+              :disabled="!modelModalCanSubmit"
+              @click="submitModelChange(false)"
+            >
+              {{ savingModel ? 'Saving…' : 'Save' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary"
+              :disabled="!modelModalCanSubmit"
+              @click="submitModelChange(modelModalTargetTransport === 'tmux')"
+            >
+              {{
+                savingModel
+                  ? 'Applying…'
+                  : modelModalTargetTransport === 'tmux'
+                    ? 'Save & Restart'
+                    : 'Apply'
+              }}
             </button>
           </div>
         </div>
@@ -16192,6 +17962,18 @@ async function quickApproveSessionReview(approvalId: string) {
       @close="showWorkMcpEditor = false"
       @saved="handleWorkMcpSaved"
     />
+
+    <AgentCapsulesModal
+      :open="showCapsulesModal"
+      :initial-tab="capsulesModalInitialTab"
+      :project-id="activeProject?.id ?? null"
+      :transfer-agent-id="capsulesTransferAgentId"
+      :transfer-agent-label="capsulesTransferAgentLabel"
+      :seed-pool-agent-id="capsulesSeedPoolAgentId"
+      :seed-pool-agent-label="capsulesSeedPoolAgentLabel"
+      @close="showCapsulesModal = false"
+      @select-agent="(aid) => selectSession(`agent:${aid}`, { focusComposer: true })"
+    />
     </div>
   </div>
 </template>
@@ -16373,19 +18155,105 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 /* Chrome-style Pinned Project Tabs Strip */
+.project-tabbar {
+  height: 36px;
+  min-height: 36px;
+  background: var(--ae-bg-chrome);
+  border-bottom: 1px solid var(--ae-border-subtle);
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 4px 8px 0 8px;
+  gap: 8px;
+  flex-shrink: 0;
+}
 
+.project-tabbar__tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
 
+.project-tabbar__tabs::-webkit-scrollbar {
+  display: none;
+}
 
+.chrome-tab {
+  position: relative;
+  height: 31px;
+  max-width: 210px;
+  min-width: 96px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--ae-duration-fast) var(--ae-ease-standard),
+    color var(--ae-duration-fast) var(--ae-ease-standard);
+}
 
+.chrome-tab:hover:not(.chrome-tab--active) {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
 
+.chrome-tab--active {
+  background: var(--ae-bg-canvas);
+  border-color: var(--ae-border-subtle);
+  color: var(--ae-text-primary);
+  font-weight: 600;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+}
 
+.chrome-tab__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
+.chrome-tab__count {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
 
+.chrome-tab-add {
+  width: 26px;
+  height: 26px;
+  margin: 0 0 3px 4px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
 
-
-
-
-
+.chrome-tab-add:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
 
 .work-canvas {
   position: relative;
@@ -16441,15 +18309,11 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-accent-primary);
 }
 
-
-
-
-
-
-
 .rail-scroll {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 6px;
   display: flex;
   flex-direction: column;
@@ -16460,6 +18324,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .rail-section__head {
@@ -16496,9 +18361,6 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
 }
-
-
-
 
 .session-row--orchestrator {
   border: 1px solid var(--ae-violet-border);
@@ -16545,6 +18407,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .ws-vm-folder {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ws-vm-folder__row {
@@ -16556,6 +18420,10 @@ async function quickApproveSessionReview(approvalId: string) {
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   color: var(--ae-text-secondary);
   transition: background var(--ae-duration-instant) var(--ae-ease-standard),
     color var(--ae-duration-instant) var(--ae-ease-standard);
@@ -16568,6 +18436,67 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .ws-vm-folder__row--offline {
   opacity: 0.72;
+}
+
+.ws-vm-folder__row--updating {
+  color: var(--ae-text-primary);
+}
+
+.ws-vm-folder__updating-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.ws-vm-folder__row:hover .ws-vm-folder__updating-pill {
+  display: none;
+}
+
+.ws-vm-folder__updating-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 4px 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+}
+
+.ws-vm-folder__updating-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-vm-folder__updating-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--ae-accent-primary) 30%, transparent);
+  border-top-color: var(--ae-accent-primary);
+  animation: ae-vm-updating-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes ae-vm-updating-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .ws-vm-folder__chev {
@@ -16921,6 +18850,8 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /*
@@ -16960,6 +18891,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   text-align: left;
   border: 1px solid transparent;
   background: transparent;
@@ -16980,12 +18915,16 @@ async function quickApproveSessionReview(approvalId: string) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .session-row__preview {
   padding-left: 15px;
   height: 15px;
   min-height: 15px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -17042,19 +18981,15 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-block;
   height: 8px;
   border-radius: 4px;
-  background: linear-gradient(
-    90deg,
-    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 25%,
-    var(--ae-bg-hover, rgba(255, 255, 255, 0.13)) 50%,
-    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 75%
-  );
-  background-size: 200% 100%;
+  background: var(--ae-bg-hover, rgba(255, 255, 255, 0.1));
+  will-change: opacity;
   animation: ae-session-shimmer 1.35s ease-in-out infinite;
 }
 
+/* GPU-composited opacity pulse (avoids 60Hz main-thread RecalcStyle from background-position). */
 @keyframes ae-session-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 0.95; }
 }
 
 .preview-you {
@@ -17080,8 +19015,16 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 500;
 }
 
+.session-row__preview-text--activity-pale {
+  color: var(--ae-working-pale);
+  font-weight: 450;
+}
 
-.session-row:hover,
+.session-row:hover {
+  background: var(--ae-bg-surface);
+  border-color: var(--ae-border-subtle);
+  color: var(--ae-text-primary);
+}
 
 /*
  * Selection lands in the frame you clicked. The 90ms fade on `.session-row` is right for hover —
@@ -17101,9 +19044,9 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 600;
 }
 
-
 .session-row__name {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 56px;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -17113,13 +19056,16 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row__rt,
 .session-row__state {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 10px;
   color: var(--ae-text-muted);
 }
 
 .state-text--working { color: var(--ae-accent-primary); font-weight: 600; }
+.state-text--working-pale,
+.state-text--waiting_on_subagents { color: var(--ae-working-pale); font-weight: 500; }
 .state-text--needs_input { color: var(--ae-amber-fg); font-weight: 600; }
-.state-text--waiting_on_subagents { color: var(--ae-violet-fg); font-weight: 600; }
 .state-text--completed { color: var(--ae-emerald-fg); font-weight: 600; }
 .state-text--idle { color: var(--ae-text-muted); }
 
@@ -17213,10 +19159,63 @@ async function quickApproveSessionReview(approvalId: string) {
   line-height: 1;
 }
 
-
 .stage-status {
   font-size: 11.5px;
   font-weight: 500;
+}
+
+.stage-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex-shrink: 0;
+  white-space: nowrap;
+  user-select: none;
+  border: 1px solid var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+}
+
+.stage-sync-pill--reconnecting {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.stage-sync-pill__spinner {
+  flex-shrink: 0;
+  animation: stageSyncSpin 0.85s linear infinite;
+}
+
+@keyframes stageSyncSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-sync-pill__spinner {
+    animation: none;
+  }
+}
+
+.stage-sync-fade-enter-active,
+.stage-sync-fade-leave-active {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.stage-sync-fade-enter-from,
+.stage-sync-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-1px);
 }
 
 /* `.sdot` and its variants are global — see styles/global.css. */
@@ -17517,6 +19516,10 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
+.stage-bg-pill__compact {
+  display: none;
+}
+
 .stage-bg-pill__dot {
   width: 6px;
   height: 6px;
@@ -17670,7 +19673,22 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
 }
 
+.stage-account-select {
+  height: 24px;
+  max-width: 190px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
 
+.stage-account-select:hover {
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+}
 
 .stage-details {
   padding: 7px 16px;
@@ -17845,6 +19863,32 @@ async function quickApproveSessionReview(approvalId: string) {
   text-align: center;
 }
 
+.welcome-error-note {
+  margin-top: 12px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.welcome-error-note__text {
+  color: var(--ae-text-primary);
+  word-break: break-word;
+}
+
+.welcome-error-note__retry {
+  min-width: 84px;
+}
+
 .stream-loading {
   max-width: 780px;
   width: 100%;
@@ -17937,13 +19981,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .skel-bar {
   display: block;
   border-radius: 8px;
-  background: linear-gradient(
-    90deg,
-    var(--ae-bg-surface) 0%,
-    var(--ae-bg-hover) 50%,
-    var(--ae-bg-surface) 100%
-  );
-  background-size: 200% 100%;
+  background: var(--ae-bg-hover);
+  will-change: opacity;
   animation: ae-skel-shimmer 1.4s ease-in-out infinite;
 }
 
@@ -17989,12 +20028,13 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 }
 
+/* GPU-composited opacity pulse (avoids 60Hz main-thread RecalcStyle on mobile WebViews). */
 @keyframes ae-skel-shimmer {
-  0% {
-    background-position: 200% 0;
+  0%, 100% {
+    opacity: 0.4;
   }
-  100% {
-    background-position: -200% 0;
+  50% {
+    opacity: 0.92;
   }
 }
 
@@ -18061,26 +20101,41 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-working-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
   padding: 2px 13px;
   font-size: 12px;
   color: var(--ae-text-muted);
+  width: 100%;
   max-width: 100%;
   min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.t3-working-row > span:not(.sdot):not(.t3-working-activity) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .t3-working-activity {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: min(620px, 70vw);
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .t3-working-activity__label {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -18090,6 +20145,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-working-activity__detail {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -18127,24 +20183,30 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin-left: 2px;
   padding: 1px 7px;
   border-radius: 999px;
-  border: 1px solid var(--ae-violet-border, rgba(139, 125, 255, 0.3));
-  background: var(--ae-violet-bg, rgba(139, 125, 255, 0.1));
-  color: var(--ae-violet-fg, #a78bfa);
+  border: 1px solid var(--ae-working-pale-border);
+  background: var(--ae-working-pale-bg);
+  color: var(--ae-working-pale);
   font: inherit;
   font-size: 10.5px;
   cursor: pointer;
 }
 
 .t3-bg-badge:hover {
-  border-color: var(--ae-violet-fg, #a78bfa);
+  border-color: var(--ae-working-pale);
 }
 
 .t3-working-dots {
   display: inline-flex;
   align-items: flex-end;
+  flex-shrink: 0;
   gap: 2px;
   margin-left: 2px;
 }
@@ -18174,6 +20236,8 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-interrupt-link {
+  flex-shrink: 0;
+  white-space: nowrap;
   border: none;
   background: transparent;
   color: var(--ae-text-muted);
@@ -18183,6 +20247,10 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.t3-interrupt-link__short {
+  display: none;
 }
 
 .t3-interrupt-link:hover {
@@ -18448,9 +20516,63 @@ async function quickApproveSessionReview(approvalId: string) {
   color: #ffffff;
 }
 
+.t3-attach-thumb--error {
+  border-color: var(--ae-rose-solid);
+}
 
+.t3-attach-thumb__overlay {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background: rgba(8, 12, 20, 0.52);
+  backdrop-filter: blur(1.5px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
 
+.t3-attach-thumb__overlay--error {
+  border: none;
+  padding: 0;
+  background: rgba(127, 29, 29, 0.62);
+  color: #fecaca;
+  pointer-events: auto;
+  cursor: pointer;
+}
 
+.t3-attach-thumb__overlay--error:hover {
+  background: rgba(153, 27, 27, 0.78);
+  color: #ffffff;
+}
+
+.t3-attach-ring {
+  transform: rotate(-90deg);
+  animation: t3-attach-ring-spin 1.8s linear infinite;
+}
+
+.t3-attach-ring__track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.24);
+  stroke-width: 2.5;
+}
+
+.t3-attach-ring__fill {
+  fill: none;
+  stroke: var(--ae-accent-primary, #38bdf8);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 160ms ease-out;
+}
+
+@keyframes t3-attach-ring-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
 
 .t3-composer-editor-wrap {
   position: relative;
@@ -18645,6 +20767,72 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 10px;
 }
 
+.spawn-model-single-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.spawn-model-custom-input {
+  margin-top: 6px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.model-modal__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.t3-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.t3-model-pill:hover {
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-elevated);
+}
+
+.t3-model-pill__rt {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.t3-model-pill__sep {
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+
+.t3-model-pill__val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.t3-model-pill__chev {
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
 .t3-dock-meta {
   font-size: 11px;
   color: var(--ae-text-muted);
@@ -18770,18 +20958,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-default);
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 .topbar-voice {
   display: inline-flex;
   align-items: center;
@@ -18844,27 +21020,58 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-accent-primary);
 }
 
+.tool-pills {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+}
 
+.tool-pill-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 
+.tool-pill {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 100%;
+}
 
+.tool-pill:hover {
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+}
 
+.tool-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--ae-accent-primary);
+  flex-shrink: 0;
+}
 
+.tool-pill__name {
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+.tool-pill__sum {
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .voice-live-bar {
   display: flex;
@@ -18918,9 +21125,25 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
+.voice-hotkey-chip {
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-muted);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
 
-.voice-hotkey-chip:hover,
-
+.voice-hotkey-chip:hover {
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
+}
 
 .voice-popover {
   position: absolute;
@@ -19048,7 +21271,22 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-rose-bg);
 }
 
+.composer-input {
+  flex: 1;
+  height: 36px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-default);
+  border-radius: 6px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  color: var(--ae-text-primary);
+}
 
+.composer-input:focus {
+  outline: none;
+  border-color: var(--ae-accent-primary);
+  box-shadow: 0 0 0 3px var(--ae-accent-primary-soft);
+}
 
 .stage-empty {
   flex: 1;
@@ -19128,10 +21366,24 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stage-bg-btn,
+.stage-notes-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 
-.stage-bg-btn--open,
+.stage-bg-btn--open {
+  background: var(--ae-accent-primary-soft);
+  border-color: var(--ae-accent-border);
+  color: var(--ae-accent-primary);
+}
 
-
+.stage-bg-btn--active {
+  border-color: var(--ae-accent-border);
+  color: var(--ae-text-primary);
+}
 
 /* Active /goal Status Strip */
 .goal-strip {
@@ -19423,9 +21675,6 @@ async function quickApproveSessionReview(approvalId: string) {
   height: 26px;
   font-size: 11.5px;
 }
-
-
-
 
 .t3-queue-edit-form {
   flex: 1;
@@ -20018,15 +22267,6 @@ async function quickApproveSessionReview(approvalId: string) {
   word-break: break-all;
 }
 
-
-
-
-
-
-
-
-
-
 .project-modal-wide {
   max-width: 560px;
   width: min(560px, 94vw);
@@ -20039,6 +22279,21 @@ async function quickApproveSessionReview(approvalId: string) {
   border: 1px solid var(--ae-rose-border);
   color: var(--ae-rose-fg);
   font-size: 12px;
+}
+
+@media (max-width: 820px), (hover: none), (pointer: coarse) {
+  .ws-vm-folder__actions {
+    display: inline-flex;
+  }
+
+  .ws-vm-folder__row:hover .ws-vm-folder__count {
+    display: inline;
+  }
+
+  .ws-vm-folder__act-btn {
+    width: 30px;
+    height: 30px;
+  }
 }
 
 @media (max-width: 820px) {
@@ -20063,8 +22318,33 @@ async function quickApproveSessionReview(approvalId: string) {
     box-shadow: var(--ae-shadow-popover);
   }
 
-  .session-rail__resizer {
+  .session-rail__resizer,
+  .stage-split-resizer {
     display: none;
+  }
+
+  .stage-side-dock {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    max-width: 100%;
+    min-width: 0;
+    z-index: 35;
+  }
+
+  .side-dock-icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .rail-mini-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .session-row {
+    padding: 9px 10px;
+    min-height: 48px;
   }
 
   .stage-mobile-only {
@@ -20073,10 +22353,12 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .stage-mode-swap-btn {
     display: inline-flex;
+    height: 32px;
+    padding: 0 8px;
   }
 
   .stage-bar {
-    height: 46px;
+    height: 48px;
     padding: 0 10px;
     gap: 6px;
     overflow: visible;
@@ -20123,34 +22405,76 @@ async function quickApproveSessionReview(approvalId: string) {
     justify-content: center;
   }
 
+  .t3-qa-opt-btn {
+    min-height: 38px;
+    padding: 7px 10px;
+  }
+
+  .t3-qa-input {
+    min-height: 38px;
+    font-size: 16px;
+  }
+
   .stage-bar__left {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 0;
+    min-width: 112px;
+    gap: 6px;
     overflow: hidden;
+  }
+
+  .stage-session-trigger {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 36px;
+    padding: 4px 8px 4px 6px;
   }
 
   .stage-bar__right {
     flex: 0 0 auto;
-    gap: 6px;
+    gap: 5px;
   }
 
-  .stage-desktop-only {
+  .stage-desktop-only,
+  .stage-rt,
+  .stage-status,
+  .stage-info-btn,
+  .ws-term-stage__hint {
     display: none !important;
   }
 
-  /* On narrow mobile bars, keep Background compact (icon + count only when active/open;
-     always reachable from the session long-press menu). */
-  .stage-bg-btn:not(.stage-bg-btn--active):not(.stage-bg-btn--open) {
+  /* Compact subagent/background pill on mobile so it never crowds out the session name */
+  .stage-bg-pill {
+    height: 32px;
+    min-width: 34px;
+    padding: 0 8px;
+    gap: 5px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-bg-pill__full {
     display: none;
   }
 
-  .stage-bg-btn {
-    padding: 0 7px;
-    gap: 4px;
+  .stage-bg-pill__compact {
+    display: inline;
   }
 
-  .stage-bg-label {
-    display: none;
+  .stage-acp-pill {
+    height: 32px;
+    padding: 0 8px;
+  }
+
+  .stage-sync-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
+
+  .stage-notified-pill {
+    max-width: 96px;
+    padding: 2px 6px;
+    flex-shrink: 1;
   }
 
   .stage-notes-btn {
@@ -20166,12 +22490,25 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .stage-compact-btn,
-  .stage-session-btn {
+  .stage-compact-btn {
     white-space: nowrap;
     flex-shrink: 0;
     padding-left: 10px;
     padding-right: 10px;
+  }
+
+  .stage-session-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px !important;
+    padding: 0 !important;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-session-btn__label {
+    display: none;
   }
 
   .stage-icon-btn {
@@ -20184,8 +22521,41 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .composer-input {
+  .composer-input,
+  .t3-composer-textarea {
     font-size: 16px;
+  }
+
+  .t3-working-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 2px 6px;
+  }
+
+  .t3-bg-badge {
+    max-width: 100%;
+  }
+
+  .t3-interrupt-link__full {
+    display: none;
+  }
+
+  .t3-interrupt-link__short {
+    display: inline;
+  }
+
+  .t3-queue-send-hint {
+    display: none;
+  }
+
+  .t3-queue-send-btn {
+    height: 30px;
+    padding: 0 10px;
+  }
+
+  .t3-queue-icon-btn {
+    width: 30px;
+    height: 30px;
   }
 
   .t3-composer-bar {
@@ -20201,8 +22571,28 @@ async function quickApproveSessionReview(approvalId: string) {
     gap: 5px;
   }
 
+  .t3-dock-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .t3-send-btn {
+    width: 34px;
+    height: 34px;
+  }
+
   .t3-hotkey-pill {
     display: none !important;
+  }
+
+  .t3-model-pill {
+    height: 30px;
+    max-width: 148px;
+  }
+
+  .t3-model-pill__rt,
+  .t3-model-pill__sep {
+    display: none;
   }
 
   .t3-dock-meta {
@@ -20210,14 +22600,16 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 
   .t3-stop-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
   .t3-quick-send-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
@@ -20242,10 +22634,30 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 @media (max-width: 560px) {
-  .stage-rt,
-  .stage-status,
-  .stage-info-btn {
+  .stage-sync-pill > span {
     display: none;
+  }
+
+  .stage-notified-pill {
+    padding: 3px 6px;
+  }
+
+  .stage-notified-pill__text,
+  .stage-notified-pill__close {
+    display: none;
+  }
+
+  .t3-queue-tray__hint {
+    display: none;
+  }
+
+  .t3-queue-item {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .t3-queue-actions {
+    margin-left: auto;
   }
 }
 </style>

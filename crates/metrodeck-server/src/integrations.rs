@@ -507,6 +507,89 @@ impl IntegrationManager {
         self.credentials_dir.join(safe)
     }
 
+    /// Compute the isolated profile path env vars (`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+    /// `GEMINI_CLI_HOME`, `AGY_HOME`, etc.) purely in memory with zero filesystem syscalls.
+    /// Use on read-only hot paths (e.g. `GET /transcript`, JSONL turn-state probes) instead of
+    /// `ensure_profile_layout` + `resolve_local_exec_env`.
+    pub fn profile_env_readonly(&self, integration_id: &str) -> BTreeMap<String, String> {
+        let profile_root = self.profile_dir(integration_id);
+        let mut env = BTreeMap::new();
+        env.insert(
+            "HOME".into(),
+            profile_root.join("home").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_CONFIG_HOME".into(),
+            profile_root.join("config").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            profile_root.join("data").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_CACHE_HOME".into(),
+            profile_root.join("cache").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            profile_root.join("claude").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CODEX_HOME".into(),
+            profile_root.join("codex").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GEMINI_CLI_HOME".into(),
+            profile_root.join("gemini").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "AGY_HOME".into(),
+            profile_root.join("agy").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GH_CONFIG_DIR".into(),
+            profile_root.join("gh").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GLAB_CONFIG_DIR".into(),
+            profile_root.join("glab").to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    /// Read-only counterpart to `resolve_local_exec_env` for transcript / JSONL lookup paths.
+    /// Resolves the target integration and computes isolated profile paths purely in memory
+    /// without invoking `ensure_profile_layout`'s directory creation or symlink checks.
+    pub fn resolve_local_exec_env_readonly(
+        &self,
+        runtime: &AgentRuntime,
+        requested_integration_id: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, String>), String> {
+        let integration = if let Some(id) = requested_integration_id.filter(|s| !s.trim().is_empty())
+        {
+            let item = self.get(id)?;
+            if item.status != IntegrationStatus::Connected {
+                return Err(format!(
+                    "Integration '{}' is not signed in. Log in under Configuration → Integrations.",
+                    item.name
+                ));
+            }
+            item
+        } else {
+            self.store
+                .resolve_default_integration_for_runtime(runtime)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "No signed-in provider for `{}`. Log in under Configuration → Integrations.",
+                        runtime.default_command()
+                    )
+                })?
+        };
+        let env = self.profile_env_readonly(&integration.id);
+        Ok((integration.id, env))
+    }
+
     /// Create (and harden) an integration's private profile tree, returning its root.
     ///
     /// `pub(crate)` so commit signing can place a key beside the account's own gitconfig using
@@ -841,7 +924,7 @@ impl IntegrationManager {
             format!(
                 "int_{}_{}",
                 req.provider.as_str(),
-                &Uuid::now_v7().simple().to_string()[..8]
+                &crate::short_id::random_hex(8)
             )
         });
 
@@ -865,6 +948,22 @@ impl IntegrationManager {
         };
 
         let mut metadata = req.metadata;
+        if let Some(raw_host) = metadata
+            .get("hostname")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let validated_host = validate_forge_hostname(&raw_host)?;
+            metadata.insert("hostname".into(), validated_host);
+        }
+        if let Some(raw_email) = metadata.get("git_user_email").cloned() {
+            if raw_email.is_empty() {
+                metadata.remove("git_user_email");
+            } else {
+                // Security (APP-R7-M1): reject whitespace/CR/LF/quotes/commas/control chars in git_user_email.
+                crate::git_signing::validate_git_user_email(&raw_email)?;
+            }
+        }
         if let Some(default_host) = req.provider.default_hostname() {
             metadata
                 .entry("hostname".into())
@@ -1056,12 +1155,13 @@ impl IntegrationManager {
         integration.metadata.remove("auth_expired");
 
         // Update optional Git forge host and commit author overrides before probing.
-        if let Some(host) = req
+        if let Some(raw_host) = req
             .hostname
             .as_deref()
-            .map(normalize_hostname)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let host = validate_forge_hostname(raw_host)?;
             integration.metadata.insert("hostname".into(), host);
         } else if let Some(def_host) = integration.provider.default_hostname() {
             integration
@@ -1079,15 +1179,14 @@ impl IntegrationManager {
                 .metadata
                 .insert("git_user_name".into(), name.to_string());
         }
-        if let Some(email) = req
-            .git_user_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            integration
-                .metadata
-                .insert("git_user_email".into(), email.to_string());
+        if let Some(raw_email) = req.git_user_email.as_deref() {
+            if !raw_email.is_empty() {
+                // Security (APP-R7-M1): validate git_user_email strictly before saving.
+                let validated = crate::git_signing::validate_git_user_email(raw_email)?;
+                integration
+                    .metadata
+                    .insert("git_user_email".into(), validated);
+            }
         }
 
         // For GitHub & GitLab PATs, validate against the forge REST API when reachable.
@@ -1112,10 +1211,12 @@ impl IntegrationManager {
                             .or_insert(n);
                     }
                     if let Some(e) = info.email {
-                        integration
-                            .metadata
-                            .entry("git_user_email".into())
-                            .or_insert(e);
+                        if let Ok(valid_email) = crate::git_signing::validate_git_user_email(&e) {
+                            integration
+                                .metadata
+                                .entry("git_user_email".into())
+                                .or_insert(valid_email);
+                        }
                     }
                 }
                 GitTokenProbe::Rejected(msg) => {
@@ -1201,12 +1302,13 @@ impl IntegrationManager {
         integration.metadata.remove("external_secret_ref");
         integration.metadata.remove("storage_mode");
 
-        if let Some(host) = req
+        if let Some(raw_host) = req
             .hostname
             .as_deref()
-            .map(normalize_hostname)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let host = validate_forge_hostname(raw_host)?;
             integration.metadata.insert("hostname".into(), host);
         } else if let Some(def_host) = integration.provider.default_hostname() {
             integration
@@ -1366,7 +1468,7 @@ impl IntegrationManager {
             .map_err(|e| format!("take login PTY writer: {e}"))?;
         let _master = pair.master;
 
-        let session_id = format!("lgn_{}", &Uuid::now_v7().simple().to_string()[..12]);
+        let session_id = format!("lgn_{}", &crate::short_id::random_hex(12));
         let initial_state = ProviderLoginSession {
             session_id: session_id.clone(),
             integration_id: id.to_string(),
@@ -1807,10 +1909,14 @@ impl IntegrationManager {
                                     .or_insert(n);
                             }
                             if let Some(e) = info.email {
-                                integration
-                                    .metadata
-                                    .entry("git_user_email".into())
-                                    .or_insert(e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    integration
+                                        .metadata
+                                        .entry("git_user_email".into())
+                                        .or_insert(valid_email);
+                                }
                             }
                             integration.status = IntegrationStatus::Connected;
                             integration.last_error = None;
@@ -3129,9 +3235,10 @@ fn build_login_command(
                 Some("sso") => argv.push("--sso".into()),
                 _ => argv.push("--claudeai".into()),
             }
-            if let Some(email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw_email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let safe_email = validate_login_email(raw_email)?;
                 argv.push("--email".into());
-                argv.push(email.to_string());
+                argv.push(safe_email);
             }
             Ok(argv)
         }
@@ -3162,12 +3269,14 @@ fn build_login_command(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("gh"),
             )?;
-            let host = req
+            let raw_host = req
                 .hostname
                 .as_deref()
-                .map(normalize_hostname)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(String::from)
                 .unwrap_or_else(|| integration_hostname(integration));
+            let host = validate_forge_hostname(&raw_host)?;
             let proto = if req.mode.as_deref() == Some("ssh") {
                 "ssh"
             } else {
@@ -3191,12 +3300,14 @@ fn build_login_command(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("glab"),
             )?;
-            let host = req
+            let raw_host = req
                 .hostname
                 .as_deref()
-                .map(normalize_hostname)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(String::from)
                 .unwrap_or_else(|| integration_hostname(integration));
+            let host = validate_forge_hostname(&raw_host)?;
             let mut argv = vec![
                 bin,
                 "auth".into(),
@@ -3257,6 +3368,124 @@ pub(crate) fn normalize_hostname(raw: &str) -> String {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase()
+}
+
+/// Security (RUN-R7-H2): Strictly validate a forge `hostname` before storing or passing to
+/// `gh`/`glab` CLI flags (`--hostname`). Blocks leading `-` (CLI flag injection), whitespace,
+/// control characters, and Windows `cmd.exe` / shell metacharacters (`&|<>^%!"'`;$()\`).
+pub(crate) fn validate_forge_hostname(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("hostname cannot be empty".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\'' | '`' | ';' | '$' | '(' | ')' | '\\'
+            )
+    }) {
+        return Err(format!(
+            "invalid hostname '{trimmed}': contains disallowed shell/control characters"
+        ));
+    }
+    let norm = normalize_hostname(trimmed);
+    if norm.is_empty() || norm.len() > 253 {
+        return Err(format!("invalid hostname '{norm}'"));
+    }
+    if norm.starts_with('-') || norm.ends_with('-') || norm.starts_with('.') || norm.ends_with('.') {
+        return Err(format!("invalid hostname '{norm}'"));
+    }
+    let (host_part, port_part) = match norm.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (norm.as_str(), None),
+    };
+    if let Some(p) = port_part {
+        let port_num: u16 = p
+            .parse()
+            .map_err(|_| format!("invalid hostname port '{p}' in '{norm}'"))?;
+        if port_num == 0 {
+            return Err(format!("invalid hostname port '0' in '{norm}'"));
+        }
+    }
+    if host_part.is_empty()
+        || host_part.starts_with('-')
+        || host_part.ends_with('-')
+        || host_part.starts_with('.')
+        || host_part.ends_with('.')
+        || !host_part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(format!(
+            "invalid hostname '{norm}': only ASCII letters, digits, '.', '-', and optional ':port' are allowed"
+        ));
+    }
+    for label in host_part.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return Err(format!("invalid DNS label in hostname '{norm}'"));
+        }
+    }
+    Ok(norm)
+}
+
+/// Security (RUN-R7-H2): Strictly validate an optional login `--email` argument before passing
+/// to CLI login subprocesses (prevents BatBadBut `cmd.exe` injection and CLI option injection).
+fn validate_login_email(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 || trimmed.starts_with('-') {
+        return Err("invalid login email address".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\'' | '`' | ';' | '$' | '(' | ')' | '\\' | '/'
+            )
+    }) {
+        return Err("login email contains disallowed characters".into());
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err("login email must contain '@'".into());
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return Err("invalid login email format".into());
+    }
+    validate_forge_hostname(domain)?;
+    Ok(trimmed.to_string())
+}
+
+/// Security (RUN-R7-H3): Enforce strict `^https?://` scheme validation on OAuth browser URLs
+/// before passing them to OS browser openers (`Start-Process`, `xdg-open`, `open`, `rundll32`).
+fn validate_oauth_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("OAuth browser URL is empty or too long".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("OAuth browser URL contains disallowed whitespace or control characters".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid OAuth browser URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "refusing non-HTTP(S) browser URL scheme '{}'",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials are not permitted in OAuth browser URLs".into());
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err("OAuth browser URL must include a host".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(crate) fn integration_hostname(integration: &ProviderIntegration) -> String {
@@ -3747,7 +3976,7 @@ async fn probe_isolated_cli_auth(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("gh"),
             )?;
-            let host = integration_hostname(integration);
+            let host = validate_forge_hostname(&integration_hostname(integration))?;
             let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["auth", "status", "--hostname", &host])
                 .env_clear()
@@ -3800,7 +4029,11 @@ async fn probe_isolated_cli_auth(
                                 extra.insert("git_user_name".into(), n);
                             }
                             if let Some(e) = email {
-                                extra.insert("git_user_email".into(), e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    extra.insert("git_user_email".into(), valid_email);
+                                }
                             }
                         }
                     }
@@ -3822,7 +4055,7 @@ async fn probe_isolated_cli_auth(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("glab"),
             )?;
-            let host = integration_hostname(integration);
+            let host = validate_forge_hostname(&integration_hostname(integration))?;
             let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["auth", "status", "--hostname", &host])
                 .env_clear()
@@ -3876,7 +4109,11 @@ async fn probe_isolated_cli_auth(
                                 extra.insert("git_user_name".into(), n);
                             }
                             if let Some(e) = email {
-                                extra.insert("git_user_email".into(), e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    extra.insert("git_user_email".into(), valid_email);
+                                }
                             }
                         }
                     }
@@ -3948,28 +4185,30 @@ async fn run_isolated_cli_logout(
             integration.cli_binary.as_deref().unwrap_or("gh"),
         )
         .ok()
-        .map(|bin| {
-            vec![
+        .and_then(|bin| {
+            let host = validate_forge_hostname(&integration_hostname(integration)).ok()?;
+            Some(vec![
                 bin,
                 "auth".into(),
                 "logout".into(),
                 "--hostname".into(),
-                integration_hostname(integration),
-            ]
+                host,
+            ])
         }),
         AiProviderKind::Gitlab => validate_provider_cli_binary(
             &integration.provider,
             integration.cli_binary.as_deref().unwrap_or("glab"),
         )
         .ok()
-        .map(|bin| {
-            vec![
+        .and_then(|bin| {
+            let host = validate_forge_hostname(&integration_hostname(integration)).ok()?;
+            Some(vec![
                 bin,
                 "auth".into(),
                 "logout".into(),
                 "--hostname".into(),
-                integration_hostname(integration),
-            ]
+                host,
+            ])
         }),
         _ => None,
     };
@@ -4990,19 +5229,21 @@ mod tests {
             Path::new(r"C:\Users\alice\AppData\Local\MetroDeck\credentials\int_anthropic\auth_url.txt"),
             true,
         );
-        // Must NEVER use raw `echo %URL%` or `start "" "%URL%"`, which truncate at the first `&` in cmd.exe.
+        // Must NEVER use raw `echo %URL%`, `start "" "%URL%"`, or `%~1` (which allows cmd.exe quote breakout).
         assert!(!script.contains("echo %URL%"));
         assert!(!script.contains("start \"\" \"%URL%\""));
+        assert!(!script.contains("%~1"));
+        assert!(!script.contains("AE_OPEN_URL=%~1"));
         assert!(script.contains("DisableDelayedExpansion"));
-        assert!(script.contains("AE_OPEN_URL=%~1"));
-        assert!(script.contains("WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"));
-        assert!(script.contains("Start-Process -FilePath $env:AE_OPEN_URL"));
+        assert!(script.contains("^https?://"));
+        assert!(script.contains("WriteAllText($urlFile, $u)"));
+        assert!(script.contains("Start-Process -FilePath $u"));
 
         let remote_script = render_windows_browser_hook_script(
             Path::new(r"C:\temp\auth_url.txt"),
             false,
         );
-        assert!(remote_script.contains("WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"));
+        assert!(remote_script.contains("WriteAllText($urlFile, $u)"));
         assert!(!remote_script.contains("Start-Process"));
 
         // Truncated PTY fragment must be upgraded by the full unbroken Claude OAuth URL
@@ -5012,23 +5253,153 @@ mod tests {
         assert!(should_replace_login_auth_url(Some(truncated), full));
         assert!(!should_replace_login_auth_url(Some(full), truncated));
     }
+
+    #[test]
+    fn forge_hostname_login_email_and_oauth_browser_url_validators_block_injections() {
+        assert_eq!(validate_forge_hostname("github.com").unwrap(), "github.com");
+        assert_eq!(
+            validate_forge_hostname("https://git.corp.example:8443/").unwrap(),
+            "git.corp.example:8443"
+        );
+        for bad_host in [
+            "",
+            "-oProxyCommand=calc",
+            "--evil",
+            "github.com&calc.exe",
+            "github.com|id",
+            "github.com>out",
+            "github.com<in",
+            "github.com^calc",
+            "github.com%PATH%",
+            "github.com!x!",
+            "github.com\"&calc",
+            "github.com\ncalc",
+            "github.com calc",
+            "github..com",
+        ] {
+            assert!(
+                validate_forge_hostname(bad_host).is_err(),
+                "must reject unsafe hostname '{bad_host:?}'"
+            );
+        }
+
+        assert_eq!(validate_login_email("dev@example.com").unwrap(), "dev@example.com");
+        for bad_email in [
+            "",
+            "--flag",
+            "dev@example.com&calc",
+            "dev\"@example.com",
+            "dev@example.com\ncalc",
+            "not-an-email",
+        ] {
+            assert!(
+                validate_login_email(bad_email).is_err(),
+                "must reject unsafe email '{bad_email:?}'"
+            );
+        }
+
+        assert!(validate_oauth_browser_url("https://claude.ai/oauth/authorize?a=1&b=2").is_ok());
+        assert!(validate_oauth_browser_url("http://127.0.0.1:54321/callback?code=ok").is_ok());
+        for bad_url in [
+            "",
+            "file:///etc/passwd",
+            r"\\attacker\share\evil.exe",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "calc.exe",
+            "https://user:pass@example.com/oauth",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+        ] {
+            assert!(
+                validate_oauth_browser_url(bad_url).is_err(),
+                "must reject non-http(s)/unsafe browser URL '{bad_url:?}'"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_browser_hook_single_quotes_url_file_and_enforces_http_scheme() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-browser-hook-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let bin_dir = tmp.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let url_file = tmp.join("it's $(touch pwn) auth_url.txt");
+        let (hook, _) = write_posix_browser_hook_with_url_path(
+            &bin_dir,
+            &url_file,
+            &url_file.to_string_lossy(),
+            false,
+        )
+        .expect("write posix hook");
+        let script = std::fs::read_to_string(&hook).unwrap();
+        assert!(script.contains("http://*|https://*)"));
+        assert!(!script.contains(&format!("\"{}\"", url_file.display())));
+
+        // Non-HTTP(S) URL must NOT be written
+        let st1 = std::process::Command::new(&hook)
+            .arg("file:///etc/passwd")
+            .status()
+            .unwrap();
+        assert!(st1.success());
+        assert!(!url_file.exists(), "file:// URL must not be written by hook");
+        assert!(!tmp.join("pwn").exists(), "command substitution must never execute");
+
+        // Valid HTTPS URL IS written safely to the single-quoted path
+        let valid = "https://example.com/oauth?code=1&state=2";
+        let st2 = std::process::Command::new(&hook).arg(valid).status().unwrap();
+        assert!(st2.success());
+        assert_eq!(std::fs::read_to_string(&url_file).unwrap().trim(), valid);
+        assert!(!tmp.join("pwn").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
-/// Build the Windows `ae-browser.cmd` hook script without `echo %URL%` or `start "" "%URL%"`,
-/// both of which split OAuth URLs at the first `&` in `cmd.exe` (dropping `client_id`, `state`,
-/// `code_challenge`, and `redirect_uri`). Passing the URL through `AE_OPEN_URL` into PowerShell
-/// preserves every URL character verbatim.
+/// Build the Windows `ae-browser.cmd` hook script without `echo %URL%`, `start "" "%URL%"`, or
+/// `%~1` expansion (RUN-R7-H3): `cmd.exe` never expands the untrusted URL argument at all,
+/// eliminating `cmd.exe` quote-breakout and `&` truncation. PowerShell extracts the argument
+/// directly from its parent `cmd.exe` command line, enforces strict `^https?://` URI validation,
+/// decodes the target `url_file` from Base64 UTF-8, writes `url_file`, and (when enabled) opens
+/// the validated HTTP(S) URL via `Start-Process`.
 #[cfg(any(windows, test))]
 fn render_windows_browser_hook_script(url_file: &Path, open_host_browser: bool) -> String {
-    let ps_cmd = if open_host_browser {
-        "[System.IO.File]::WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL); Start-Process -FilePath $env:AE_OPEN_URL"
+    use base64::Engine;
+    let url_file_b64 = base64::engine::general_purpose::STANDARD
+        .encode(url_file.to_string_lossy().as_bytes());
+    let open_stmt = if open_host_browser {
+        "; Start-Process -FilePath $u"
     } else {
-        "[System.IO.File]::WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"
+        ""
     };
+    let ps_cmd = format!(
+        "$me = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID); \
+         $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $me.ParentProcessId); \
+         $cl = [string]$p.CommandLine; \
+         $idx = $cl.IndexOf('ae-browser.cmd', [System.StringComparison]::OrdinalIgnoreCase); \
+         if ($idx -lt 0) {{ exit 0 }}; \
+         $rest = $cl.Substring($idx + 14).TrimStart('\"', ' ', \"`t\"); \
+         if ([string]::IsNullOrWhiteSpace($rest)) {{ exit 0 }}; \
+         if ($rest.StartsWith('\"')) {{ \
+           $end = $rest.IndexOf('\"', 1); \
+           if ($end -le 1) {{ exit 0 }}; \
+           $u = $rest.Substring(1, $end - 1) \
+         }} else {{ \
+           $u = ($rest -split '\\s+', 2)[0] \
+         }}; \
+         if ($u -notmatch '^https?://[^\\s\"''<>]+$') {{ exit 0 }}; \
+         [Uri]$uri = $null; \
+         if (-not [Uri]::TryCreate($u, [UriKind]::Absolute, [ref]$uri)) {{ exit 0 }}; \
+         if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') {{ exit 0 }}; \
+         $urlFile = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{url_file_b64}')); \
+         [System.IO.File]::WriteAllText($urlFile, $u){open_stmt}"
+    );
     format!(
-        "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"AE_OPEN_URL=%~1\"\r\nset \"AE_URL_FILE={url_file}\"\r\nif not defined AE_OPEN_URL exit /b 0\r\npowershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"{ps_cmd}\"\r\nexit /b 0\r\n",
-        url_file = url_file.display(),
-        ps_cmd = ps_cmd,
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -WindowStyle Hidden -Command \"{ps_cmd}\"\r\nexit /b 0\r\n",
+        ps_cmd = ps_cmd.replace('"', "\\\""),
     )
 }
 
@@ -5049,13 +5420,14 @@ fn write_posix_browser_hook_with_url_path(
     open_host_browser: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
     let hook_path = bin_dir.join("ae-browser");
+    let quoted_url_file = shell_single_quote_strict(posix_url_file)?;
     let open_block = if open_host_browser {
         r#"  # Open in host browser in the background (WSL -> Windows browser, Linux -> xdg-open, macOS -> open)
   if [ -n "$WSL_DISTRO_NAME" ] || [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
     PS_BIN="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
     [ -x "$PS_BIN" ] || PS_BIN="$(command -v powershell.exe 2>/dev/null || true)"
     if [ -n "$PS_BIN" ]; then
-      WSLENV="AE_OPEN_URL" AE_OPEN_URL="$URL" "$PS_BIN" -NoProfile -NonInteractive -InputFormat None -Command 'Start-Process -FilePath $env:AE_OPEN_URL' </dev/null >/dev/null 2>&1 &
+      WSLENV="AE_OPEN_URL" AE_OPEN_URL="$URL" "$PS_BIN" -NoProfile -NonInteractive -InputFormat None -Command 'if ($env:AE_OPEN_URL -match "^https?://") { Start-Process -FilePath $env:AE_OPEN_URL }' </dev/null >/dev/null 2>&1 &
     elif [ -x "/mnt/c/Windows/System32/rundll32.exe" ]; then
       /mnt/c/Windows/System32/rundll32.exe url.dll,FileProtocolHandler "$URL" </dev/null >/dev/null 2>&1 &
     fi
@@ -5069,8 +5441,8 @@ fn write_posix_browser_hook_with_url_path(
     };
 
     let script = format!(
-        "#!/bin/sh\nURL=\"$1\"\nif [ -n \"$URL\" ]; then\n  printf '%s\\n' \"$URL\" > \"{url_file}\"\n{open_block}\nfi\nexit 0\n",
-        url_file = posix_url_file,
+        "#!/bin/sh\nURL=\"$1\"\ncase \"$URL\" in\n  http://*|https://*) ;;\n  *) exit 0 ;;\nesac\ncase \"$URL\" in\n  *[[:space:]]*) exit 0 ;;\nesac\nprintf '%s\\n' \"$URL\" > {url_file}\n{open_block}\nexit 0\n",
+        url_file = quoted_url_file,
         open_block = open_block
     );
 
@@ -5102,20 +5474,24 @@ fn spawn_host_browser_open(
     url: &str,
     iso_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    let safe_url = validate_oauth_browser_url(url)?;
     #[cfg(windows)]
     {
         let _ = (hook_path, iso_env);
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
+        let ps = std::env::var("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        std::process::Command::new(ps)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Start-Process -FilePath $env:AE_OPEN_URL",
+                "if ($env:AE_OPEN_URL -match '^https?://') { Start-Process -FilePath $env:AE_OPEN_URL }",
             ])
-            .env("AE_OPEN_URL", url)
+            .env("AE_OPEN_URL", &safe_url)
             .stdin(std::process::Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
@@ -5125,7 +5501,7 @@ fn spawn_host_browser_open(
     #[cfg(not(windows))]
     {
         std::process::Command::new(hook_path)
-            .arg(url)
+            .arg(&safe_url)
             .stdin(std::process::Stdio::null())
             .env_clear()
             .envs(iso_env)

@@ -17,6 +17,7 @@ import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
 import AeContextMenu from '@/components/AeContextMenu.vue';
 import AeCommandPalette from '@/components/AeCommandPalette.vue';
+import AePresentationOverlay from '@/components/AePresentationOverlay.vue';
 import AeWhatsNewModal from '@/components/AeWhatsNewModal.vue';
 import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
 import {
@@ -31,6 +32,10 @@ import {
   shouldRememberPathForProject,
 } from '@/utils/projectTabMemory';
 import { shouldForceSessionReauth } from '@/utils/sessionExpiry';
+import {
+  isComputeAccessApproval,
+  isMachinesSubRoute,
+} from '@/utils/computeJobsBoard';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
@@ -131,6 +136,14 @@ function handleGlobalZoomKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     ev.stopPropagation();
     app.commandPaletteOpen = !app.commandPaletteOpen;
+    return;
+  }
+
+  // Presentation / Annotation Overlay (Laser, Draw, Highlight, Arrow, Erase): Cmd/Ctrl + Shift + L
+  if (ev.shiftKey && (ev.key === 'l' || ev.key === 'L' || ev.code === 'KeyL')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    app.presentationOverlayOpen = !app.presentationOverlayOpen;
     return;
   }
 
@@ -285,10 +298,14 @@ function stopDriveAutoSyncTimer() {
   }
 }
 
-async function handleVisibilityOrOnlineSync() {
+let lastHiddenAt = 0;
+
+async function handleVisibilityOrOnlineSync(evt?: Event) {
+  const isOnlineEvent = evt?.type === 'online';
   if (typeof document !== 'undefined') {
     document.documentElement.classList.toggle('ae-app-hidden', document.hidden);
     if (document.visibilityState === 'hidden') {
+      lastHiddenAt = Date.now();
       stopDriveAutoSyncTimer();
       return;
     }
@@ -296,20 +313,31 @@ async function handleVisibilityOrOnlineSync() {
   }
   if (needsMobileLogin.value || !app.initialSyncDone) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const awayMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+  // Short desktop alt-tabs (<10s) while live SSE is already connected should not trigger a
+  // 25-request full refresh + 3 wake follow-up sweeps.
+  const isShortHealthyTabSwitch =
+    !isOnlineEvent && awayMs > 0 && awayMs < 10_000 && app.syncState === 'live_sse';
   if (app.isCloudSyncMode && !app.cloudSyncing) {
     app.handleForegroundResume();
-    void app.checkCloudProviderForUpdates(false);
+    if (!isShortHealthyTabSwitch) {
+      void app.checkCloudProviderForUpdates(false);
+    }
   } else {
     if (app.cloudSession || settings.authToken) {
       await app.ensureFreshSessionTokens(false).catch(() => null);
     }
-    if (app.isClientCloudNotesActive) {
+    if (app.isClientCloudNotesActive && !isShortHealthyTabSwitch) {
       void app.checkCloudProviderForUpdates(false);
     }
     if (!settings.simulatedOffline) {
       app.handleForegroundResume();
-      void app.refreshAll(true);
-      scheduleWakeFollowUpRefreshes();
+      if (!isShortHealthyTabSwitch) {
+        void app.refreshAll(true);
+      }
+      if (isOnlineEvent || awayMs >= 20_000 || app.syncState !== 'live_sse') {
+        scheduleWakeFollowUpRefreshes();
+      }
     }
   }
 }
@@ -358,6 +386,9 @@ const showCoreSetup = computed(
 function finishCoreSetup() {
   coreSetupDone.value = true;
   if (typeof localStorage !== 'undefined') localStorage.setItem(CORE_SETUP_KEY, '1');
+  if (!needsMobileLogin.value) {
+    void app.init();
+  }
 }
 function useRemoteInsteadOfCore() {
   finishCoreSetup();
@@ -409,14 +440,31 @@ const showFirstRunModal = computed(
 );
 
 // Keep the first-run modal mounted through its post-sign-in "Connect Secrets" step
-// even after OAuth flips `onboarding_completed` to true.
+// even after OAuth flips `onboarding_completed` to true — UNLESS `onboarding_completed`
+// turns `true` before the user interacted with the modal (e.g. live daemon profile arriving
+// after an early/cached snapshot).
 const firstRunLatched = ref(false);
+const firstRunUserInteracted = ref(false);
 watch(
   showFirstRunModal,
   (isOpen) => {
     if (isOpen) firstRunLatched.value = true;
   },
   { immediate: true }
+);
+
+watch(
+  () => app.accountProfile?.onboarding_completed,
+  (completed) => {
+    if (
+      completed === true &&
+      firstRunLatched.value &&
+      !firstRunUserInteracted.value &&
+      app.oauthFlow.phase === 'idle'
+    ) {
+      firstRunLatched.value = false;
+    }
+  }
 );
 
 const manualLoginModalOpen = ref(false);
@@ -427,6 +475,7 @@ function handleOpenAccountFromTitlebar() {
 
 function dismissFirstRunModal() {
   firstRunLatched.value = false;
+  firstRunUserInteracted.value = false;
   manualLoginModalOpen.value = false;
   app.clearLoginModalRequest();
   firstRunDismissed.value = true;
@@ -608,7 +657,6 @@ onMounted(async () => {
   if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
     startDriveAutoSyncTimer();
   }
-  collab.start();
   // Warm every lazy view once the first paint has settled so tab switches never block on a chunk.
   setTimeout(() => prefetchAllRouteChunks(), 1200);
   const activePreset =
@@ -764,6 +812,9 @@ onMounted(async () => {
                   `Attaching to ${new URL(safeTarget).host}.`,
                   tokens.provider
                 );
+                if (normalizeOriginOrUrl(safeTarget) !== normalizeOriginOrUrl(settings.serverUrl)) {
+                  settings.clearAuthToken();
+                }
                 settings.setServerUrl(safeTarget);
                 settings.authToken = authBearer;
                 settings.setupComplete = true;
@@ -1028,6 +1079,9 @@ onMounted(async () => {
                 boot.winningInfra?.name || safeWinnerUrl,
                 provider
               );
+              if (normalizeOriginOrUrl(safeWinnerUrl) !== normalizeOriginOrUrl(settings.serverUrl)) {
+                settings.clearAuthToken();
+              }
               settings.setServerUrl(safeWinnerUrl);
               settings.authToken = oidcIdToken || token || '';
               settings.setupComplete = true;
@@ -1094,8 +1148,15 @@ onMounted(async () => {
             email || hostUrl || 'Finalizing workspace session.',
             provider
           );
-          if (hostUrl) settings.setServerUrl(hostUrl);
-          if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
+          const nextOAuthToken = oidcIdToken || token || '';
+          if (hostUrl) {
+            if (normalizeOriginOrUrl(hostUrl) !== normalizeOriginOrUrl(settings.serverUrl)) {
+              // Never carry previous server credentials onto a different origin.
+              settings.clearAuthToken();
+            }
+            settings.setServerUrl(hostUrl);
+          }
+          if (nextOAuthToken) settings.authToken = nextOAuthToken;
           settings.setupComplete = true;
           settings.setSimulatedOffline(false);
           if (settings.serverUrl && !settings.serverUrl.includes('127.0.0.1')) {
@@ -1135,8 +1196,13 @@ onMounted(async () => {
         triggerHaptic('deny');
         return;
       }
+      const isCrossOriginPairing =
+        normalizeOriginOrUrl(parsed.url) !== normalizeOriginOrUrl(settings.serverUrl);
       // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
       if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
+        if (isCrossOriginPairing) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(parsed.url);
         triggerHaptic('warning');
         app.addToast(
@@ -1146,6 +1212,10 @@ onMounted(async () => {
         );
         await router.replace('/connect');
         return;
+      }
+      if (isCrossOriginPairing) {
+        // Clear any previous server's bearer/pairing/device token BEFORE switching origins!
+        settings.clearAuthToken();
       }
       settings.setServerUrl(parsed.url);
       if (parsed.token) settings.authToken = parsed.token;
@@ -1190,13 +1260,25 @@ onMounted(async () => {
     }
   }
 
-  if (!needsMobileLogin.value) {
+  if (!needsMobileLogin.value && !showCoreSetup.value) {
     await app.init();
   }
 });
 
+let collabStarted = false;
+watch(
+  () => app.initialSyncDone,
+  (ready) => {
+    if (ready && !collabStarted) {
+      collabStarted = true;
+      collab.start();
+    }
+  },
+  { immediate: true }
+);
+
 watch(needsMobileLogin, (needs, prev) => {
-  if (prev && !needs) {
+  if (prev && !needs && !showCoreSetup.value) {
     void app.init();
   }
 });
@@ -1343,8 +1425,37 @@ const isFullBleedContent = computed(
 const pendingNavPath = ref<string | null>(null);
 
 function isNavItemActive(path: string): boolean {
-  return pendingNavPath.value ? pendingNavPath.value === path : route.path === path;
+  const effectivePath = pendingNavPath.value || route.path;
+  return effectivePath === path;
 }
+
+const isMachinesSectionActive = computed(() =>
+  isMachinesSubRoute(pendingNavPath.value || route.path)
+);
+
+const pendingComputeApprovalsCount = computed(
+  () =>
+    app.approvals.filter(
+      (a) => a.status === 'pending' && isComputeAccessApproval(a)
+    ).length
+);
+
+const machinesSubNavItems = computed(() => [
+  {
+    path: '/infra',
+    label: 'Fleet',
+    key: 'infra-fleet',
+    badge: app.criticalUpsNodes.length + offlineInfrasCount.value,
+    alert: app.criticalUpsNodes.length > 0 || offlineInfrasCount.value > 0,
+  },
+  {
+    path: '/infra/jobs',
+    label: 'Jobs Queue',
+    key: 'infra-jobs',
+    badge: pendingComputeApprovalsCount.value,
+    alert: pendingComputeApprovalsCount.value > 0,
+  },
+]);
 
 function beginNav(path: string) {
   pendingNavPath.value = path;
@@ -1478,7 +1589,7 @@ const expiredIntegrationsCount = computed(
 const offlineInfrasCount = computed(
   () =>
     app.managedInfras.filter(
-      (m) => m.mode !== 'local_hosted' && m.health === 'offline'
+      (m) => m.mode !== 'local_hosted' && !app.isInfraReachableLocally(m) && m.health === 'offline'
     ).length
 );
 
@@ -1501,8 +1612,14 @@ const configNavItems = computed(() => [
     path: '/infra',
     label: 'Machines',
     key: 'infra',
-    badge: app.criticalUpsNodes.length + offlineInfrasCount.value,
-    alert: app.criticalUpsNodes.length > 0 || offlineInfrasCount.value > 0,
+    badge:
+      app.criticalUpsNodes.length +
+      offlineInfrasCount.value +
+      pendingComputeApprovalsCount.value,
+    alert:
+      app.criticalUpsNodes.length > 0 ||
+      offlineInfrasCount.value > 0 ||
+      pendingComputeApprovalsCount.value > 0,
   },
   {
     path: '/config/agents',
@@ -1922,95 +2039,155 @@ function cancelOAuthFlow() {
               </div>
 
               <nav class="sidebar-nav">
-                <RouterLink
-                  v-for="item in configNavItems"
-                  :key="item.path"
-                  :to="item.path"
-                  class="nav-link"
-                  :class="{ 'nav-link--active': isNavItemActive(item.path) }"
-                  @pointerenter="prefetchRoutePath(item.path)"
-                  @click="beginNav(item.path)"
-                >
-                  <span class="nav-icon" aria-hidden="true">
-                    <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                      <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                      <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                      <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                    </svg>
-                    <svg v-else-if="item.key === 'usage'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <rect x="2.5" y="4" width="15" height="4" rx="2" stroke="currentColor" stroke-width="1.5" />
-                      <path d="M8 4v4M13 4v4" stroke="currentColor" stroke-width="1.4" />
-                      <path d="M3.5 13.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.45" />
-                      <path d="M3.5 13.5h8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                      <path d="M3.5 16.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.7" />
-                    </svg>
-                    <svg v-else-if="item.key === 'infra'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <rect x="3" y="3.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
-                      <rect x="3" y="11.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
-                      <circle cx="6.2" cy="6" r="1" fill="currentColor" />
-                      <circle cx="6.2" cy="14" r="1" fill="currentColor" />
-                    </svg>
-                    <svg v-else-if="item.key === 'agents'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
-                      <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                    <svg v-else-if="item.key === 'integrations'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <circle cx="7" cy="10" r="3.2" stroke="currentColor" stroke-width="1.5" />
-                      <path d="M10.2 10H17M14.5 10v2.5M17 10v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                    </svg>
-                    <svg v-else-if="item.key === 'tools'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <path
-                        d="M10 2.8l6 2.4v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2l6-2.4Z"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <svg v-else-if="item.key === 'appearance'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
-                      <path d="M10 3v14" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
-                      <circle cx="7" cy="8" r="1.2" fill="currentColor" />
-                      <circle cx="13" cy="8" r="1.2" fill="currentColor" />
-                      <circle cx="13" cy="12" r="1.2" fill="currentColor" />
-                    </svg>
-                    <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <path
-                        d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <svg v-else-if="item.key === 'developer'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <path
-                        d="M7 6.5 3.5 10 7 13.5M13 6.5 16.5 10 13 13.5M11.2 4.5 8.8 15.5"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <svg v-else viewBox="0 0 20 20" width="17" height="17" fill="none">
-                      <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.5" />
-                      <path
-                        d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"
-                        stroke="currentColor"
-                        stroke-width="1.5"
-                        stroke-linecap="round"
-                      />
-                    </svg>
-                  </span>
-
-                  <span class="nav-label">{{ item.label }}</span>
-                  <span
-                    v-if="item.alert && item.badge > 0"
-                    class="nav-badge nav-badge--alert mono"
+                <div v-for="item in configNavItems" :key="item.path" class="sidebar-nav-group">
+                  <RouterLink
+                    :to="item.path"
+                    class="nav-link"
+                    :class="{
+                      'nav-link--active': isNavItemActive(item.path),
+                      'nav-link--parent-active':
+                        item.key === 'infra' &&
+                        isMachinesSectionActive &&
+                        !isNavItemActive(item.path),
+                    }"
+                    @pointerenter="prefetchRoutePath(item.path)"
+                    @click="beginNav(item.path)"
                   >
-                    {{ item.badge }}
-                  </span>
-                </RouterLink>
+                    <span class="nav-icon" aria-hidden="true">
+                      <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                        <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                        <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                        <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                      </svg>
+                      <svg v-else-if="item.key === 'usage'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <rect x="2.5" y="4" width="15" height="4" rx="2" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M8 4v4M13 4v4" stroke="currentColor" stroke-width="1.4" />
+                        <path d="M3.5 13.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.45" />
+                        <path d="M3.5 13.5h8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                        <path d="M3.5 16.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.7" />
+                      </svg>
+                      <svg v-else-if="item.key === 'infra'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <rect x="3" y="3.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                        <rect x="3" y="11.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                        <circle cx="6.2" cy="6" r="1" fill="currentColor" />
+                        <circle cx="6.2" cy="14" r="1" fill="currentColor" />
+                      </svg>
+                      <svg v-else-if="item.key === 'agents'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <svg v-else-if="item.key === 'integrations'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <circle cx="7" cy="10" r="3.2" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M10.2 10H17M14.5 10v2.5M17 10v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                      <svg v-else-if="item.key === 'tools'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <path
+                          d="M10 2.8l6 2.4v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2l6-2.4Z"
+                          stroke="currentColor"
+                          stroke-width="1.5"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                      <svg v-else-if="item.key === 'appearance'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M10 3v14" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
+                        <circle cx="7" cy="8" r="1.2" fill="currentColor" />
+                        <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+                        <circle cx="13" cy="12" r="1.2" fill="currentColor" />
+                      </svg>
+                      <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <path
+                          d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
+                          stroke="currentColor"
+                          stroke-width="1.5"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                      <svg v-else-if="item.key === 'developer'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <path
+                          d="M7 6.5 3.5 10 7 13.5M13 6.5 16.5 10 13 13.5M11.2 4.5 8.8 15.5"
+                          stroke="currentColor"
+                          stroke-width="1.5"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                      <svg v-else viewBox="0 0 20 20" width="17" height="17" fill="none">
+                        <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.5" />
+                        <path
+                          d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"
+                          stroke="currentColor"
+                          stroke-width="1.5"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    </span>
+
+                    <span class="nav-label">{{ item.label }}</span>
+                    <span
+                      v-if="item.alert && item.badge > 0 && !(item.key === 'infra' && isMachinesSectionActive)"
+                      class="nav-badge nav-badge--alert mono"
+                    >
+                      {{ item.badge }}
+                    </span>
+                    <svg
+                      v-if="item.key === 'infra'"
+                      viewBox="0 0 16 16"
+                      width="13"
+                      height="13"
+                      fill="none"
+                      class="nav-chevron"
+                      :class="{ 'nav-chevron--open': isMachinesSectionActive }"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M6 4l4 4-4 4"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </RouterLink>
+
+                  <div
+                    v-if="item.key === 'infra' && isMachinesSectionActive"
+                    class="sidebar-subnav"
+                    role="group"
+                    aria-label="Machines sub-navigation"
+                  >
+                    <RouterLink
+                      v-for="sub in machinesSubNavItems"
+                      :key="sub.path"
+                      :to="sub.path"
+                      class="subnav-link"
+                      :class="{ 'subnav-link--active': isNavItemActive(sub.path) }"
+                      @pointerenter="prefetchRoutePath(sub.path)"
+                      @click="beginNav(sub.path)"
+                    >
+                      <span class="subnav-icon" aria-hidden="true">
+                        <svg v-if="sub.key === 'infra-fleet'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                          <rect x="2.5" y="3" width="11" height="4" rx="1" stroke="currentColor" stroke-width="1.35" />
+                          <rect x="2.5" y="9" width="11" height="4" rx="1" stroke="currentColor" stroke-width="1.35" />
+                        </svg>
+                        <svg v-else viewBox="0 0 16 16" width="13" height="13" fill="none">
+                          <rect x="2" y="2.5" width="3.2" height="11" rx="0.9" stroke="currentColor" stroke-width="1.35" />
+                          <rect x="6.4" y="2.5" width="3.2" height="8" rx="0.9" stroke="currentColor" stroke-width="1.35" />
+                          <rect x="10.8" y="2.5" width="3.2" height="5.5" rx="0.9" stroke="currentColor" stroke-width="1.35" />
+                        </svg>
+                      </span>
+                      <span class="nav-label">{{ sub.label }}</span>
+                      <span
+                        v-if="sub.alert && sub.badge > 0"
+                        class="nav-badge nav-badge--alert mono"
+                      >
+                        {{ sub.badge }}
+                      </span>
+                    </RouterLink>
+                  </div>
+                </div>
               </nav>
             </aside>
 
@@ -2058,6 +2235,12 @@ function cancelOAuthFlow() {
     <!-- Command Palette (Cmd/Ctrl + K) -->
     <AeCommandPalette :open="app.commandPaletteOpen" @close="app.commandPaletteOpen = false" />
 
+    <!-- App-Wide Presentation & Annotation Overlay (Cmd/Ctrl + Shift + L) -->
+    <AePresentationOverlay
+      v-if="app.presentationOverlayOpen"
+      @close="app.presentationOverlayOpen = false"
+    />
+
     <!-- Post-Update "What's New" Screen (mounted at the root: the restart drops you back
          wherever you were working, not on the Updates page) -->
     <AeWhatsNewModal />
@@ -2082,6 +2265,8 @@ function cancelOAuthFlow() {
         !sessionExpiredGate
       "
       :session-expired="sessionExpiredGate"
+      @pointerdown.capture="firstRunUserInteracted = true"
+      @keydown.capture="firstRunUserInteracted = true"
       @close="dismissFirstRunModal"
     />
 
@@ -2535,6 +2720,11 @@ function cancelOAuthFlow() {
   flex: 1;
 }
 
+.sidebar-nav-group {
+  display: flex;
+  flex-direction: column;
+}
+
 .nav-link {
   position: relative;
   display: flex;
@@ -2568,6 +2758,64 @@ function cancelOAuthFlow() {
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: var(--ae-accent-primary);
+}
+
+.nav-link--parent-active {
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
+.nav-chevron {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+  transition: transform var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.nav-chevron--open {
+  transform: rotate(90deg);
+  color: var(--ae-accent-primary);
+}
+
+.sidebar-subnav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 18px;
+  padding-left: 10px;
+  border-left: 1px solid var(--ae-border-subtle);
+}
+
+.subnav-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  color: var(--ae-text-secondary);
+  font-size: 12.25px;
+  font-weight: 500;
+  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.subnav-link:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.subnav-link--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+}
+
+.subnav-icon {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .nav-icon {

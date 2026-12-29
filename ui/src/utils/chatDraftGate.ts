@@ -76,3 +76,75 @@ export function resolveInitialSelectedSessionKey(opts: {
   }
   return sessionKeys[0] ?? null;
 }
+
+export interface PendingDraftClearPayload {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  version: number;
+}
+
+export interface CollabDraftClearQueue {
+  /** Session keys whose clear has not yet been flushed over a live collab connection. */
+  readonly pendingDraftClears: Set<string>;
+  /** Records an offline clear to be flushed immediately upon collab reconnect. */
+  recordOfflineClear: (payload: PendingDraftClearPayload) => void;
+  /** Clears any pending offline clear or snapshot suppression when the user types new text. */
+  markLocalDraftEdited: (sessionKey: string) => void;
+  /** Flushes all pending offline clears via `publish` before stale snapshots can apply. */
+  flushOnReconnect: (
+    publish: (payload: PendingDraftClearPayload) => void
+  ) => PendingDraftClearPayload[];
+  /**
+   * Returns `true` when an incoming remote draft update/snapshot for `sessionKey` must be
+   * ignored so an offline-cleared (already sent) draft is never resurrected into the composer.
+   */
+  shouldIgnoreIncomingDraft: (sessionKey: string, fromSnapshot: boolean) => boolean;
+}
+
+/**
+ * Tracks collab draft clears performed while disconnected so they flush immediately upon
+ * reconnect BEFORE stale remote room snapshots can resurrect already-sent text.
+ */
+export function createCollabDraftClearQueue(): CollabDraftClearQueue {
+  const pendingPayloads = new Map<string, PendingDraftClearPayload>();
+  const pendingDraftClears = new Set<string>();
+  const suppressedSnapshotKeys = new Set<string>();
+
+  return {
+    pendingDraftClears,
+    recordOfflineClear(payload) {
+      pendingPayloads.set(payload.sessionKey, payload);
+      pendingDraftClears.add(payload.sessionKey);
+      suppressedSnapshotKeys.add(payload.sessionKey);
+    },
+    markLocalDraftEdited(sessionKey) {
+      pendingPayloads.delete(sessionKey);
+      pendingDraftClears.delete(sessionKey);
+      suppressedSnapshotKeys.delete(sessionKey);
+    },
+    flushOnReconnect(publish) {
+      if (pendingPayloads.size === 0) return [];
+      const entries = Array.from(pendingPayloads.values());
+      pendingPayloads.clear();
+      pendingDraftClears.clear();
+      for (const entry of entries) {
+        suppressedSnapshotKeys.add(entry.sessionKey);
+        publish(entry);
+      }
+      return entries;
+    },
+    shouldIgnoreIncomingDraft(sessionKey, fromSnapshot) {
+      if (pendingDraftClears.has(sessionKey)) {
+        return true;
+      }
+      if (fromSnapshot && suppressedSnapshotKeys.has(sessionKey)) {
+        return true;
+      }
+      if (!fromSnapshot) {
+        suppressedSnapshotKeys.delete(sessionKey);
+      }
+      return false;
+    },
+  };
+}

@@ -14,10 +14,10 @@ import {
  */
 
 test('finds a real agent_id', () => {
-  const refs = findAgentIdRefs('please ask panascais-data-cente-1-70bd666b to confirm');
+  const refs = findAgentIdRefs('please ask acme-data-cente-1-70bd666b to confirm');
   assert.deepEqual(
     refs.map((r) => r.id),
-    ['panascais-data-cente-1-70bd666b']
+    ['acme-data-cente-1-70bd666b']
   );
 });
 
@@ -94,10 +94,10 @@ test('an id inside an HTML attribute is left alone', () => {
   // File chips carry worktree paths, and a path can contain an agent_id. Rewriting it inside the
   // attribute would corrupt the markup instead of decorating anything.
   const html = markAgentIdCandidates(
-    '<button class="md-file-chip" data-path="/ws/panascais-data-cente-1-70bd666b/main">chip</button>'
+    '<button class="md-file-chip" data-path="/ws/acme-data-cente-1-70bd666b/main">chip</button>'
   );
   assert.equal(html.includes(AGENT_ID_CLASS), false, html);
-  assert.match(html, /data-path="\/ws\/panascais-data-cente-1-70bd666b\/main"/);
+  assert.match(html, /data-path="\/ws\/acme-data-cente-1-70bd666b\/main"/);
 });
 
 test('an id in text is still marked when tags are present around it', () => {
@@ -113,14 +113,14 @@ test('an id inside a code span is marked, since it still names a session', () =>
 
 const SESSIONS: Record<string, { name: string; runtime: string; status: string }> = {
   'aos-1-c6d91491': { name: 'AOS Worker', runtime: 'claude', status: 'idle' },
-  'panascais-data-cente-1-70bd666b': { name: 'DC Worker', runtime: 'agy', status: 'working' },
+  'acme-data-cente-1-70bd666b': { name: 'DC Worker', runtime: 'agy', status: 'working' },
 };
 const lookup = (id: string) => SESSIONS[id] ?? null;
 
 test('a draft reports what each id points at', () => {
-  const hints = describeAgentIdRefs('ask panascais-data-cente-1-70bd666b to confirm', lookup);
+  const hints = describeAgentIdRefs('ask acme-data-cente-1-70bd666b to confirm', lookup);
   assert.equal(hints.length, 1);
-  assert.equal(hints[0].id, 'panascais-data-cente-1-70bd666b');
+  assert.equal(hints[0].id, 'acme-data-cente-1-70bd666b');
   assert.equal(hints[0].resolved?.name, 'DC Worker');
   assert.equal(hints[0].resolved?.runtime, 'agy');
 });
@@ -135,12 +135,12 @@ test('an id that resolves to nothing is reported, not hidden', () => {
 
 test('a repeated id is reported once, in first-seen order', () => {
   const hints = describeAgentIdRefs(
-    'aos-1-c6d91491 then panascais-data-cente-1-70bd666b then aos-1-c6d91491',
+    'aos-1-c6d91491 then acme-data-cente-1-70bd666b then aos-1-c6d91491',
     lookup
   );
   assert.deepEqual(
     hints.map((h) => h.id),
-    ['aos-1-c6d91491', 'panascais-data-cente-1-70bd666b']
+    ['aos-1-c6d91491', 'acme-data-cente-1-70bd666b']
   );
 });
 

@@ -193,3 +193,147 @@ export function resolveFallbackVmFolderId(opts: {
   }
   return null;
 }
+
+const NATIVE_LOCAL_TERMINAL_HOST_IDS = new Set([
+  'local-default',
+  'local-workspace',
+  'local-pc',
+  'windows-host',
+]);
+
+/**
+ * Returns `true` only when a workspace/VM terminal actually executes on the connected daemon's
+ * own host (local shell, Windows host interop, or WSL distro) rather than on a remote peer daemon
+ * or SSH host.
+ *
+ * Federated peer terminals (e.g. `id: "peer__homelab-5ee2ef81__term_..."`, `host_id: "homelab-5ee2ef81"`)
+ * run a native shell (`transport: "local_shell"`) on that remote peer, so `transport === 'local_shell'`
+ * MUST NOT pull them into the local machine's session folder.
+ */
+export function isNativeDaemonTerminal(
+  term: { id?: string | null; host_id?: string | null; transport?: string | null },
+  localMachineInfraId?: string | null
+): boolean {
+  const id = (term.id ?? '').trim();
+  if (id.startsWith('peer__')) {
+    return false;
+  }
+
+  const hostId = (term.host_id ?? '').trim();
+  if (!hostId) {
+    return true;
+  }
+
+  const hostLower = hostId.toLowerCase();
+  if (
+    NATIVE_LOCAL_TERMINAL_HOST_IDS.has(hostLower) ||
+    hostLower.startsWith('wsl:') ||
+    hostLower.startsWith('wsl-')
+  ) {
+    return true;
+  }
+
+  const localId = (localMachineInfraId ?? '').trim();
+  if (localId && hostId === localId) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Resolves the currently selected terminal strictly within the active project's terminal list.
+ * Never falls back to terminals belonging to another project, preventing a terminal from
+ * Project A from sticking in Project B's content panel after switching projects.
+ */
+export function resolveActiveProjectTerminal<
+  T extends { id: string; project_id?: string | null },
+>(
+  selectedTerminalId: string | null | undefined,
+  activeProjectTerminals: ReadonlyArray<T>,
+  activeProjectId?: string | null
+): T | null {
+  if (!selectedTerminalId) return null;
+  const match = activeProjectTerminals.find((t) => t.id === selectedTerminalId) ?? null;
+  if (!match) return null;
+  if (activeProjectId && match.project_id && match.project_id !== activeProjectId) {
+    return null;
+  }
+  return match;
+}
+
+export interface ReconcileVmTerminalsOpts {
+  /** Infra/host IDs currently offline, degraded, or updating (retain their terminals across polls). */
+  busyOrUnhealthyHostIds?: ReadonlySet<string>;
+  /** All currently known managed infra IDs (peer terminals for removed infras can prune promptly). */
+  knownInfraIds?: ReadonlySet<string>;
+  /** Terminal IDs explicitly closed locally or via `terminal.closed` SSE (never resurrect). */
+  closedTerminalIds?: ReadonlySet<string>;
+  /** Mutable miss-counter map per terminal ID so transient busy-peer blips require consecutive misses. */
+  missCounts?: Map<string, number>;
+  /** How many consecutive missing polls before an online peer terminal is dropped (default 3). */
+  peerMissThreshold?: number;
+}
+
+/**
+ * Reconciles an incoming `/api/v1/terminals` poll against the client's current terminal list so
+ * terminals in the Sessions rail (and any open terminal pane) do not disappear when a remote
+ * machine gets busy, overloaded, or briefly misses a federated poll.
+ *
+ * Explicitly closed terminals (`closedTerminalIds`) are always removed immediately.
+ */
+export function reconcileVmTerminalsSnapshot<
+  T extends { id: string; host_id: string },
+>(
+  previous: ReadonlyArray<T>,
+  incoming: ReadonlyArray<T>,
+  opts: ReconcileVmTerminalsOpts = {}
+): T[] {
+  const closed = opts.closedTerminalIds;
+  const busyHosts = opts.busyOrUnhealthyHostIds;
+  const knownInfras = opts.knownInfraIds;
+  const misses = opts.missCounts;
+  const threshold = opts.peerMissThreshold ?? 3;
+
+  const incomingById = new Map<string, T>();
+  const out: T[] = [];
+  for (const term of incoming) {
+    if (closed?.has(term.id)) continue;
+    incomingById.set(term.id, term);
+    misses?.delete(term.id);
+    out.push(term);
+  }
+
+  for (const prev of previous) {
+    if (incomingById.has(prev.id)) continue;
+    if (closed?.has(prev.id)) {
+      misses?.delete(prev.id);
+      continue;
+    }
+
+    // 1. Host is currently busy / degraded / offline / updating -> retain unconditionally.
+    if (busyHosts?.has(prev.host_id)) {
+      misses?.set(prev.id, 0);
+      out.push(prev);
+      continue;
+    }
+
+    // 2. Federated peer terminal on a still-known host -> require `threshold` consecutive misses
+    //    before pruning so a single slow/overloaded poll never flickers or unmounts the terminal.
+    const isPeerTerm = prev.id.startsWith('peer__');
+    const hostStillKnown = !knownInfras || knownInfras.size === 0 || knownInfras.has(prev.host_id);
+    if (isPeerTerm && hostStillKnown && misses) {
+      const nextMiss = (misses.get(prev.id) ?? 0) + 1;
+      if (nextMiss < threshold) {
+        misses.set(prev.id, nextMiss);
+        out.push(prev);
+        continue;
+      }
+      misses.delete(prev.id);
+    } else {
+      misses?.delete(prev.id);
+    }
+  }
+
+  return out;
+}

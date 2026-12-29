@@ -1,20 +1,44 @@
 <script setup lang="ts">
 import { isEndedSessionResponse, SessionEndedError } from '../utils/sessionEnded';
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Terminal, type ILink } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
   resolveActiveTerminalTheme,
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
-import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
+import { buildTmuxWsUrl } from '@/utils/urlSafety';
+import {
+  createTerminalLinkHandler,
+  registerTerminalLinkProvider,
+} from '@/utils/terminalLinks';
+import {
+  copyTextToClipboard,
+  detectIsMac,
+  isCopyShortcut,
+  isPasteShortcut,
+  sanitizeTerminalPaste,
+} from '@/utils/terminalPaste';
+import {
+  clearPendingTerminalInput,
+  createPendingTerminalInputBuffer,
+  drainPendingTerminalInput,
+  enqueuePendingTerminalInput,
+  type PendingTerminalInputBuffer,
+} from '@/utils/terminalInputBuffer';
+import {
+  clearScheduledWrites,
+  enqueueScheduledWrite,
+  flushScheduledWritesNow,
+  isPaneForeground,
+} from '@/utils/tmuxWriteScheduler';
 
 /** Fixed for the lifetime of the page, so it is read once rather than per keystroke. */
 const isMacPlatform = detectIsMac(typeof navigator === 'undefined' ? undefined : navigator);
@@ -47,7 +71,20 @@ const hasReceivedOutput = ref(false);
 const attachCmd = ref('');
 const copied = ref(false);
 const copiedSelection = ref(false);
+const hasActiveSelection = ref(false);
+const canvasCtxMenu = ref<{ x: number; y: number; selection: string } | null>(null);
+let copiedSelectionTimer: ReturnType<typeof setTimeout> | null = null;
+function flashCopiedSelection() {
+  copiedSelection.value = true;
+  if (copiedSelectionTimer) clearTimeout(copiedSelectionTimer);
+  copiedSelectionTimer = setTimeout(() => {
+    copiedSelection.value = false;
+    copiedSelectionTimer = null;
+  }, 1400);
+}
 const recoveryBanner = ref<string | null>(null);
+/** Name of the remote machine this terminal is waiting on while its host is slow or unreachable. */
+const waitingHost = ref<string | null>(null);
 const rebuilding = ref(false);
 
 const TERM_FONT_KEY = 'metrodeck_term_font_size';
@@ -83,9 +120,23 @@ function adjustTermFontSize(delta: number) {
 }
 
 const MAX_WARM_PANES = isAndroid ? 3 : 8;
-const MOBILE_SCROLLBACK = 1500;
-const DESKTOP_SCROLLBACK = 5000;
-const ENSURE_TIMEOUT_MS = 6000;
+const MOBILE_SCROLLBACK = 600;
+const DESKTOP_SCROLLBACK = 2000;
+// Generous: preparing a remote terminal can mean recreating its tmux pane and resuming the agent on a
+// busy host, and the daemon's own forwarding to that host gives up at ~15s.
+const ENSURE_TIMEOUT_MS = 20000;
+const PEER_RETRY_BASE_MS = 2000;
+const PEER_RETRY_MAX_MS = 15000;
+
+/**
+ * The session lives on another machine that didn't answer. Opening the terminal against the connected
+ * daemon instead can never work (it only attaches its own tmux sessions), so wait and retry the host.
+ */
+class PeerUnavailableError extends Error {
+  constructor(readonly hostName: string) {
+    super(`${hostName} is not answering`);
+  }
+}
 const WS_CONNECT_TIMEOUT_MS = 8000;
 const TMUX_HISTORY_SETTLE_MS = 240;
 const TMUX_HISTORY_MAX_STREAM_MS = 1400;
@@ -93,7 +144,6 @@ const TMUX_HISTORY_FALLBACK_MS = 2800;
 const TMUX_RECOVER_FALLBACK_MS = 3600;
 const WS_RESIZE_DEBOUNCE_MS = 120;
 const TOUCH_SCROLL_STEP_PX = 22;
-const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
 interface TerminalPane {
   agentId: string;
@@ -114,6 +164,8 @@ interface TerminalPane {
   connectTimer: ReturnType<typeof setTimeout> | null;
   attachCmd: string;
   recoveryNote: string | null;
+  waitingOnHost: string | null;
+  peerRetries: number;
   recoveryTimer: ReturnType<typeof setTimeout> | null;
   lastSentCols: number;
   lastSentRows: number;
@@ -121,13 +173,16 @@ interface TerminalPane {
   lastUsedAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   pendingWrites: Array<Uint8Array | string>;
+  pendingBytes: number;
   writeRafId: number | null;
+  bgWriteTimer: ReturnType<typeof setTimeout> | null;
   termDataSeq: number;
   cleanupFns: Array<() => void>;
   disposed: boolean;
 }
 
 const panes = new Map<string, TerminalPane>();
+const pendingInputByAgent = new Map<string, PendingTerminalInputBuffer>();
 let resizeObs: ResizeObserver | null = null;
 let resizeRaf: number | null = null;
 let disposed = false;
@@ -159,7 +214,28 @@ function sendPaneInput(pane: TerminalPane | undefined | null, data: string): boo
     pane.ws.send(JSON.stringify({ type: 'input', data }));
     return true;
   }
+  if (
+    pane.connState === 'connecting' ||
+    (pane.ws && pane.ws.readyState === WebSocket.CONNECTING)
+  ) {
+    let buf = pendingInputByAgent.get(pane.agentId);
+    if (!buf) {
+      buf = createPendingTerminalInputBuffer();
+      pendingInputByAgent.set(pane.agentId, buf);
+    }
+    return enqueuePendingTerminalInput(buf, data);
+  }
   return false;
+}
+
+function flushPanePendingInput(pane: TerminalPane) {
+  if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (!buf) return;
+  const chunks = drainPendingTerminalInput(buf);
+  for (const data of chunks) {
+    pane.ws.send(JSON.stringify({ type: 'input', data }));
+  }
 }
 
 function sendActiveKey(data: string, withHaptic = true) {
@@ -254,6 +330,8 @@ function syncHeaderFromPane(pane: TerminalPane) {
     hasReceivedOutput.value = pane.hasReceivedOutput;
     attachCmd.value = pane.attachCmd;
     recoveryBanner.value = pane.recoveryNote;
+    waitingHost.value = pane.connState === 'connecting' ? pane.waitingOnHost : null;
+    hasActiveSelection.value = pane.term.hasSelection();
   }
 }
 
@@ -263,11 +341,14 @@ const tmuxHeaderStatus = computed<{
   spinning: boolean;
 }>(() => {
   if (rebuilding.value) {
-    return { label: 'rebuilding tmux history…', tone: 'sync', spinning: true };
+    return { label: 'rebuilding terminal history…', tone: 'sync', spinning: true };
+  }
+  if (connState.value === 'connecting' && waitingHost.value) {
+    return { label: `waiting for ${waitingHost.value}…`, tone: 'warn', spinning: true };
   }
   if (connState.value === 'connecting') {
     return {
-      label: hasReceivedOutput.value ? 'reconnecting tmux…' : 'connecting tmux…',
+      label: hasReceivedOutput.value ? 'reconnecting terminal…' : 'connecting terminal…',
       tone: 'warn',
       spinning: true,
     };
@@ -276,15 +357,15 @@ const tmuxHeaderStatus = computed<{
     return { label: 'session ended', tone: 'off', spinning: false };
   }
   if (connState.value === 'disconnected') {
-    return { label: 'reconnecting tmux…', tone: 'off', spinning: false };
+    return { label: 'reconnecting terminal…', tone: 'off', spinning: false };
   }
   if (historyState.value === 'loading') {
-    return { label: 'loading tmux history…', tone: 'sync', spinning: true };
+    return { label: 'loading terminal history…', tone: 'sync', spinning: true };
   }
   if (historyState.value === 'reloading') {
-    return { label: 'reloading tmux history…', tone: 'sync', spinning: true };
+    return { label: 'reloading terminal history…', tone: 'sync', spinning: true };
   }
-  return { label: 'tmux attached', tone: 'ok', spinning: false };
+  return { label: 'terminal attached', tone: 'ok', spinning: false };
 });
 
 const tmuxCanvasBanner = computed<{
@@ -293,11 +374,17 @@ const tmuxCanvasBanner = computed<{
 } | null>(() => {
   if (!props.agentId) return null;
   if (rebuilding.value) {
-    return { label: 'Rebuilding tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Rebuilding terminal history…', centered: !hasReceivedOutput.value };
+  }
+  if (connState.value === 'connecting' && waitingHost.value) {
+    return {
+      label: `Waiting for ${waitingHost.value} to answer… Retrying automatically.`,
+      centered: !hasReceivedOutput.value,
+    };
   }
   if (connState.value === 'connecting') {
     return {
-      label: hasReceivedOutput.value ? 'Reconnecting to tmux…' : 'Connecting to tmux…',
+      label: hasReceivedOutput.value ? 'Reconnecting to terminal…' : 'Connecting to terminal…',
       centered: !hasReceivedOutput.value,
     };
   }
@@ -309,15 +396,15 @@ const tmuxCanvasBanner = computed<{
   }
   if (connState.value === 'disconnected') {
     return {
-      label: 'Reconnecting to tmux…',
+      label: 'Reconnecting to terminal…',
       centered: !hasReceivedOutput.value,
     };
   }
   if (historyState.value === 'loading') {
-    return { label: 'Loading tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Loading terminal history…', centered: !hasReceivedOutput.value };
   }
   if (historyState.value === 'reloading') {
-    return { label: 'Reloading tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Reloading terminal history…', centered: !hasReceivedOutput.value };
   }
   return null;
 });
@@ -443,6 +530,11 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true, immediateWs = fa
 
 function flushPaneWrites(pane: TerminalPane) {
   pane.writeRafId = null;
+  if (pane.bgWriteTimer !== null) {
+    clearTimeout(pane.bgWriteTimer);
+    pane.bgWriteTimer = null;
+  }
+  pane.pendingBytes = 0;
   if (pane.disposed || pane.pendingWrites.length === 0) {
     pane.pendingWrites.length = 0;
     return;
@@ -481,22 +573,21 @@ function flushPaneWrites(pane: TerminalPane) {
 
 function enqueuePaneWrite(pane: TerminalPane, data: Uint8Array | string) {
   if (pane.disposed) return;
-  pane.pendingWrites.push(data);
-  if (pane.writeRafId === null) {
-    if (typeof requestAnimationFrame === 'function') {
-      pane.writeRafId = requestAnimationFrame(() => flushPaneWrites(pane));
-    } else {
-      flushPaneWrites(pane);
-    }
-  }
+  const foreground = isPaneForeground({
+    isActivePane: pane.agentId === props.agentId,
+    componentVisible: props.visible,
+    documentHidden: typeof document !== 'undefined' && document.hidden,
+  });
+  enqueueScheduledWrite(pane, data, foreground, () => flushPaneWrites(pane));
+}
+
+function flushPaneWritesImmediately(pane: TerminalPane) {
+  if (pane.disposed) return;
+  flushScheduledWritesNow(pane, () => flushPaneWrites(pane));
 }
 
 function clearPanePendingWrites(pane: TerminalPane) {
-  pane.pendingWrites.length = 0;
-  if (pane.writeRafId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(pane.writeRafId);
-    pane.writeRafId = null;
-  }
+  clearScheduledWrites(pane);
 }
 
 function closePaneSocket(pane: TerminalPane) {
@@ -526,6 +617,8 @@ function closePaneSocket(pane: TerminalPane) {
     }
     pane.ws = null;
   }
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (buf) clearPendingTerminalInput(buf);
 }
 
 function disposePane(pane: TerminalPane) {
@@ -583,12 +676,16 @@ async function resolveWsTargetForAgent(
   if (app.lastConnectedInfraId && agent.infra_id === app.lastConnectedInfraId) {
     return activeToken ? { authToken: activeToken } : {};
   }
+  const hostName =
+    app.managedInfras.find((i) => i.id === agent.infra_id)?.name?.trim() || 'the host machine';
   const controller = new AbortController();
   const ensureTimer = setTimeout(() => controller.abort(), ENSURE_TIMEOUT_MS);
   try {
     const base = settings.serverUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {};
     if (activeToken && isSafeBearerEndpoint(base)) headers.Authorization = `Bearer ${activeToken}`;
+    const loopbackToken = app.loopbackTokenForUrl(base);
+    if (loopbackToken) headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
     const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
       method: 'POST',
       headers,
@@ -597,31 +694,16 @@ async function resolveWsTargetForAgent(
     if (!resp.ok) {
       const body = await resp.json().catch(() => null);
       if (isEndedSessionResponse(resp.status, body)) throw new SessionEndedError(agentId);
+      throw new PeerUnavailableError(hostName);
     }
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => null)) as {
-        peer_base_url?: string;
-        peer_auth_token?: string;
-      } | null;
-      if (data?.peer_base_url && isSafeBearerEndpoint(data.peer_base_url)) {
-        let sameOrigin = false;
-        try {
-          sameOrigin = new URL(data.peer_base_url).origin === new URL(base).origin;
-        } catch {
-          sameOrigin = false;
-        }
-        const peerToken = data.peer_auth_token?.trim() || '';
-        return {
-          baseUrl: data.peer_base_url,
-          // Never forward the user's OIDC JWT (activeToken) to a different-origin peer_base_url.
-          // Pass empty string '' (not undefined) so nullish fallbacks never substitute settings.authToken.
-          authToken: peerToken || (sameOrigin ? activeToken || '' : ''),
-        };
-      }
-    }
+    // The session is ready on its host. Open the terminal through the daemon we're connected to,
+    // which relays it to that host, rather than straight at `peer_base_url`: the desktop web view
+    // can be blocked from plaintext LAN/Tailscale WebSockets (the attempt fails before any packet
+    // leaves), while the daemon reaches the host fine.
   } catch (err) {
-    if (err instanceof SessionEndedError) throw err;
-    // Fall back to default daemon URL (including timeout aborts)
+    if (err instanceof SessionEndedError || err instanceof PeerUnavailableError) throw err;
+    // Timeout or network failure reaching the connected daemon's ensure for a remote session.
+    throw new PeerUnavailableError(hostName);
   } finally {
     clearTimeout(ensureTimer);
   }
@@ -703,8 +785,11 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       }
       pane.connectingSince = 0;
       pane.connState = 'connected';
+      pane.waitingOnHost = null;
+      pane.peerRetries = 0;
       pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
       pane.firstByteAt = 0;
+      flushPanePendingInput(pane);
       schedulePaneHistoryFallback(pane, seq, TMUX_HISTORY_FALLBACK_MS);
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.
@@ -817,6 +902,20 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
         pane.connectingSince = 0;
         syncHeaderFromPane(pane);
         void app.refreshAll(true);
+        return;
+      }
+      if (err instanceof PeerUnavailableError) {
+        // Keep showing "waiting for <host>" and retry the host with backoff, never the local daemon.
+        pane.waitingOnHost = err.hostName;
+        pane.connectingSince = Date.now();
+        syncHeaderFromPane(pane);
+        const delay = Math.min(PEER_RETRY_BASE_MS * 2 ** pane.peerRetries, PEER_RETRY_MAX_MS);
+        pane.peerRetries += 1;
+        if (pane.reconnectTimer) clearTimeout(pane.reconnectTimer);
+        pane.reconnectTimer = setTimeout(() => {
+          pane.reconnectTimer = null;
+          if (seq === pane.connectSeq && !disposed && !pane.disposed) connectPane(pane, false);
+        }, delay);
         return;
       }
       openSocket({});
@@ -1039,78 +1138,17 @@ function attachAndroidTextareaFixes(pane: TerminalPane) {
   });
 }
 
+function openTmuxTerminalLink(url: string) {
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(url);
+    triggerHaptic('tick');
+  } else {
+    void openExternalUrl(url);
+  }
+}
+
 function registerTmuxLinkProvider(pane: TerminalPane) {
-  const disposable = pane.term.registerLinkProvider({
-    provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
-      const buf = pane.term.buffer.active;
-      const lineIdx = bufferLineNumber - 1;
-      if (lineIdx < 0 || lineIdx >= buf.length) {
-        callback(undefined);
-        return;
-      }
-
-      // Join soft-wrapped logical lines so long URLs wrapping across narrow screens remain clickable
-      let firstIdx = lineIdx;
-      while (firstIdx > 0 && buf.getLine(firstIdx)?.isWrapped) {
-        firstIdx -= 1;
-      }
-      let lastIdx = lineIdx;
-      while (lastIdx + 1 < buf.length && buf.getLine(lastIdx + 1)?.isWrapped) {
-        lastIdx += 1;
-      }
-
-      let fullText = '';
-      for (let r = firstIdx; r <= lastIdx; r++) {
-        const l = buf.getLine(r);
-        if (!l) continue;
-        fullText += l.translateToString(r === lastIdx);
-      }
-
-      const cols = Math.max(1, pane.term.cols);
-      const links: ILink[] = [];
-      TMUX_URL_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = TMUX_URL_RE.exec(fullText)) !== null) {
-        const raw = match[0];
-        const candidate = raw.replace(/[.,;:!?]+$/, '');
-        const url = safeHttpUrl(candidate);
-        if (!url) continue;
-
-        const startOffset = match.index;
-        const endOffset = startOffset + candidate.length - 1;
-        const startY = firstIdx + 1 + Math.floor(startOffset / cols);
-        const startX = (startOffset % cols) + 1;
-        const endY = firstIdx + 1 + Math.floor(endOffset / cols);
-        const endX = (endOffset % cols) + 1;
-
-        if (bufferLineNumber < startY || bufferLineNumber > endY) continue;
-
-        links.push({
-          range: {
-            start: { x: startX, y: startY },
-            end: { x: endX, y: endY },
-          },
-          text: url,
-          decorations: {
-            pointerCursor: true,
-            underline: true,
-          },
-          activate(_ev: MouseEvent, text: string) {
-            const safe = safeHttpUrl(text);
-            if (!safe) return;
-            if (isAndroidNativeApp()) {
-              openAuthBrowser(safe);
-            } else {
-              window.open(safe, '_blank', 'noopener,noreferrer');
-            }
-          },
-        });
-      }
-
-      callback(links.length > 0 ? links : undefined);
-    },
-  });
-
+  const disposable = registerTerminalLinkProvider(pane.term, openTmuxTerminalLink);
   pane.cleanupFns.push(() => disposable.dispose());
 }
 
@@ -1129,7 +1167,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   poolEl.value.appendChild(el);
 
   const term = new Terminal({
-    cursorBlink: !isAndroid,
+    cursorBlink: !isAndroid && props.visible && agentId === props.agentId,
     cursorStyle: 'bar',
     fontFamily: settings.resolvedMonoFontStack,
     fontSize: termFontSize.value,
@@ -1138,6 +1176,8 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     fontWeightBold: '700',
     minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     scrollback: isAndroid ? MOBILE_SCROLLBACK : DESKTOP_SCROLLBACK,
+    macOptionClickForcesSelection: true,
+    linkHandler: createTerminalLinkHandler(openTmuxTerminalLink),
     theme: currentTerminalTheme(),
   });
 
@@ -1164,6 +1204,8 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     connectTimer: null,
     attachCmd: '',
     recoveryNote: null,
+    waitingOnHost: null,
+    peerRetries: 0,
     recoveryTimer: null,
     lastSentCols: 0,
     lastSentRows: 0,
@@ -1171,17 +1213,39 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     lastUsedAt: Date.now(),
     reconnectTimer: null,
     pendingWrites: [],
+    pendingBytes: 0,
     writeRafId: null,
+    bgWriteTimer: null,
     termDataSeq: 0,
     cleanupFns: [],
     disposed: false,
   };
 
-  // Hand the paste shortcut back to the browser. Returning `false` here makes xterm bail out of
-  // its keydown handler before it cancels the event, so the native `paste` fires and our capture-phase
-  // paste sanitizer below strips bracketed-paste breakout markers / control chars before calling
-  // `term.paste(cleaned)`. Without this, Ctrl+V was turned into `0x16` and printed `^V`.
+  // Hand copy/paste shortcuts back cleanly:
+  // - Ctrl+C (when text is selected), Ctrl+Shift+C, and Cmd+C copy the xterm selection directly
+  //   with a non-HTTPS / WebView fallback instead of sending `^C` (SIGINT).
+  // - Returning `false` for paste shortcuts makes xterm bail out before cancelling keydown so
+  //   the native `paste` fires and our capture-phase sanitizer cleans it before `term.paste()`.
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCopiedText = '';
+  const triggerInstantCopy = (force = false) => {
+    if (!term.hasSelection()) return;
+    const text = term.getSelection();
+    if (!text || (!force && text === lastCopiedText)) return;
+    lastCopiedText = text;
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) flashCopiedSelection();
+    });
+  };
+
   term.attachCustomKeyEventHandler((ev) => {
+    if (isCopyShortcut(ev, isMacPlatform, term.hasSelection())) {
+      ev.preventDefault();
+      if (term.hasSelection()) {
+        triggerInstantCopy(true);
+      }
+      return false;
+    }
     if (isPasteShortcut(ev, isMacPlatform)) return false;
     return true;
   });
@@ -1198,9 +1262,23 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
         term.paste(cleaned);
       }
     };
+    const onCopyCapture = (ev: ClipboardEvent) => {
+      if (!term.hasSelection()) return;
+      const sel = term.getSelection();
+      if (!sel) return;
+      if (ev.clipboardData) {
+        ev.clipboardData.setData('text/plain', sel);
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        lastCopiedText = sel;
+        flashCopiedSelection();
+      }
+    };
     ta.addEventListener('paste', onPasteCapture, true);
+    ta.addEventListener('copy', onCopyCapture, true);
     pane.cleanupFns.push(() => {
       ta.removeEventListener('paste', onPasteCapture, true);
+      ta.removeEventListener('copy', onCopyCapture, true);
     });
   }
 
@@ -1213,33 +1291,24 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   attachMobileTouchScroll(pane);
   registerTmuxLinkProvider(pane);
 
-  // Select -> instant copy to clipboard (mouse drag, Shift+drag, double/triple-click)
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastCopiedText = '';
-  const triggerInstantCopy = () => {
-    if (!term.hasSelection()) return;
-    const text = term.getSelection();
-    if (!text || text === lastCopiedText) return;
-    lastCopiedText = text;
-    void navigator.clipboard?.writeText(text).then(() => {
-      copiedSelection.value = true;
-      setTimeout(() => {
-        copiedSelection.value = false;
-      }, 1400);
-    }).catch(() => {});
-  };
+  // Select -> instant copy to clipboard (mouse drag, Shift/Option+drag, double/triple-click)
   term.onSelectionChange(() => {
     if (copyTimer) clearTimeout(copyTimer);
-    if (!term.hasSelection()) {
+    const selected = term.hasSelection();
+    if (agentId === activeAgentId.value) {
+      hasActiveSelection.value = selected;
+    }
+    if (!selected) {
       lastCopiedText = '';
       return;
     }
-    copyTimer = setTimeout(triggerInstantCopy, 180);
+    copyTimer = setTimeout(() => triggerInstantCopy(false), 180);
   });
-  const onMouseUp = () => {
+  const onMouseUp = (ev: MouseEvent) => {
+    if (ev.button === 2) return;
     if (copyTimer) clearTimeout(copyTimer);
     if (term.hasSelection()) {
-      triggerInstantCopy();
+      triggerInstantCopy(false);
     }
   };
   el.addEventListener('mouseup', onMouseUp);
@@ -1272,6 +1341,17 @@ function reclaimPaneGeometry(pane: TerminalPane) {
   pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
 }
 
+function syncPaneCursorBlink(activeAgentId: string | null) {
+  const allowBlink = !isAndroid && props.visible;
+  for (const p of panes.values()) {
+    if (p.disposed) continue;
+    const shouldBlink = allowBlink && p.agentId === activeAgentId;
+    if (p.term.options.cursorBlink !== shouldBlink) {
+      p.term.options.cursorBlink = shouldBlink;
+    }
+  }
+}
+
 function activateSession(agentId: string) {
   if (!agentId || disposed || !poolEl.value) return;
   if (!props.visible) return;
@@ -1283,8 +1363,10 @@ function activateSession(agentId: string) {
     const isActive = p.agentId === agentId;
     p.el.classList.toggle('tmux-pane--active', isActive);
   }
+  syncPaneCursorBlink(agentId);
 
   syncHeaderFromPane(pane);
+  flushPaneWritesImmediately(pane);
 
   const stuckConnecting =
     pane.connState === 'connecting' &&
@@ -1377,6 +1459,10 @@ function handleVisibilityChange() {
   if (document.visibilityState === 'visible') {
     clearMobileHideSuspendTimer();
     if (props.visible) {
+      const active = panes.get(props.agentId);
+      if (active && !active.disposed) {
+        flushPaneWritesImmediately(active);
+      }
       kickActiveIfStuck();
     }
   } else {
@@ -1430,6 +1516,8 @@ async function rebuildFromTranscript() {
     const tok = target.authToken || settings.authToken;
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (tok) headers.Authorization = `Bearer ${tok}`;
+    const loopbackToken = app.loopbackTokenForUrl(base);
+    if (loopbackToken) headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
     await fetch(
       `${base}/api/v1/agents/${encodeURIComponent(props.agentId)}/tmux/recover`,
       {
@@ -1454,15 +1542,76 @@ function focusActive() {
 
 async function copyAttachCommand() {
   if (!attachCmd.value) return;
-  try {
-    await navigator.clipboard.writeText(attachCmd.value);
+  const ok = await copyTextToClipboard(attachCmd.value);
+  if (ok) {
     copied.value = true;
     setTimeout(() => {
       copied.value = false;
     }, 1800);
-  } catch {
-    // ignore clipboard failures
   }
+}
+
+function getActivePane(): TerminalPane | undefined {
+  return panes.get(props.agentId);
+}
+
+function copyActiveSelection() {
+  const pane = getActivePane();
+  if (!pane) return;
+  const sel = pane.term.getSelection();
+  if (!sel) return;
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) flashCopiedSelection();
+  });
+}
+
+function openTmuxContextMenu(ev: MouseEvent) {
+  const pane = getActivePane();
+  const menuW = 216;
+  const menuH = 220;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  const selection = pane?.term.getSelection() ?? '';
+  canvasCtxMenu.value = { x, y, selection };
+}
+
+function closeTmuxContextMenu() {
+  canvasCtxMenu.value = null;
+}
+
+function ctxCopySelection() {
+  const pane = getActivePane();
+  const sel = canvasCtxMenu.value?.selection || pane?.term.getSelection() || '';
+  closeTmuxContextMenu();
+  if (!sel) return;
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) flashCopiedSelection();
+  });
+  pane?.term.focus();
+}
+
+function ctxPasteClipboard() {
+  closeTmuxContextMenu();
+  const pane = getActivePane();
+  if (!pane) return;
+  void navigator.clipboard
+    ?.readText()
+    .then((txt) => {
+      const cleaned = sanitizeTerminalPaste(txt ?? '');
+      if (cleaned) pane.term.paste(cleaned);
+    })
+    .catch(() => {});
+  pane.term.focus();
+}
+
+function ctxSelectAll() {
+  closeTmuxContextMenu();
+  const pane = getActivePane();
+  pane?.term.selectAll();
+  if (pane?.term.hasSelection()) {
+    hasActiveSelection.value = true;
+  }
+  pane?.term.focus();
 }
 
 onMounted(() => {
@@ -1495,6 +1644,7 @@ onActivated(() => {
   if (disposed || !props.visible || !props.agentId) return;
   const pane = panes.get(props.agentId);
   if (!pane || pane.disposed) return;
+  flushPaneWritesImmediately(pane);
   void nextTick(() => {
     requestAnimationFrame(() => {
       if (disposed || pane.disposed || !props.visible) return;
@@ -1529,6 +1679,7 @@ watch(
     } else {
       if (prevId) panes.get(prevId)?.term.blur();
       if (nextId) panes.get(nextId)?.term.blur();
+      syncPaneCursorBlink(null);
       // On mobile/touch viewports, suspend tmux WebSockets shortly after switching back to Chat
       // so background PTY streams don't keep cellular/Wi-Fi radios awake while reading Chat.
       if (isTouchViewport.value && mobileHideSuspendTimer === null) {
@@ -1643,7 +1794,21 @@ onUnmounted(() => {
       </div>
 
       <div class="tmux-strip__right">
-        <span v-if="copiedSelection" class="tmux-copied-pill mono">Copied</span>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :class="{ 'tmux-copied-pill': copiedSelection }"
+          :title="
+            isMacPlatform
+              ? 'Copy selected text (Cmd+C — hold Option while dragging if app mouse mode is active)'
+              : 'Copy selected text (Ctrl+C / Ctrl+Shift+C — hold Shift while dragging if app mouse mode is active)'
+          "
+          :disabled="!hasActiveSelection && !copiedSelection"
+          @mousedown.prevent
+          @click="copyActiveSelection"
+        >
+          {{ copiedSelection ? 'Copied' : 'Copy' }}
+        </button>
         <div class="tmux-font-controls" role="group" aria-label="Terminal font size">
           <button
             type="button"
@@ -1679,7 +1844,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="ae-btn ae-btn--ghost ae-btn--sm"
-          title="Clear local terminal glitches and force a clean full-width tmux redraw"
+          title="Clear local terminal glitches and force a clean full-width terminal redraw"
           @click="redrawActive"
         >
           Redraw
@@ -1687,7 +1852,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="ae-btn ae-btn--ghost ae-btn--sm"
-          title="Rebuild tmux session cleanly from its saved conversation transcript"
+          title="Rebuild terminal session cleanly from its saved conversation transcript"
           :disabled="rebuilding"
           @click="rebuildFromTranscript"
         >
@@ -1711,7 +1876,64 @@ onUnmounted(() => {
         :class="{ 'tmux-pool--touch': showMobileKeybar }"
         :data-active-agent="activeAgentId"
         @click="focusActive"
+        @contextmenu.prevent.stop="openTmuxContextMenu"
       />
+      <Teleport to="body">
+        <div
+          v-if="canvasCtxMenu"
+          class="tmux-ctx-backdrop"
+          @click="closeTmuxContextMenu"
+          @contextmenu.prevent="closeTmuxContextMenu"
+        >
+          <div
+            class="tmux-ctx-menu"
+            role="menu"
+            aria-label="Terminal actions"
+            :style="{ left: `${canvasCtxMenu.x}px`, top: `${canvasCtxMenu.y}px` }"
+            @click.stop
+          >
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              :disabled="!canvasCtxMenu.selection"
+              @click="ctxCopySelection"
+            >
+              <span>Copy Selection</span>
+              <span class="tmux-ctx-kbd mono">{{ isMacPlatform ? '⌘C' : 'Ctrl+C' }}</span>
+            </button>
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="ctxPasteClipboard"
+            >
+              <span>Paste</span>
+              <span class="tmux-ctx-kbd mono">{{ isMacPlatform ? '⌘V' : 'Ctrl+V' }}</span>
+            </button>
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="ctxSelectAll"
+            >
+              <span>Select All</span>
+            </button>
+            <div class="tmux-ctx-sep" />
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="
+                closeTmuxContextMenu();
+                redrawActive();
+              "
+            >
+              <span>Redraw</span>
+            </button>
+          </div>
+        </div>
+      </Teleport>
       <Transition name="tmux-status-fade">
         <div
           v-if="tmuxCanvasBanner"
@@ -2092,6 +2314,7 @@ onUnmounted(() => {
   pointer-events: none;
   z-index: 0;
   overflow: hidden;
+  contain: strict;
 }
 
 .tmux-pool :deep(.tmux-pane.tmux-pane--active) {
@@ -2232,5 +2455,60 @@ onUnmounted(() => {
   border-color: var(--ae-accent-border);
   background: var(--ae-accent-primary-soft);
   color: var(--ae-accent-primary);
+}
+
+.tmux-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 4200;
+}
+
+.tmux-ctx-menu {
+  position: fixed;
+  width: 216px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  box-shadow: var(--ae-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.36));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tmux-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tmux-ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+}
+
+.tmux-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.tmux-ctx-kbd {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+}
+
+.tmux-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--ae-border-subtle);
 }
 </style>

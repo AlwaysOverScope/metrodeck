@@ -73,5 +73,27 @@ describe('canvasDrop', () => {
     assert.deepEqual(getDefaultNodeDimensions('shape', 'diamond'), { w: 148, h: 148 });
     assert.deepEqual(getDefaultNodeDimensions('shape', 'database'), { w: 164, h: 124 });
     assert.deepEqual(getDefaultNodeDimensions('mermaid'), { w: 380, h: 240 });
+    assert.deepEqual(getDefaultNodeDimensions('table'), { w: 460, h: 220 });
+
+    const droppedTable = classifyDroppedPayload({
+      text: '| Service | Tier |\n| --- | --- |\n| Auth | P0 |',
+    });
+    assert.equal(droppedTable?.type, 'table');
+    assert.ok(droppedTable?.text.includes('| Auth | P0 |'));
+
+    assert.deepEqual(getDefaultNodeDimensions('api_flow'), { w: 760, h: 460 });
+    const droppedFlow = classifyDroppedPayload({
+      text: JSON.stringify({
+        version: 1,
+        title: 'Drop Flow',
+        services: [
+          { id: 'c', name: 'Client' },
+          { id: 's', name: 'Server' },
+        ],
+        steps: [{ id: 's1', from: 'c', to: 's', method: 'GET', label: '/ping' }],
+      }),
+    });
+    assert.equal(droppedFlow?.type, 'api_flow');
+    assert.ok(droppedFlow?.text.includes('/ping'));
   });
 });

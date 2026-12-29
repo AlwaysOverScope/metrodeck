@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 
 use metrodeck_protocol::{
-    AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode,
+    AgentSessionSpec, ApprovalItem, ClawtreeSession, HealthState, InfraAuthMode,
     ManagedInfraSpec, SpawnAgentRequest,
 };
 use serde_json::{json, Value};
@@ -31,6 +31,21 @@ pub struct PeerDaemon {
     pub hosts: Vec<String>,
     pub auth_mode: InfraAuthMode,
     pub configured_auth_mode: InfraAuthMode,
+    pub oidc_issuer: Option<String>,
+}
+
+pub(crate) const MAX_PEER_TICKET_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_PEER_INFO_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PEER_LIST_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Security (FED-R8-H2): Read an HTTP response body with a strict upper bound (`max_bytes`)
+/// and deserialize JSON, preventing OOM from unbounded `resp.json().await` calls.
+pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON response: {e}"))
 }
 
 // Route security lives in `crate::net_routes`, the single networking policy. These wrappers keep
@@ -65,12 +80,37 @@ pub(crate) async fn is_secure_oidc_peer_transport(raw: &str) -> bool {
 struct CachedPeerEntry {
     checked_at: Instant,
     peer: Option<PeerDaemon>,
+    consecutive_failures: u32,
+    probing: bool,
 }
 
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 static PEER_CACHE: OnceLock<Mutex<HashMap<String, CachedPeerEntry>>> = OnceLock::new();
+static PEER_REPORTED_VERSIONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static REMOTE_SESSION_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
 static REMOTE_APPROVAL_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
+
+fn peer_reported_versions() -> &'static Mutex<HashMap<String, String>> {
+    PEER_REPORTED_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_peer_reported_version(infra_id: &str, version: &str) {
+    let clean = version.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let mut guard = peer_reported_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(infra_id.to_string(), clean.to_string());
+}
+
+fn get_peer_reported_version(infra_id: &str) -> Option<String> {
+    let guard = peer_reported_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(infra_id).cloned()
+}
 
 pub fn daemon_instance_id() -> &'static str {
     INSTANCE_ID
@@ -80,6 +120,222 @@ pub fn daemon_instance_id() -> &'static str {
 
 fn peer_cache() -> &'static Mutex<HashMap<String, CachedPeerEntry>> {
     PEER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear all cached peer discovery entries and reset offline backoff timers.
+pub fn invalidate_peer_cache() {
+    let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+}
+
+/// Clear cached peer discovery entries for a single `infra_id` so the next probe runs immediately.
+pub(crate) fn invalidate_peer_cache_for_infra(infra_id: &str) {
+    let prefix = format!("{infra_id}|");
+    let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|k, _| !k.starts_with(&prefix));
+}
+
+/// Snapshot of live peer health (`Some(true)` online, `Some(false)` offline, `None` not yet probed)
+/// and the latest daemon version reported by the peer's `/health` endpoint.
+pub(crate) fn live_peer_cache_snapshot(infra_id: &str) -> (Option<bool>, Option<String>) {
+    let prefix = format!("{infra_id}|");
+    let live_online = {
+        let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // Several entries can share the prefix when the infra's endpoint list changed (each list
+        // is its own cache key). Use the most recently checked one: picking the first in hash-map
+        // order could report a leftover failure for a peer that is answering right now.
+        cache
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .max_by_key(|(_, entry)| entry.checked_at)
+            .and_then(|(_, entry)| {
+                if entry.peer.is_some() {
+                    Some(true)
+                } else if entry.consecutive_failures > 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+    };
+    let live_version = get_peer_reported_version(infra_id);
+    (live_online, live_version)
+}
+
+fn offline_peer_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 | 1 => Duration::from_secs(4),
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+fn sync_peer_probe_result_to_store(
+    state: &AppState,
+    infra_id: &str,
+    prev_online: Option<bool>,
+    now_online: bool,
+    reported_version: Option<&str>,
+) {
+    let Ok(mut spec) = state.store.get_managed_infra(infra_id) else {
+        return;
+    };
+    let clean_ver = reported_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let now = chrono::Utc::now();
+
+    if now_online {
+        let version_changed = clean_ver.is_some() && spec.version.as_deref() != clean_ver;
+        let was_not_healthy = spec.health != HealthState::Healthy;
+        let reconnected = prev_online != Some(true);
+        let mut cleared_updating = false;
+        if crate::updater::is_active_update_state(
+            spec.metadata.get("update_state").map(String::as_str),
+        ) {
+            let elapsed_secs = spec
+                .metadata
+                .get("update_started_at")
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds())
+                .unwrap_or(999);
+            // Do not prematurely wipe `update_state` while the peer is still continuously online
+            // on its old version (e.g. downloading/verifying a release tarball). Clear once it
+            // comes back on a new version, reconnects after a restart drop, or passes the 180s TTL.
+            if version_changed || prev_online == Some(false) || elapsed_secs >= 180 {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
+                spec.metadata.remove("update_message");
+                spec.metadata.remove("update_target_version");
+                cleared_updating = true;
+            }
+        }
+        if version_changed || was_not_healthy || cleared_updating || reconnected {
+            if let Some(v) = clean_ver {
+                spec.version = Some(v.to_string());
+            }
+            spec.health = HealthState::Healthy;
+            spec.last_seen_at = Some(now);
+            spec.updated_at = now;
+            let _ = state.store.update_managed_infra_if_exists(spec.clone());
+        }
+        if reconnected || version_changed || was_not_healthy || cleared_updating {
+            crate::vm_terminal::invalidate_peer_terminals_cache_for_db(&state.config.db_path);
+            let _ = state.store.append_event(
+                "infra.health_changed",
+                Some(spec.id.clone()),
+                None,
+                json!({
+                    "infra_id": spec.id,
+                    "name": spec.name,
+                    "health": "healthy",
+                    "version": spec.version,
+                    "peer_reconnected": reconnected,
+                    "update_state": spec.metadata.get("update_state"),
+                    "update_started_at": spec.metadata.get("update_started_at"),
+                }),
+            );
+        }
+    } else if prev_online == Some(true) || spec.health == HealthState::Healthy {
+        spec.health = HealthState::Offline;
+        if crate::updater::is_active_update_state(
+            spec.metadata.get("update_state").map(String::as_str),
+        ) {
+            let elapsed_secs = spec
+                .metadata
+                .get("update_started_at")
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds())
+                .unwrap_or(999);
+            if elapsed_secs >= 180 {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
+                spec.metadata.remove("update_message");
+                spec.metadata.remove("update_target_version");
+            } else {
+                spec.metadata
+                    .insert("update_state".into(), "restarting".into());
+            }
+        }
+        spec.updated_at = now;
+        let _ = state.store.update_managed_infra_if_exists(spec.clone());
+        let _ = state.store.append_event(
+            "infra.health_changed",
+            Some(spec.id.clone()),
+            None,
+            json!({
+                "infra_id": spec.id,
+                "name": spec.name,
+                "health": "offline",
+                "version": spec.version,
+                "peer_reconnected": false,
+                "update_state": spec.metadata.get("update_state"),
+                "update_started_at": spec.metadata.get("update_started_at"),
+            }),
+        );
+    }
+}
+
+fn peer_discovery_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn shared_peer_lan_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(15), false))
+        .clone()
+}
+
+fn shared_peer_long_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(60), false))
+        .clone()
+}
+
+fn shared_peer_get_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(15), false))
+        .clone()
+}
+
+fn shared_peer_probe_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(3000), false))
+        .clone()
+}
+
+fn shared_peer_fast_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(2500), false))
+        .clone()
+}
+
+/// Inspect a JWT's unverified `exp` claim to proactively refresh expiring OIDC tokens before
+/// peer calls start returning `401 Unauthorized` and starving federated session caches.
+pub(crate) fn jwt_expires_within_secs(token: &str, margin_secs: i64) -> bool {
+    use base64::Engine as _;
+    let mut parts = token.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    exp <= chrono::Utc::now().timestamp() + margin_secs
 }
 
 fn session_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
@@ -113,7 +369,11 @@ fn record_remote_session_route_checked(state: &AppState, agent_id: &str, peer: &
     let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(agent_id) {
         if existing.infra_id != peer.infra_id {
-            return false;
+            // Allow updating a stale route if the previous infra_id was consolidated/deleted
+            // (so sessions are never silently hidden until daemon restart).
+            if state.store.get_managed_infra(&existing.infra_id).is_ok() {
+                return false;
+            }
         }
     }
     guard.insert(agent_id.to_string(), peer.clone());
@@ -123,6 +383,20 @@ fn record_remote_session_route_checked(state: &AppState, agent_id: &str, peer: &
 pub fn forget_remote_session_route(agent_id: &str) {
     let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
     guard.remove(agent_id);
+}
+
+/// Security (FED-R8-H1): Only forget a remote session route if it is owned by `peer_infra_id`,
+/// preventing a compromised or stale peer from evicting another peer's active session route.
+pub fn forget_remote_session_route_for_peer(agent_id: &str, peer_infra_id: &str) -> bool {
+    let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .get(agent_id)
+        .is_some_and(|existing| existing.infra_id == peer_infra_id)
+    {
+        guard.remove(agent_id);
+        return true;
+    }
+    false
 }
 
 pub fn cached_remote_session_route(agent_id: &str) -> Option<PeerDaemon> {
@@ -273,7 +547,8 @@ fn pick_peer_endpoint(
 ) -> Option<(String, InfraAuthMode)> {
     let needs_secure = configured == InfraAuthMode::Oidc;
     // The app opens terminal WebSockets straight to this URL, so after credential safety prefer an
-    // address its web view can open over plaintext (an IP literal rather than a MagicDNS name).
+    // address its web view can open over plaintext (a MagicDNS name rather than a mesh IP, which
+    // macOS ATS blocks; see `net_routes::webview_blocks_plaintext`).
     reachable.sort_by_key(|(idx, url, _, secure)| {
         (needs_secure && !*secure, crate::net_routes::webview_blocks_plaintext(url), *idx)
     });
@@ -281,70 +556,127 @@ fn pick_peer_endpoint(
 }
 
 async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
     let urls = collect_daemon_candidate_urls(infra);
     if urls.is_empty() {
         return None;
     }
-    let client =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1500), false).ok()?;
+    let client = shared_peer_probe_client().ok()?;
     let my_id = my_instance_id.to_string();
     let hosts = collect_hosts(infra);
     let fallback_auth = crate::infra_registry::effective_infra_auth_mode(infra);
 
-    // Probe all candidate URLs in parallel so LAN responds in <10ms at home and
-    // Tailscale MagicDNS responds quickly on the road without waiting on unreachable LAN IPs.
-    let futs = urls.into_iter().enumerate().map(|(idx, url)| {
-        let client = client.clone();
-        let my_id = my_id.clone();
-        async move {
-            // Security (SRV-R6-H1): Pre-validate candidate URL before sending any HTTP request
-            // so literal metadata IPs (169.254.169.254, [fd00:ec2::254], 100.100.100.200) are blocked.
-            if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
-                return None;
-            }
-            let health_url = format!("{url}/health");
-            let resp = client.get(&health_url).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body = resp.json::<Value>().await.ok()?;
-            let is_core_daemon =
-                body.get("service").and_then(Value::as_str) == Some("metrodeck");
-            if !is_core_daemon {
-                // Standalone ae-infra (:8430) — skip, do not fail the whole node.
-                return None;
-            }
-            if body.get("instance_id").and_then(Value::as_str) == Some(my_id.as_str()) {
-                // Self-loop guard: never federate with our own process.
-                return None;
-            }
-            let reported_auth = body
-                .get("auth_mode")
-                .and_then(Value::as_str)
-                .and_then(parse_auth_mode_str);
-            let secure = is_secure_oidc_peer_transport(&url).await;
-            // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
-            // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
-            let auth_mode = match reported_auth {
-                Some(InfraAuthMode::Oidc) if fallback_auth == InfraAuthMode::Oidc && secure =>
-                {
-                    InfraAuthMode::Oidc
-                }
-                Some(InfraAuthMode::Oidc) => fallback_auth,
-                Some(other) => other,
-                None => fallback_auth,
-            };
-            Some((idx, url, auth_mode, secure))
-        }
-    });
-
-    let winners: Vec<(usize, String, InfraAuthMode, bool)> = futures_util::future::join_all(futs)
-        .await
+    // Probe all candidate URLs in parallel with early-exit racing: return immediately once the
+    // best-priority usable candidate responds (or after a short 220ms grace window once any
+    // candidate responds) so unreachable/firewalled IPs never stall discovery for 1,500ms.
+    let mut pending: FuturesUnordered<_> = urls
         .into_iter()
-        .flatten()
+        .enumerate()
+        .map(|(idx, url)| {
+            let client = client.clone();
+            let my_id = my_id.clone();
+            async move {
+                // Security (SRV-R6-H1): Pre-validate candidate URL before sending any HTTP request
+                // so literal metadata IPs (169.254.169.254, [fd00:ec2::254], 100.100.100.200) are blocked.
+                if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
+                    return None;
+                }
+                let health_url = format!("{url}/health");
+                let resp = client.get(&health_url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let body: Value = read_bounded_json(resp, MAX_PEER_INFO_JSON_BYTES).await.ok()?;
+                let is_core_daemon =
+                    body.get("service").and_then(Value::as_str) == Some("metrodeck");
+                if !is_core_daemon {
+                    // Standalone ae-infra (:8430) — skip, do not fail the whole node.
+                    return None;
+                }
+                if body.get("instance_id").and_then(Value::as_str) == Some(my_id.as_str()) {
+                    // Self-loop guard: never federate with our own process.
+                    return None;
+                }
+                let reported_version = body
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if let Some(ref rv) = reported_version {
+                    record_peer_reported_version(&infra.id, rv);
+                }
+                let reported_auth = body
+                    .get("auth_mode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_auth_mode_str);
+                let secure = is_secure_oidc_peer_transport(&url).await;
+                // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
+                // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
+                let auth_mode = match reported_auth {
+                    Some(InfraAuthMode::Oidc) if fallback_auth == InfraAuthMode::Oidc && secure =>
+                    {
+                        InfraAuthMode::Oidc
+                    }
+                    Some(InfraAuthMode::Oidc) => fallback_auth,
+                    Some(other) => other,
+                    None => fallback_auth,
+                };
+                Some((idx, url, auth_mode, secure))
+            }
+        })
         .collect();
+
+    let needs_secure = fallback_auth == InfraAuthMode::Oidc;
+    let mut winners: Vec<(usize, String, InfraAuthMode, bool)> = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            pending.next().await
+        };
+        let Some(maybe_win) = next_item else {
+            break;
+        };
+        if let Some(win) = maybe_win {
+            let is_secure = win.3;
+            let is_preferred = (!needs_secure || is_secure)
+                && !crate::net_routes::webview_blocks_plaintext(&win.1);
+            let is_top_priority = win.0 == 0 && is_preferred;
+            winners.push(win);
+            if is_top_priority {
+                break;
+            }
+            // For OIDC peers, only arm the short grace cutoff once a *secure* candidate has
+            // responded — never let a 2ms plaintext LAN `/health` reply cut off a 400ms Tailscale
+            // reply and poison PEER_CACHE with an unusable LAN URL for 45s.
+            if (!needs_secure || is_secure) && grace_deadline.is_none() {
+                let grace_ms = if is_preferred { 180 } else { 350 };
+                grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(grace_ms));
+            }
+        }
+    }
+
     let (base_url, auth_mode) = pick_peer_endpoint(winners, fallback_auth)?;
     crate::infra_registry::remember_resolved_infra_endpoint(&infra.id, &base_url);
+    let oidc_issuer = infra
+        .oidc
+        .as_ref()
+        .map(|o| o.issuer_url.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if fallback_auth == InfraAuthMode::Oidc {
+                Some("https://accounts.google.com".to_string())
+            } else {
+                None
+            }
+        });
     Some(PeerDaemon {
         infra_id: infra.id.clone(),
         infra_name: infra.name.clone(),
@@ -352,6 +684,7 @@ async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Op
         hosts,
         auth_mode,
         configured_auth_mode: fallback_auth,
+        oidc_issuer,
     })
 }
 
@@ -375,18 +708,81 @@ async fn resolve_peer_auth_token_with_verified_transport(
                 );
                 return None;
             }
+            // Security (FED-R8-M1): Strictly scope fallback JWT lookups to this peer's
+            // configured OIDC issuer (defaulting to Google) so cross-issuer JWTs are never leaked.
+            let expected_issuer = peer
+                .oidc_issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some("https://accounts.google.com"));
             if force_refresh {
-                let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
-            }
-            if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
-                return Some(tok);
-            }
-            // If no cached ID token yet, trigger a single refresh from the stored Google refresh token.
-            if !force_refresh {
-                let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::account_sync::load_fresh_google_drive_token(state, true),
+                )
+                .await;
+                if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                    if !jwt_expires_within_secs(&tok, 10) {
+                        return Some(tok);
+                    }
+                }
+                if let Some(live) = crate::auth::latest_verified_oidc_jwt(expected_issuer) {
+                    return Some(live);
+                }
                 if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
                     return Some(tok);
                 }
+                return crate::infra_registry::load_infra_token(state, &peer.infra_id);
+            }
+
+            if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                if !jwt_expires_within_secs(&tok, 120) {
+                    return Some(tok);
+                }
+                if !jwt_expires_within_secs(&tok, 10) {
+                    // Expiring within 120s but still valid: return immediately and refresh in background.
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::account_sync::load_fresh_google_drive_token(&st, true).await;
+                    });
+                    return Some(tok);
+                }
+                // Vault token is already expired: prefer live verified OIDC JWT before blocking.
+                if let Some(live) = crate::auth::latest_verified_oidc_jwt(expected_issuer) {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::account_sync::load_fresh_google_drive_token(&st, true).await;
+                    });
+                    return Some(live);
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::account_sync::load_fresh_google_drive_token(state, true),
+                )
+                .await;
+                if let Some(fresh) = crate::account_sync::load_oidc_id_token(state) {
+                    return Some(fresh);
+                }
+                return Some(tok);
+            }
+
+            // No vault id_token yet: check in-memory verified OIDC JWT first as valid fallback.
+            if let Some(live) = crate::auth::latest_verified_oidc_jwt(expected_issuer) {
+                return Some(live);
+            }
+
+            // Trigger a bounded (4s) synchronous refresh from the stored Google refresh token.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                crate::account_sync::load_fresh_google_drive_token(state, true),
+            )
+            .await;
+            if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                return Some(tok);
+            }
+            if let Some(live) = crate::auth::latest_verified_oidc_jwt(expected_issuer) {
+                return Some(live);
             }
             crate::infra_registry::load_infra_token(state, &peer.infra_id)
         }
@@ -414,15 +810,16 @@ pub async fn resolve_peer_auth_token(
 /// once if the peer rejects an expired token with `401 Unauthorized`.
 ///
 /// Security (SRV-R6-M1): Resolves `ValidatedOidcTransport` ONCE for OIDC peers. If transport
-/// validation or pinned Tailscale client construction fails, FAILS CLOSED (returns an error;
+/// validation or pinned mesh client construction fails, FAILS CLOSED (returns an error;
 /// never falls back to the unpinned client and never performs a second DNS lookup).
-async fn send_peer_request(
+async fn send_peer_request_with_timeout(
     state: &AppState,
     peer: &PeerDaemon,
     client: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
     payload: Option<&Value>,
+    timeout: Duration,
 ) -> Result<reqwest::Response, String> {
     crate::extensions::validate_outbound_http_url(url, &[])
         .map_err(|e| format!("blocked peer request URL: {e}"))?;
@@ -443,9 +840,9 @@ async fn send_peer_request(
         let pinned = match &tr {
             ValidatedOidcTransport::HttpsOrLoopback => None,
             ValidatedOidcTransport::PinnedMesh { .. } => {
-                let Some(built) = build_pinned_oidc_client(&tr, Duration::from_secs(20)) else {
+                let Some(built) = build_pinned_oidc_client(&tr, timeout) else {
                     return Err(format!(
-                        "failed to build pinned Tailscale HTTP client for peer '{}'",
+                        "failed to build pinned mesh HTTP client for peer '{}'",
                         peer.infra_name
                     ));
                 };
@@ -462,7 +859,10 @@ async fn send_peer_request(
         resolve_peer_auth_token_with_verified_transport(state, peer, false, transport_verified)
             .await;
     for attempt in 0..2 {
-        let mut req = effective_client.request(method.clone(), url);
+        let mut req = effective_client.request(method.clone(), url).timeout(timeout);
+        if let Some(target_ver) = crate::updater::effective_fleet_target_version() {
+            req = req.header(crate::updater::CLIENT_VERSION_HEADER, target_ver.to_string());
+        }
         if let Some(ref tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -493,11 +893,91 @@ async fn send_peer_request(
     unreachable!()
 }
 
-/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (20s positive / 25s negative cached).
-const PEER_PROBE_POSITIVE_TTL: Duration = Duration::from_secs(20);
-const PEER_PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(25);
+#[allow(dead_code)]
+async fn send_peer_request(
+    state: &AppState,
+    peer: &PeerDaemon,
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    payload: Option<&Value>,
+) -> Result<reqwest::Response, String> {
+    send_peer_request_with_timeout(
+        state,
+        peer,
+        client,
+        method,
+        url,
+        payload,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (45s positive /
+/// exponential 25s -> 60s -> 120s negative cached, per-infra non-blocking SWR refresh).
+const PEER_PROBE_POSITIVE_TTL: Duration = Duration::from_secs(45);
 const FEDERATED_SWR_FRESH: Duration = Duration::from_secs(5);
 const FEDERATED_SWR_STALE: Duration = Duration::from_secs(60);
+
+struct PeerProbeGuard {
+    key: String,
+    committed: bool,
+}
+
+impl PeerProbeGuard {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self, peer: Option<PeerDaemon>) -> (Option<bool>, bool) {
+        let checked_at = Instant::now();
+        let now_online = peer.is_some();
+        let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let prev_online = cache.get(&self.key).and_then(|prev| {
+            if prev.peer.is_some() {
+                Some(true)
+            } else if prev.consecutive_failures > 0 {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let consecutive_failures = if now_online {
+            0
+        } else {
+            cache
+                .get(&self.key)
+                .map(|prev| prev.consecutive_failures.saturating_add(1))
+                .unwrap_or(1)
+        };
+        cache.insert(
+            self.key.clone(),
+            CachedPeerEntry {
+                checked_at,
+                peer,
+                consecutive_failures,
+                probing: false,
+            },
+        );
+        self.committed = true;
+        (prev_online, now_online)
+    }
+}
+
+impl Drop for PeerProbeGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&self.key) {
+                entry.probing = false;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwrDecision {
@@ -554,52 +1034,193 @@ fn peer_scope_key(state: &AppState) -> (String, HashSet<String>) {
 }
 
 pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
+    // Evaluate `is_self_machine_infra` (which reads SQLite) BEFORE locking `PEER_CACHE`
+    // so we never hold `PEER_CACHE` across SQLite locks.
     let infras = state.store.list_managed_infras().unwrap_or_default();
+    let remote_infras: Vec<(String, ManagedInfraSpec)> = infras
+        .into_iter()
+        .filter(|inf| !crate::infra_registry::is_self_machine_infra(state, inf))
+        .map(|inf| (infra_probe_cache_key(&inf), inf))
+        .collect();
+    if remote_infras.is_empty() {
+        return Vec::new();
+    }
+
     let now = Instant::now();
-    let mut to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
     let mut active: Vec<PeerDaemon> = Vec::new();
+    let mut bg_to_probe: Vec<(String, ManagedInfraSpec, bool)> = Vec::new();
+    let mut cold_to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
 
     {
-        let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for inf in infras {
-            if crate::infra_registry::is_self_machine_infra(state, &inf) {
-                continue;
-            }
-            let key = infra_probe_cache_key(&inf);
-            if let Some(entry) = cache.get(&key) {
-                let ttl = if entry.peer.is_some() {
-                    PEER_PROBE_POSITIVE_TTL
-                } else {
-                    PEER_PROBE_NEGATIVE_TTL
-                };
-                if now.saturating_duration_since(entry.checked_at) < ttl {
-                    if let Some(ref p) = entry.peer {
-                        active.push(p.clone());
-                    }
-                    continue;
+        let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // Drop entries left behind when an infra's endpoint list changed (each list is its own key).
+        // They are never probed again, so a stale failure would otherwise linger forever.
+        let current_keys: HashSet<&str> = remote_infras.iter().map(|(k, _)| k.as_str()).collect();
+        let current_ids: HashSet<&str> = remote_infras.iter().map(|(_, inf)| inf.id.as_str()).collect();
+        cache.retain(|k, entry| {
+            let id = k.split_once('|').map_or(k.as_str(), |(id, _)| id);
+            entry.probing || !current_ids.contains(id) || current_keys.contains(k.as_str())
+        });
+        for (key, inf) in remote_infras {
+            if let Some(entry) = cache.get_mut(&key) {
+                let was_online = entry.peer.is_some();
+                if let Some(ref p) = entry.peer {
+                    active.push(p.clone());
                 }
+                let ttl = if was_online {
+                    PEER_PROBE_POSITIVE_TTL
+                } else if crate::updater::is_active_update_state(
+                    inf.metadata.get("update_state").map(String::as_str),
+                ) {
+                    offline_peer_backoff(entry.consecutive_failures).min(Duration::from_secs(3))
+                } else {
+                    offline_peer_backoff(entry.consecutive_failures)
+                };
+                if now.saturating_duration_since(entry.checked_at) >= ttl && !entry.probing {
+                    entry.probing = true;
+                    bg_to_probe.push((key, inf, was_online));
+                }
+            } else {
+                cold_to_probe.push((key, inf));
             }
-            to_probe.push((key, inf));
         }
     }
 
-    if !to_probe.is_empty() {
+    // Spawn non-blocking background refresh probes for expired cached entries (online or offline).
+    if !bg_to_probe.is_empty() {
         let my_instance_id = state.instance_id.clone();
-        let futs = to_probe.into_iter().map(|(key, inf)| {
+        for (key, inf, was_online) in bg_to_probe {
             let my_id = my_instance_id.clone();
-            async move {
-                let peer = probe_peer_daemon(&my_id, &inf).await;
-                (key, peer)
-            }
-        });
-        let probed = futures_util::future::join_all(futs).await;
-        let checked_at = Instant::now();
+            let bg_state = state.clone();
+            tokio::spawn(async move {
+                let guard = PeerProbeGuard::new(key);
+                let mut peer = probe_peer_daemon(&my_id, &inf).await;
+                // Hysteresis for previously-online peers: retry once after a brief pause before
+                // flipping offline so a momentary CPU/disk spike on the remote host never drops sessions.
+                if peer.is_none() && was_online {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    peer = probe_peer_daemon(&my_id, &inf).await;
+                }
+                let (prev_online, found_online) = guard.commit(peer);
+                let reported = if found_online {
+                    get_peer_reported_version(&inf.id)
+                } else {
+                    None
+                };
+                sync_peer_probe_result_to_store(
+                    &bg_state,
+                    &inf.id,
+                    prev_online,
+                    found_online,
+                    reported.as_deref(),
+                );
+                if found_online {
+                    crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
+                        &bg_state,
+                        &inf,
+                        reported.as_deref(),
+                    );
+                }
+            });
+        }
+    }
+
+    // Per-infra SWR: when every infra has already been probed at least once, return immediately!
+    if cold_to_probe.is_empty() {
+        return active;
+    }
+
+    // True cold-start: serialize through single-flight gate so concurrent cold requests share probes.
+    let _gate = peer_discovery_gate().lock().await;
+    let mut truly_cold: Vec<(String, ManagedInfraSpec)> = Vec::new();
+    {
         let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for (key, peer) in probed {
-            if let Some(ref p) = peer {
-                active.push(p.clone());
+        for (key, inf) in cold_to_probe {
+            if let Some(entry) = cache.get(&key) {
+                if let Some(ref p) = entry.peer {
+                    if !active.iter().any(|a| a.infra_id == p.infra_id) {
+                        active.push(p.clone());
+                    }
+                }
+            } else {
+                // Seed placeholder marked `probing = true` so concurrent callers won't duplicate probes.
+                cache.insert(
+                    key.clone(),
+                    CachedPeerEntry {
+                        checked_at: Instant::now(),
+                        peer: None,
+                        consecutive_failures: 0,
+                        probing: true,
+                    },
+                );
+                truly_cold.push((key, inf));
             }
-            cache.insert(key, CachedPeerEntry { checked_at, peer });
+        }
+    }
+
+    if !truly_cold.is_empty() {
+        let my_instance_id = state.instance_id.clone();
+        let total = truly_cold.len();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<PeerDaemon>>(total.max(1));
+        for (key, inf) in truly_cold {
+            let my_id = my_instance_id.clone();
+            let tx = tx.clone();
+            let bg_state = state.clone();
+            tokio::spawn(async move {
+                let guard = PeerProbeGuard::new(key);
+                let peer = probe_peer_daemon(&my_id, &inf).await;
+                let res = peer.clone();
+                let (prev_online, found_online) = guard.commit(peer);
+                let reported = if found_online {
+                    get_peer_reported_version(&inf.id)
+                } else {
+                    None
+                };
+                sync_peer_probe_result_to_store(
+                    &bg_state,
+                    &inf.id,
+                    prev_online,
+                    found_online,
+                    reported.as_deref(),
+                );
+                if found_online {
+                    crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
+                        &bg_state,
+                        &inf,
+                        reported.as_deref(),
+                    );
+                }
+                let _ = tx.send(res).await;
+            });
+        }
+        drop(tx);
+
+        // Probe peers in parallel without an offline/blackholed peer blocking an online peer:
+        // once at least one peer responds online, wait a short 350ms grace window for other fast
+        // online peers while slow/offline cold probes finish populating PEER_CACHE in background.
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let mut received = 0usize;
+        while received < total {
+            let item = if let Some(deadline) = grace_deadline {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            } else {
+                rx.recv().await
+            };
+            let Some(maybe_peer) = item else {
+                break;
+            };
+            received += 1;
+            if let Some(p) = maybe_peer {
+                if !active.iter().any(|a| a.infra_id == p.infra_id) {
+                    active.push(p);
+                }
+                if grace_deadline.is_none() && received < total {
+                    grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(350));
+                }
+            }
         }
     }
 
@@ -627,7 +1248,7 @@ pub async fn find_peer_for_target_infra(state: &AppState, target_infra_id: &str)
 /// How long a peer's last-known sessions are still shown after it stops answering. Covers the
 /// seconds after waking from sleep (Wi-Fi and Tailscale reconnecting) and brief network blips,
 /// so the session list doesn't empty out and stay empty until the next refresh.
-const FEDERATED_AGENTS_GRACE: Duration = Duration::from_secs(5 * 60);
+const FEDERATED_AGENTS_GRACE: Duration = Duration::from_secs(10 * 60);
 
 type AgentsCache = Mutex<HashMap<String, (Instant, Vec<AgentSessionSpec>)>>;
 
@@ -667,6 +1288,51 @@ struct SwrSlot<T> {
     items: Vec<T>,
 }
 
+/// RAII guard that guarantees `SwrSlot.in_flight` is cleared even if a background refresh task
+/// panics or is aborted before calling [`Self::commit`].
+struct SwrInFlightGuard<T: 'static> {
+    map: &'static Mutex<HashMap<String, SwrSlot<T>>>,
+    key: String,
+    committed: bool,
+}
+
+impl<T: 'static> SwrInFlightGuard<T> {
+    fn new(map: &'static Mutex<HashMap<String, SwrSlot<T>>>, key: String) -> Self {
+        Self {
+            map,
+            key,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self, items: Vec<T>) {
+        let mut swr = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if swr.len() >= 16 && !swr.contains_key(&self.key) {
+            swr.clear();
+        }
+        swr.insert(
+            self.key.clone(),
+            SwrSlot {
+                last_fetched: Instant::now(),
+                in_flight: false,
+                items,
+            },
+        );
+        self.committed = true;
+    }
+}
+
+impl<T: 'static> Drop for SwrInFlightGuard<T> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut swr = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = swr.get_mut(&self.key) {
+                slot.in_flight = false;
+            }
+        }
+    }
+}
+
 fn federated_agents_swr() -> &'static Mutex<HashMap<String, SwrSlot<AgentSessionSpec>>> {
     static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<AgentSessionSpec>>>> = OnceLock::new();
     SWR.get_or_init(|| Mutex::new(HashMap::new()))
@@ -679,6 +1345,24 @@ fn federated_approvals_swr() -> &'static Mutex<HashMap<String, SwrSlot<ApprovalI
 
 fn federated_clawtree_swr() -> &'static Mutex<HashMap<String, SwrSlot<ClawtreeSession>>> {
     static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<ClawtreeSession>>>> = OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn federated_projects_swr() -> &'static Mutex<HashMap<String, SwrSlot<metrodeck_protocol::Project>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<metrodeck_protocol::Project>>>> =
+        OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn federated_integrations_swr() -> &'static Mutex<HashMap<String, SwrSlot<Value>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<Value>>>> = OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type UsagePeerSummaryItem = (String, String, metrodeck_protocol::UsageSummaryResponse);
+
+fn federated_usage_swr() -> &'static Mutex<HashMap<String, SwrSlot<UsagePeerSummaryItem>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<UsagePeerSummaryItem>>>> = OnceLock::new();
     SWR.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -723,6 +1407,65 @@ pub fn update_cached_federated_agent(updated: &AgentSessionSpec) {
                         .is_some_and(|s| s == ct.name)
                 {
                     ct.nickname = Some(updated.name.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Immediately patch the cached status of a federated agent across all in-memory caches after a
+/// proxied mutation (e.g. crash recovery) succeeds so `GET /api/v1/agents` does not serve stale
+/// `degraded`/`error` state during the SWR window.
+pub fn update_cached_federated_agent_status(
+    agent_id: &str,
+    status: metrodeck_protocol::EntityStatus,
+) {
+    let ct_status = match status {
+        metrodeck_protocol::EntityStatus::Working
+        | metrodeck_protocol::EntityStatus::Provisioning => {
+            metrodeck_protocol::ClawtreeStatus::Working
+        }
+        metrodeck_protocol::EntityStatus::WaitingOnSubagents => {
+            metrodeck_protocol::ClawtreeStatus::WaitingOnSubagents
+        }
+        metrodeck_protocol::EntityStatus::NeedsInput
+        | metrodeck_protocol::EntityStatus::Error => {
+            metrodeck_protocol::ClawtreeStatus::NeedsInput
+        }
+        _ => metrodeck_protocol::ClawtreeStatus::Idle,
+    };
+    {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in swr.values_mut() {
+            for item in &mut slot.items {
+                if item.entity_id == agent_id {
+                    item.status = status;
+                }
+            }
+        }
+    }
+    {
+        let mut cache = federated_agents_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, list) in cache.values_mut() {
+            for item in list.iter_mut() {
+                if item.entity_id == agent_id {
+                    item.status = status;
+                }
+            }
+        }
+    }
+    {
+        let mut ct_swr = federated_clawtree_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in ct_swr.values_mut() {
+            for ct in &mut slot.items {
+                if ct.entity_id.as_deref() == Some(agent_id) {
+                    ct.status = ct_status;
                 }
             }
         }
@@ -804,18 +1547,9 @@ pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
             let scope_bg = scope_key;
             let known_bg = known_infras;
             tokio::spawn(async move {
+                let guard = SwrInFlightGuard::new(federated_agents_swr(), scope_bg);
                 let updated = fetch_federated_agents_now(&state_bg, &known_bg).await;
-                let mut swr = federated_agents_swr()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                swr.insert(
-                    scope_bg,
-                    SwrSlot {
-                        last_fetched: Instant::now(),
-                        in_flight: false,
-                        items: updated,
-                    },
-                );
+                guard.commit(updated);
             });
         }
         return items;
@@ -862,9 +1596,7 @@ async fn fetch_federated_agents_fresh(state: &AppState) -> HashMap<String, Vec<A
     if peers.is_empty() {
         return HashMap::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return HashMap::new();
     };
 
@@ -872,27 +1604,38 @@ async fn fetch_federated_agents_fresh(state: &AppState) -> HashMap<String, Vec<A
         let client = client.clone();
         async move {
             let url = format!("{}/api/v1/agents?local_only=true", peer.base_url);
-            let resp =
-                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
-                    .await
-                    .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body = resp.json::<Value>().await.ok()?;
-            let arr = body.get("agents")?.as_array()?;
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Ok(mut spec) = serde_json::from_value::<AgentSessionSpec>(item.clone()) {
-                    if !record_remote_session_route_checked(state, &spec.entity_id, &peer) {
-                        continue;
-                    }
-                    spec.infra_id = Some(peer.infra_id.clone());
-                    spec.host_id = peer.infra_id.clone();
-                    list.push(spec);
+            let fetched = tokio::time::timeout(Duration::from_millis(3000), async {
+                let resp = send_peer_request_with_timeout(
+                    state,
+                    &peer,
+                    &client,
+                    reqwest::Method::GET,
+                    &url,
+                    None,
+                    Duration::from_millis(2500),
+                )
+                .await
+                .ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
-            }
-            Some((peer.infra_id.clone(), list))
+                let body: Value = read_bounded_json(resp, MAX_PEER_LIST_JSON_BYTES).await.ok()?;
+                let arr = body.get("agents")?.as_array()?;
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Ok(mut spec) = serde_json::from_value::<AgentSessionSpec>(item.clone()) {
+                        if !record_remote_session_route_checked(state, &spec.entity_id, &peer) {
+                            continue;
+                        }
+                        spec.infra_id = Some(peer.infra_id.clone());
+                        spec.host_id = peer.infra_id.clone();
+                        list.push(spec);
+                    }
+                }
+                Some((peer.infra_id.clone(), list))
+            })
+            .await;
+            fetched.ok().flatten()
         }
     });
 
@@ -913,10 +1656,76 @@ fn federated_approvals_fallback_cache(
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Grace window for retaining a peer's last-known approvals/questions when a peer HTTP poll
+/// transiently times out or errors during a heavy action/build (matches federated agent grace).
+const FEDERATED_APPROVALS_FALLBACK_TTL: Duration = Duration::from_secs(90);
+
+/// Immediately patch and invalidate cached federated approvals when a remote `approval.*` SSE
+/// event arrives or a remote approval decision completes, so an immediate `refreshAll()` never
+/// receives a stale SWR list that drops a brand-new question prompt or resurrects a decided one.
+pub fn upsert_and_invalidate_federated_approval_cache(
+    item: Option<&ApprovalItem>,
+    peer_infra_id: Option<&str>,
+) {
+    // Security (FED-R8-H1): Never let Peer B overwrite or resolve a cached approval owned by Peer A.
+    if let (Some(appr), Some(infra_id)) = (item, peer_infra_id) {
+        if let Some(existing_owner) = cached_remote_approval_route(&appr.id) {
+            if existing_owner.infra_id != infra_id {
+                tracing::warn!(
+                    approval_id = %appr.id,
+                    owner_infra = %existing_owner.infra_id,
+                    caller_infra = %infra_id,
+                    "Ignoring cross-peer federated approval cache overwrite"
+                );
+                return;
+            }
+        }
+    }
+
+    let stale_ts = Instant::now()
+        .checked_sub(FEDERATED_SWR_FRESH + Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    {
+        let mut swr = federated_approvals_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(appr) = item {
+            for (scope_key, slot) in swr.iter_mut() {
+                let pending_only = scope_key.ends_with("::pending=true");
+                slot.items.retain(|existing| existing.id != appr.id);
+                if !pending_only || !appr.status.is_terminal() {
+                    slot.items.insert(0, appr.clone());
+                }
+                // Force background revalidation on next read while serving the patched list now.
+                slot.last_fetched = stale_ts;
+            }
+        } else {
+            swr.clear();
+        }
+    }
+
+    if let (Some(appr), Some(infra_id)) = (item, peer_infra_id) {
+        let mut fallback = federated_approvals_fallback_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for pending_only in [false, true] {
+            let key = format!("{infra_id}::{pending_only}");
+            if let Some((list, at)) = fallback.get_mut(&key) {
+                list.retain(|existing| existing.id != appr.id);
+                if !pending_only || !appr.status.is_terminal() {
+                    list.insert(0, appr.clone());
+                }
+                *at = Instant::now();
+            }
+        }
+    }
+}
+
 /// Fetch live approvals/questions from all reachable peer daemons and register their routes.
-/// Uses a short 12s fallback cache ONLY when a peer request transiently times out or errors
-/// (never when a peer responds cleanly with `[]`), so flaky links don't cause question cards
-/// to disappear and reappear on sync.
+/// Uses a 90s fallback cache ONLY when a peer request transiently times out or errors
+/// (never when a peer responds cleanly with `[]`), so flaky links or busy peers executing
+/// actions don't cause question cards to disappear and reappear on sync.
 pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
     let (base_scope, _) = peer_scope_key(state);
     if base_scope.is_empty() {
@@ -957,18 +1766,9 @@ pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> 
             let state_bg = state.clone();
             let scope_bg = scope_key;
             tokio::spawn(async move {
+                let guard = SwrInFlightGuard::new(federated_approvals_swr(), scope_bg);
                 let updated = fetch_federated_approvals_now(&state_bg, pending_only).await;
-                let mut swr = federated_approvals_swr()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                swr.insert(
-                    scope_bg,
-                    SwrSlot {
-                        last_fetched: Instant::now(),
-                        in_flight: false,
-                        items: updated,
-                    },
-                );
+                guard.commit(updated);
             });
         }
         return items;
@@ -997,9 +1797,7 @@ async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> 
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return Vec::new();
     };
 
@@ -1012,28 +1810,40 @@ async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> 
                 peer.base_url,
                 if pending_only { "true" } else { "false" }
             );
-            let fetched: Option<Vec<ApprovalItem>> = async {
-                let resp =
-                    send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
-                        .await
-                        .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let body = resp.json::<Value>().await.ok()?;
-                let arr = body.get("approvals")?.as_array()?;
-                let mut list = Vec::with_capacity(arr.len());
-                for item in arr {
-                    if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
-                        if !record_remote_approval_route_checked(state, &appr.id, &peer) {
-                            continue;
-                        }
-                        list.push(appr);
+            let fetched: Option<Vec<ApprovalItem>> = tokio::time::timeout(
+                Duration::from_millis(3000),
+                async {
+                    let resp = send_peer_request_with_timeout(
+                        state,
+                        &peer,
+                        &client,
+                        reqwest::Method::GET,
+                        &url,
+                        None,
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                    .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
                     }
-                }
-                Some(list)
-            }
-            .await;
+                    let body: Value = read_bounded_json(resp, MAX_PEER_LIST_JSON_BYTES).await.ok()?;
+                    let arr = body.get("approvals")?.as_array()?;
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
+                            if !record_remote_approval_route_checked(state, &appr.id, &peer) {
+                                continue;
+                            }
+                            list.push(appr);
+                        }
+                    }
+                    Some(list)
+                },
+            )
+            .await
+            .ok()
+            .flatten();
 
             if let Some(list) = fetched {
                 let mut guard = federated_approvals_fallback_cache()
@@ -1043,12 +1853,12 @@ async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> 
                 return Some(list);
             }
 
-            // Transient timeout/error: retain last known peer approvals for up to 12s to prevent flicker
+            // Transient timeout/error: retain last known peer approvals for up to 90s to prevent flicker
             let guard = federated_approvals_fallback_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((cached, at)) = guard.get(&cache_key) {
-                if at.elapsed() < Duration::from_secs(12) {
+                if at.elapsed() < FEDERATED_APPROVALS_FALLBACK_TTL {
                     return Some(cached.clone());
                 }
             }
@@ -1119,18 +1929,9 @@ pub async fn fetch_federated_clawtree_sessions(state: &AppState) -> Vec<Clawtree
             let state_bg = state.clone();
             let scope_bg = scope_key;
             tokio::spawn(async move {
+                let guard = SwrInFlightGuard::new(federated_clawtree_swr(), scope_bg);
                 let updated = fetch_federated_clawtree_sessions_now(&state_bg).await;
-                let mut swr = federated_clawtree_swr()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                swr.insert(
-                    scope_bg,
-                    SwrSlot {
-                        last_fetched: Instant::now(),
-                        in_flight: false,
-                        items: updated,
-                    },
-                );
+                guard.commit(updated);
             });
         }
         return items;
@@ -1159,9 +1960,7 @@ async fn fetch_federated_clawtree_sessions_now(state: &AppState) -> Vec<Clawtree
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return Vec::new();
     };
 
@@ -1169,27 +1968,38 @@ async fn fetch_federated_clawtree_sessions_now(state: &AppState) -> Vec<Clawtree
         let client = client.clone();
         async move {
             let url = format!("{}/api/v1/clawtree/sessions?local_only=true", peer.base_url);
-            let resp =
-                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
-                    .await
-                    .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body = resp.json::<Value>().await.ok()?;
-            let arr = body.get("sessions")?.as_array()?;
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Ok(sess) = serde_json::from_value::<ClawtreeSession>(item.clone()) {
-                    if let Some(ref eid) = sess.entity_id {
-                        if !record_remote_session_route_checked(state, eid, &peer) {
-                            continue;
-                        }
-                    }
-                    list.push(sess);
+            let fetched = tokio::time::timeout(Duration::from_millis(3000), async {
+                let resp = send_peer_request_with_timeout(
+                    state,
+                    &peer,
+                    &client,
+                    reqwest::Method::GET,
+                    &url,
+                    None,
+                    Duration::from_millis(2500),
+                )
+                .await
+                .ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
-            }
-            Some(list)
+                let body: Value = read_bounded_json(resp, MAX_PEER_LIST_JSON_BYTES).await.ok()?;
+                let arr = body.get("sessions")?.as_array()?;
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Ok(sess) = serde_json::from_value::<ClawtreeSession>(item.clone()) {
+                        if let Some(ref eid) = sess.entity_id {
+                            if !record_remote_session_route_checked(state, eid, &peer) {
+                                continue;
+                            }
+                        }
+                        list.push(sess);
+                    }
+                }
+                Some(list)
+            })
+            .await;
+            fetched.ok().flatten()
         }
     });
 
@@ -1235,8 +2045,7 @@ pub async fn resolve_remote_agent_peer(state: &AppState, agent_id: &str) -> Opti
         }
         return Some(cached);
     }
-    let (_, known_infras) = peer_scope_key(state);
-    let _ = fetch_federated_agents_now(state, &known_infras).await;
+    let _ = fetch_federated_agents(state).await;
     cached_remote_session_route(agent_id)
 }
 
@@ -1254,22 +2063,22 @@ pub async fn spawn_agent_on_peer(
     req.execution_target = metrodeck_protocol::SessionExecutionTarget::Native;
     req.execution_distro = None;
 
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}/api/v1/agents", peer.base_url);
     let payload = serde_json::to_value(&req).map_err(|e| e.to_string())?;
-    let resp = send_peer_request(
+    let resp = send_peer_request_with_timeout(
         state,
         peer,
         &client,
         reqwest::Method::POST,
         &url,
         Some(&payload),
+        Duration::from_secs(15),
     )
     .await
     .map_err(|e| format!("peer daemon '{}' ({}) unreachable: {e}", peer.infra_name, peer.base_url))?;
     let status = resp.status();
-    let body = resp
-        .json::<Value>()
+    let body: Value = read_bounded_json(resp, MAX_PEER_INFO_JSON_BYTES)
         .await
         .map_err(|e| format!("invalid response from peer daemon '{}': {e}", peer.infra_name))?;
     if !status.is_success() {
@@ -1343,14 +2152,37 @@ pub async fn proxy_peer_get(
     peer: &PeerDaemon,
     path_and_query: &str,
 ) -> Result<Value, String> {
+    proxy_peer_get_with_timeout(state, peer, path_and_query, Duration::from_secs(15)).await
+}
+
+pub async fn proxy_peer_get_with_timeout(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path_and_query: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     validate_peer_proxy_path(path_and_query)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
+    let client = if timeout > Duration::from_secs(15) {
+        shared_peer_long_client()?
+    } else {
+        shared_peer_get_client()?
+    };
     let url = format!("{}{}", peer.base_url, path_and_query);
-    let resp = send_peer_request(state, peer, &client, reqwest::Method::GET, &url, None)
-        .await
-        .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::GET,
+        &url,
+        None,
+        timeout,
+    )
+    .await
+    .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body: Value = read_bounded_json(resp, MAX_PEER_LIST_JSON_BYTES)
+        .await
+        .unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = body
             .get("error")
@@ -1362,20 +2194,79 @@ pub async fn proxy_peer_get(
     Ok(body)
 }
 
+pub async fn proxy_peer_get_bytes(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path_and_query: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    validate_peer_proxy_path(path_and_query)?;
+    let client = shared_peer_get_client()?;
+    let url = format!("{}{}", peer.base_url, path_and_query);
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::GET,
+        &url,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if !status.is_success() {
+        return Err(format!("peer '{}' returned HTTP {status}", peer.infra_name));
+    }
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, max_bytes)
+        .await
+        .map_err(|e| format!("peer '{}' response read failed: {e}", peer.infra_name))?;
+    Ok((bytes, content_type))
+}
+
 pub async fn proxy_peer_post(
     state: &AppState,
     peer: &PeerDaemon,
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
+    proxy_peer_post_with_timeout(state, peer, path, payload, Duration::from_secs(15)).await
+}
+
+pub async fn proxy_peer_post_with_timeout(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = if timeout > Duration::from_secs(15) {
+        shared_peer_long_client()?
+    } else {
+        shared_peer_lan_client()?
+    };
     let url = format!("{}{}", peer.base_url, path);
-    let resp = send_peer_request(state, peer, &client, reqwest::Method::POST, &url, payload)
-        .await
-        .map_err(|e| format!("peer '{}' POST failed: {e}", peer.infra_name))?;
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::POST,
+        &url,
+        payload,
+        timeout,
+    )
+    .await
+    .map_err(|e| format!("peer '{}' POST failed: {e}", peer.infra_name))?;
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body: Value = read_bounded_json(resp, MAX_PEER_LIST_JSON_BYTES)
+        .await
+        .unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = body
             .get("error")
@@ -1394,13 +2285,23 @@ pub async fn proxy_peer_patch(
     payload: Option<&Value>,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}{}", peer.base_url, path);
-    let resp = send_peer_request(state, peer, &client, reqwest::Method::PATCH, &url, payload)
-        .await
-        .map_err(|e| format!("peer '{}' PATCH failed: {e}", peer.infra_name))?;
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::PATCH,
+        &url,
+        payload,
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(|e| format!("peer '{}' PATCH failed: {e}", peer.infra_name))?;
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body: Value = read_bounded_json(resp, MAX_PEER_INFO_JSON_BYTES)
+        .await
+        .unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = body
             .get("error")
@@ -1418,13 +2319,23 @@ pub async fn proxy_peer_delete(
     path: &str,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
+    let client = shared_peer_get_client()?;
     let url = format!("{}{}", peer.base_url, path);
-    let resp = send_peer_request(state, peer, &client, reqwest::Method::DELETE, &url, None)
-        .await
-        .map_err(|e| format!("peer '{}' DELETE failed: {e}", peer.infra_name))?;
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::DELETE,
+        &url,
+        None,
+        Duration::from_secs(8),
+    )
+    .await
+    .map_err(|e| format!("peer '{}' DELETE failed: {e}", peer.infra_name))?;
     let status = resp.status();
-    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body: Value = read_bounded_json(resp, MAX_PEER_INFO_JSON_BYTES)
+        .await
+        .unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = body
             .get("error")
@@ -1443,6 +2354,7 @@ pub async fn proxy_peer_delete(
 fn should_relay_peer_event(event_type: &str) -> bool {
     event_type.starts_with("agent.")
         || event_type.starts_with("approval.")
+        || (event_type.starts_with("terminal.") && event_type != "terminal.peer_synced")
         || event_type == "entity.status_changed"
         || event_type == "usage.recorded"
 }
@@ -1456,6 +2368,96 @@ fn peer_relay_poll_interval() -> Duration {
     Duration::from_secs(3)
 }
 
+const PEER_RELAY_BACKOFF_SECS: [u64; 4] = [3, 10, 30, 60];
+const PEER_RELAY_HEALTHY_STREAM_SECS: u64 = 30;
+const MAX_PEER_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerRelayOutcome {
+    delivered_events: u64,
+    connected_duration: Duration,
+}
+
+impl PeerRelayOutcome {
+    fn failed() -> Self {
+        Self {
+            delivered_events: 0,
+            connected_duration: Duration::ZERO,
+        }
+    }
+
+    fn was_healthy(&self) -> bool {
+        self.delivered_events > 0
+            || self.connected_duration >= Duration::from_secs(PEER_RELAY_HEALTHY_STREAM_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerRelayBackoff {
+    consecutive_failures: usize,
+    delay: Duration,
+    next_retry_at: Instant,
+}
+
+impl PeerRelayBackoff {
+    fn record_outcome(prev: Option<Self>, outcome: PeerRelayOutcome, now: Instant) -> Self {
+        if outcome.was_healthy() {
+            let delay = Duration::from_secs(PEER_RELAY_BACKOFF_SECS[0]);
+            Self {
+                consecutive_failures: 0,
+                delay,
+                next_retry_at: now + delay,
+            }
+        } else {
+            let fail_idx = prev
+                .map(|p| p.consecutive_failures)
+                .unwrap_or(0)
+                .min(PEER_RELAY_BACKOFF_SECS.len() - 1);
+            let delay = Duration::from_secs(PEER_RELAY_BACKOFF_SECS[fail_idx]);
+            Self {
+                consecutive_failures: (fail_idx + 1).min(PEER_RELAY_BACKOFF_SECS.len() - 1),
+                delay,
+                next_retry_at: now + delay,
+            }
+        }
+    }
+}
+
+/// Append a raw SSE chunk into a byte buffer capped at `max_line_bytes`, splitting on `b'\n'`
+/// BEFORE UTF-8 decoding so multi-byte UTF-8 characters split across TCP chunks never corrupt.
+/// Returns `Err(())` if any single buffered line exceeds `max_line_bytes`.
+fn drain_sse_lines_from_chunk(
+    line_buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_line_bytes: usize,
+) -> Result<Vec<String>, ()> {
+    let mut lines = Vec::new();
+    let mut rest = chunk;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let part = &rest[..nl_pos];
+        if line_buf.len().saturating_add(part.len()) > max_line_bytes {
+            line_buf.clear();
+            return Err(());
+        }
+        line_buf.extend_from_slice(part);
+        if line_buf.last() == Some(&b'\r') {
+            line_buf.pop();
+        }
+        let decoded = String::from_utf8_lossy(line_buf).into_owned();
+        line_buf.clear();
+        lines.push(decoded);
+        rest = &rest[nl_pos + 1..];
+    }
+    if !rest.is_empty() {
+        if line_buf.len().saturating_add(rest.len()) > max_line_bytes {
+            line_buf.clear();
+            return Err(());
+        }
+        line_buf.extend_from_slice(rest);
+    }
+    Ok(lines)
+}
+
 /// Continuously subscribe to live SSE streams from every reachable peer daemon (`?local_only=1`)
 /// and republish their live session/approval events into this local core's event stream.
 ///
@@ -1467,6 +2469,8 @@ fn peer_relay_poll_interval() -> Duration {
 pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let cursors: std::sync::Arc<Mutex<HashMap<String, i64>>> =
+            std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let backoffs: std::sync::Arc<Mutex<HashMap<String, PeerRelayBackoff>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
         let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let poll_every = peer_relay_poll_interval();
@@ -1492,27 +2496,69 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
                 }
                 true
             });
+            if let Ok(mut guard) = cursors.lock() {
+                guard.retain(|id, _| configured_ids.contains(id));
+            }
+            if let Ok(mut guard) = backoffs.lock() {
+                guard.retain(|id, _| configured_ids.contains(id));
+            }
 
+            let now = Instant::now();
+            let mut all_connected = true;
             for peer in peers {
                 if !live_ids.contains(&peer.infra_id) {
                     continue;
                 }
-                // Periodically drain any locally-queued `waiting_for_infra` prompts whenever a peer
-                // is healthy — even if its SSE socket stayed open across a brief HTTP blip.
-                let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
+                // Only spawn an infra-prompt drain task when prompts are actually parked waiting
+                // for this peer — avoids O(P) no-op task spawns every tick when queues are empty.
+                if crate::engine::has_any_waiting_for_infra_prompts(&peer.infra_id) {
+                    let drain_state = state.clone();
+                    let drain_infra = peer.infra_id.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            crate::engine::drain_prompts_waiting_for_infra(&drain_state, &drain_infra)
+                                .await;
+                    });
+                }
                 if active_tasks.contains_key(&peer.infra_id) {
+                    continue;
+                }
+                all_connected = false;
+                let in_backoff = backoffs
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&peer.infra_id).copied())
+                    .is_some_and(|b| now < b.next_retry_at);
+                if in_backoff {
                     continue;
                 }
                 let state_bg = state.clone();
                 let cursors_bg = std::sync::Arc::clone(&cursors);
+                let backoffs_bg = std::sync::Arc::clone(&backoffs);
                 let infra_id = peer.infra_id.clone();
+                let infra_id_bg = infra_id.clone();
                 let handle = tokio::spawn(async move {
-                    run_single_peer_sse_relay(state_bg, peer, cursors_bg).await;
+                    let outcome = run_single_peer_sse_relay(state_bg, peer, cursors_bg).await;
+                    if let Ok(mut guard) = backoffs_bg.lock() {
+                        let prev = guard.get(&infra_id_bg).copied();
+                        let next =
+                            PeerRelayBackoff::record_outcome(prev, outcome, Instant::now());
+                        guard.insert(infra_id_bg, next);
+                    }
                 });
                 active_tasks.insert(infra_id, handle);
             }
 
-            tokio::time::sleep(poll_every).await;
+            // When no peers are configured or every live peer already has an active SSE stream,
+            // widen the steady-state sweep interval (unless explicitly overridden for tests).
+            let sleep_for = if std::env::var_os("AE_PEER_RELAY_POLL_MS").is_none()
+                && (configured_ids.is_empty() || all_connected)
+            {
+                poll_every.max(Duration::from_secs(12))
+            } else {
+                poll_every
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     })
 }
@@ -1521,12 +2567,14 @@ async fn run_single_peer_sse_relay(
     state: AppState,
     peer: PeerDaemon,
     cursors: std::sync::Arc<Mutex<HashMap<String, i64>>>,
-) {
+) -> PeerRelayOutcome {
     // Peer is reachable: immediately flush any locally-queued subway prompts waiting on it.
     let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
 
     // Determine starting cursor: on first connect, anchor at the peer's current `latest_seq` so
     // we stream live changes without replaying ancient history into the local SQLite log.
+    // Only record the cursor when `/healthz` succeeds with a valid `latest_seq`; if `/healthz`
+    // fails, return early so we never pin the cursor to `0` and replay full history.
     let start_seq = {
         let existing = cursors
             .lock()
@@ -1536,11 +2584,12 @@ async fn run_single_peer_sse_relay(
         if let Some(seq) = existing {
             seq
         } else {
-            let probe_seq = proxy_peer_get(&state, &peer, "/healthz")
-                .await
-                .ok()
-                .and_then(|v| v.get("latest_seq").and_then(|n| n.as_i64()))
-                .unwrap_or(0);
+            let Ok(health) = proxy_peer_get(&state, &peer, "/healthz").await else {
+                return PeerRelayOutcome::failed();
+            };
+            let Some(probe_seq) = health.get("latest_seq").and_then(|n| n.as_i64()) else {
+                return PeerRelayOutcome::failed();
+            };
             cursors
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1554,55 +2603,131 @@ async fn run_single_peer_sse_relay(
         peer.base_url
     );
 
-    // Build streaming client (connect timeout only; no total request timeout for long-lived SSE).
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(4))
-        .no_proxy()
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    let mut req = client.get(&url).header("accept", "text/event-stream");
-    if peer.auth_mode != InfraAuthMode::Disabled {
-        if let Some(tok) = resolve_peer_auth_token(&state, &peer, false).await {
-            req = req.bearer_auth(tok);
-        }
+    if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
+        return PeerRelayOutcome::failed();
     }
 
-    let Ok(mut resp) = req.send().await else {
-        return;
+    // Build hardened streaming client (connect timeout only; no total request timeout for SSE,
+    // no redirects, no proxy, SSRF-blocking or mesh-pinned DNS resolver).
+    let (client, transport_verified) = if peer.auth_mode == InfraAuthMode::Oidc {
+        if peer.configured_auth_mode != InfraAuthMode::Oidc {
+            return PeerRelayOutcome::failed();
+        }
+        let Some(tr) = resolve_secure_oidc_peer_transport(&url).await else {
+            return PeerRelayOutcome::failed();
+        };
+        let built = match &tr {
+            ValidatedOidcTransport::HttpsOrLoopback => reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(std::sync::Arc::new(
+                    crate::net_security::SsrfBlockingResolver::allow_lan(),
+                ))
+                .build()
+                .ok(),
+            ValidatedOidcTransport::PinnedMesh { .. } => {
+                crate::net_routes::pinned_streaming_client(&tr, Duration::from_secs(4))
+            }
+        };
+        let Some(c) = built else {
+            return PeerRelayOutcome::failed();
+        };
+        (c, true)
+    } else {
+        let Ok(c) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(
+                crate::net_security::SsrfBlockingResolver::allow_lan(),
+            ))
+            .build()
+        else {
+            return PeerRelayOutcome::failed();
+        };
+        (c, true)
     };
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && peer.auth_mode != InfraAuthMode::Disabled
+
+    let initial_token = if peer.auth_mode != InfraAuthMode::Disabled {
+        resolve_peer_auth_token_with_verified_transport(&state, &peer, false, transport_verified)
+            .await
+    } else {
+        None
+    };
+    let mut req = client.get(&url).header("accept", "text/event-stream");
+    if let Some(ref tok) = initial_token {
+        req = req.bearer_auth(tok);
+    }
+
+    let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(5), req.send()).await else {
+        return PeerRelayOutcome::failed();
+    };
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && peer.auth_mode == InfraAuthMode::Oidc
+        && transport_verified
     {
-        if let Some(fresh) = resolve_peer_auth_token(&state, &peer, true).await {
-            let Ok(r2) = client
-                .get(&url)
-                .header("accept", "text/event-stream")
-                .bearer_auth(fresh)
-                .send()
+        if let Some(fresh) = resolve_peer_auth_token_with_verified_transport(
+            &state,
+            &peer,
+            true,
+            transport_verified,
+        )
+        .await
+        {
+            if Some(fresh.as_str()) != initial_token.as_deref() {
+                let Ok(Ok(r2)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client
+                        .get(&url)
+                        .header("accept", "text/event-stream")
+                        .bearer_auth(fresh)
+                        .send(),
+                )
                 .await
-            else {
-                return;
-            };
-            resp = r2;
+                else {
+                    return PeerRelayOutcome::failed();
+                };
+                resp = r2;
+            }
         }
     }
     if !resp.status().is_success() {
-        return;
+        return PeerRelayOutcome::failed();
     }
 
-    let mut line_buf = String::new();
+    let connected_at = Instant::now();
+    // Peer SSE relay just connected (e.g. startup or post-update restart): drop any stale
+    // cached peer terminal list and notify connected UI clients to pull live terminals now.
+    crate::vm_terminal::invalidate_peer_terminals_cache_for_db(&state.config.db_path);
+    let _ = state.store.append_event(
+        "terminal.peer_synced",
+        None,
+        None,
+        json!({
+            "infra_id": peer.infra_id,
+            "infra_name": peer.infra_name,
+            "_relayed_from_infra_id": peer.infra_id,
+        }),
+    );
+    let mut delivered_events: u64 = 0;
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut last_transcript_ping: HashMap<String, Instant> = HashMap::new();
 
     loop {
         match tokio::time::timeout(Duration::from_secs(35), resp.chunk()).await {
             Ok(Ok(Some(chunk))) => {
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(nl) = line_buf.find('\n') {
-                    let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
-                    line_buf.drain(..=nl);
+                let Ok(lines) =
+                    drain_sse_lines_from_chunk(&mut line_buf, &chunk, MAX_PEER_SSE_LINE_BYTES)
+                else {
+                    tracing::warn!(
+                        infra_id = %peer.infra_id,
+                        max_bytes = MAX_PEER_SSE_LINE_BYTES,
+                        "Peer SSE relay line exceeded maximum buffer size; closing stream"
+                    );
+                    break;
+                };
+                for raw_line in lines {
                     let Some(json_str) = raw_line.strip_prefix("data:") else {
                         continue;
                     };
@@ -1614,6 +2739,7 @@ async fn run_single_peer_sse_relay(
                     else {
                         continue;
                     };
+                    delivered_events = delivered_events.saturating_add(1);
                     // Advance peer cursor unconditionally so reconnections stay gap-free.
                     if let Ok(mut guard) = cursors.lock() {
                         let cur = guard.entry(peer.infra_id.clone()).or_insert(0);
@@ -1630,6 +2756,7 @@ async fn run_single_peer_sse_relay(
                     }
                     // Coalesce high-frequency transcript pings per remote agent (200ms).
                     if ev.event_type == "agent.transcript_updated" {
+                        const MAX_TRANSCRIPT_PING_ENTRIES: usize = 512;
                         let key = ev.entity_id.clone().unwrap_or_default();
                         let now = Instant::now();
                         if last_transcript_ping
@@ -1638,29 +2765,107 @@ async fn run_single_peer_sse_relay(
                         {
                             continue;
                         }
+                        if !last_transcript_ping.contains_key(&key)
+                            && last_transcript_ping.len() >= MAX_TRANSCRIPT_PING_ENTRIES
+                        {
+                            last_transcript_ping.retain(|_, prev| {
+                                now.duration_since(*prev) < Duration::from_millis(200)
+                            });
+                            if last_transcript_ping.len() >= MAX_TRANSCRIPT_PING_ENTRIES {
+                                if let Some(oldest_key) = last_transcript_ping
+                                    .iter()
+                                    .min_by_key(|(_, ts)| **ts)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    last_transcript_ping.remove(&oldest_key);
+                                }
+                            }
+                        }
                         last_transcript_ping.insert(key, now);
                     }
 
-                    // Keep routing tables warm for newly spawned / updated remote agents & approvals.
+                    // Security (FED-R8-H1): Keep routing tables warm with strict ownership checks
+                    // so a peer can never overwrite or evict a local session/approval or another
+                    // peer's existing route via forged SSE events.
                     if ev.event_type.starts_with("agent.") {
                         if let Some(ref aid) = ev.entity_id {
                             if ev.event_type == "agent.shutdown" {
-                                forget_remote_session_route(aid);
-                            } else {
-                                record_remote_session_route(aid, &peer);
+                                if state.store.get_agent_session(aid).is_ok()
+                                    || cached_remote_session_route(aid)
+                                        .is_some_and(|owner| owner.infra_id != peer.infra_id)
+                                {
+                                    continue;
+                                }
+                                forget_remote_session_route_for_peer(aid, &peer.infra_id);
+                            } else if !record_remote_session_route_checked(&state, aid, &peer) {
+                                continue;
                             }
                         }
                     } else if ev.event_type.starts_with("approval.") {
-                        if let Some(appr_id) = ev
+                        let parsed_appr =
+                            serde_json::from_value::<ApprovalItem>(ev.payload.clone()).ok();
+                        let appr_id = ev
                             .entity_id
                             .as_deref()
                             .or_else(|| ev.payload.get("id").and_then(Value::as_str))
-                        {
-                            record_remote_approval_route(appr_id, &peer);
+                            .or_else(|| parsed_appr.as_ref().map(|a| a.id.as_str()));
+                        if let Some(appr_id) = appr_id {
+                            if !record_remote_approval_route_checked(&state, appr_id, &peer) {
+                                continue;
+                            }
                         }
+                        if let Some(ref appr) = parsed_appr {
+                            if !record_remote_approval_route_checked(&state, &appr.id, &peer) {
+                                continue;
+                            }
+                        }
+                        upsert_and_invalidate_federated_approval_cache(
+                            parsed_appr.as_ref(),
+                            Some(&peer.infra_id),
+                        );
                     }
 
                     let mut payload = ev.payload;
+                    let mut entity_id = ev.entity_id;
+                    if ev.event_type.starts_with("terminal.") {
+                        crate::vm_terminal::invalidate_peer_terminals_cache_for_db(
+                            &state.config.db_path,
+                        );
+                        if let Some(obj) = payload.as_object_mut() {
+                            if let Some(term_val) = obj.get("terminal").cloned() {
+                                if let Ok(remote_term) =
+                                    serde_json::from_value::<metrodeck_protocol::VmTerminalSession>(
+                                        term_val,
+                                    )
+                                {
+                                    let rewritten = crate::vm_terminal::rewrite_peer_terminal_meta(
+                                        remote_term,
+                                        &peer.infra_id,
+                                        &peer.infra_name,
+                                    );
+                                    entity_id = Some(rewritten.id.clone());
+                                    if let Ok(v) = serde_json::to_value(&rewritten) {
+                                        obj.insert("terminal".to_string(), v);
+                                    }
+                                }
+                            } else if ev.event_type == "terminal.closed" {
+                                if let Some(remote_id) = obj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .or(entity_id.as_deref())
+                                    .map(String::from)
+                                {
+                                    let peer_term_id =
+                                        crate::vm_terminal::encode_peer_terminal_id(
+                                            &peer.infra_id,
+                                            &remote_id,
+                                        );
+                                    entity_id = Some(peer_term_id.clone());
+                                    obj.insert("id".to_string(), Value::String(peer_term_id));
+                                }
+                            }
+                        }
+                    }
                     if let Some(obj) = payload.as_object_mut() {
                         obj.entry("infra_id".to_string())
                             .or_insert_with(|| Value::String(peer.infra_id.clone()));
@@ -1671,37 +2876,135 @@ async fn run_single_peer_sse_relay(
                             Value::String(peer.infra_id.clone()),
                         );
                     }
-                    let _ = state.store.append_event(
-                        ev.event_type,
-                        ev.entity_id,
-                        ev.project_id,
-                        payload,
-                    );
+                    if ev.event_type == "agent.transcript_updated" {
+                        state.store.broadcast_ephemeral_event(
+                            ev.event_type,
+                            entity_id,
+                            ev.project_id,
+                            payload,
+                        );
+                    } else {
+                        let _ = state.store.append_event(
+                            ev.event_type,
+                            entity_id,
+                            ev.project_id,
+                            payload,
+                        );
+                    }
                 }
             }
             // Stream closed, error, or keepalive silence > 35s -> exit task so supervisor reconnects.
             _ => break,
         }
     }
+
+    PeerRelayOutcome {
+        delivered_events,
+        connected_duration: connected_at.elapsed(),
+    }
 }
 
 /// Fetch projects from all reachable peer compute nodes (`GET /api/v1/projects?local_only=true`)
-/// in parallel with a tight timeout so a fresh local desktop core or client-only core immediately
-/// sees Homelab projects even before cloud Drive sync finishes.
+/// with SWR caching (5s fresh / 60s stale) so repeated `/api/v1/projects` calls return in <1ms.
 pub async fn federated_list_projects(state: &AppState) -> Vec<metrodeck_protocol::Project> {
+    let (scope_key, _) = peer_scope_key(state);
+    if scope_key.is_empty() {
+        return Vec::new();
+    }
+
+    let now = Instant::now();
+    let cached_hit = {
+        let mut swr = federated_projects_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let decision = match swr.get(&scope_key) {
+            Some(slot) => decide_swr(
+                Some(slot.last_fetched),
+                slot.in_flight,
+                now,
+                FEDERATED_SWR_FRESH,
+                FEDERATED_SWR_STALE,
+            ),
+            None => SwrDecision::FetchSync,
+        };
+        match decision {
+            SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+            SwrDecision::ServeCachedAndRefresh => {
+                if let Some(slot) = swr.get_mut(&scope_key) {
+                    slot.in_flight = true;
+                    Some((slot.items.clone(), true))
+                } else {
+                    None
+                }
+            }
+            SwrDecision::FetchSync => None,
+        }
+    };
+
+    if let Some((items, should_refresh)) = cached_hit {
+        if should_refresh {
+            let state_bg = state.clone();
+            let scope_bg = scope_key;
+            tokio::spawn(async move {
+                let guard = SwrInFlightGuard::new(federated_projects_swr(), scope_bg);
+                let updated = federated_list_projects_now(&state_bg).await;
+                guard.commit(updated);
+            });
+        }
+        return items;
+    }
+
+    let items = federated_list_projects_now(state).await;
+    let mut swr = federated_projects_swr()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+        swr.clear();
+    }
+    swr.insert(
+        scope_key,
+        SwrSlot {
+            last_fetched: Instant::now(),
+            in_flight: false,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+async fn federated_list_projects_now(state: &AppState) -> Vec<metrodeck_protocol::Project> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
         return Vec::new();
     }
+    let Ok(client) = shared_peer_fast_client() else {
+        return Vec::new();
+    };
     let futs = peers.into_iter().map(|peer| {
         let st = state.clone();
+        let client = client.clone();
         async move {
+            let url = format!("{}/api/v1/projects?local_only=true", peer.base_url);
             let res = tokio::time::timeout(
-                Duration::from_millis(2000),
-                proxy_peer_get(&st, &peer, "/api/v1/projects?local_only=true"),
+                Duration::from_millis(3000),
+                send_peer_request_with_timeout(
+                    &st,
+                    &peer,
+                    &client,
+                    reqwest::Method::GET,
+                    &url,
+                    None,
+                    Duration::from_millis(2500),
+                ),
             )
             .await;
-            let Ok(Ok(body)) = res else {
+            let Ok(Ok(resp)) = res else {
+                return Vec::new();
+            };
+            if !resp.status().is_success() {
+                return Vec::new();
+            }
+            let Ok(body) = read_bounded_json::<Value>(resp, MAX_PEER_LIST_JSON_BYTES).await else {
                 return Vec::new();
             };
             body.get("projects")
@@ -1729,21 +3032,106 @@ pub async fn federated_list_projects(state: &AppState) -> Vec<metrodeck_protocol
 }
 
 /// Fetch connected AI/Git provider integrations from all reachable peer compute nodes
-/// (`GET /api/v1/integrations?local_only=1`) in parallel with a tight timeout.
+/// (`GET /api/v1/integrations?local_only=true`) with SWR caching (5s fresh / 60s stale).
 pub async fn federated_list_integrations(state: &AppState) -> Vec<Value> {
+    let (scope_key, _) = peer_scope_key(state);
+    if scope_key.is_empty() {
+        return Vec::new();
+    }
+
+    let now = Instant::now();
+    let cached_hit = {
+        let mut swr = federated_integrations_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let decision = match swr.get(&scope_key) {
+            Some(slot) => decide_swr(
+                Some(slot.last_fetched),
+                slot.in_flight,
+                now,
+                FEDERATED_SWR_FRESH,
+                FEDERATED_SWR_STALE,
+            ),
+            None => SwrDecision::FetchSync,
+        };
+        match decision {
+            SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+            SwrDecision::ServeCachedAndRefresh => {
+                if let Some(slot) = swr.get_mut(&scope_key) {
+                    slot.in_flight = true;
+                    Some((slot.items.clone(), true))
+                } else {
+                    None
+                }
+            }
+            SwrDecision::FetchSync => None,
+        }
+    };
+
+    if let Some((items, should_refresh)) = cached_hit {
+        if should_refresh {
+            let state_bg = state.clone();
+            let scope_bg = scope_key;
+            tokio::spawn(async move {
+                let guard = SwrInFlightGuard::new(federated_integrations_swr(), scope_bg);
+                let updated = federated_list_integrations_now(&state_bg).await;
+                guard.commit(updated);
+            });
+        }
+        return items;
+    }
+
+    let items = federated_list_integrations_now(state).await;
+    let mut swr = federated_integrations_swr()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+        swr.clear();
+    }
+    swr.insert(
+        scope_key,
+        SwrSlot {
+            last_fetched: Instant::now(),
+            in_flight: false,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+async fn federated_list_integrations_now(state: &AppState) -> Vec<Value> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
         return Vec::new();
     }
+    let Ok(client) = shared_peer_fast_client() else {
+        return Vec::new();
+    };
     let futs = peers.into_iter().map(|peer| {
         let st = state.clone();
+        let client = client.clone();
         async move {
+            let url = format!("{}/api/v1/integrations?local_only=true", peer.base_url);
             let res = tokio::time::timeout(
-                Duration::from_millis(2000),
-                proxy_peer_get(&st, &peer, "/api/v1/integrations?local_only=true"),
+                Duration::from_millis(3000),
+                send_peer_request_with_timeout(
+                    &st,
+                    &peer,
+                    &client,
+                    reqwest::Method::GET,
+                    &url,
+                    None,
+                    Duration::from_millis(2500),
+                ),
             )
             .await;
-            let Ok(Ok(body)) = res else {
+            let Ok(Ok(resp)) = res else {
+                return None;
+            };
+            if !resp.status().is_success() {
+                return None;
+            }
+            let Ok(body) = read_bounded_json::<Value>(resp, MAX_PEER_LIST_JSON_BYTES).await else {
                 return None;
             };
             let items = body
@@ -1986,51 +3374,193 @@ pub(crate) fn merge_peer_usage_summaries(
     local
 }
 
+/// How long a remote peer's last-known usage summary is retained across transient timeouts,
+/// sleep/wake cycles, or brief peer-discovery blips so Limits & Spend never vanishes for minutes.
+const FEDERATED_USAGE_GRACE: Duration = Duration::from_secs(10 * 60);
+
+type UsagePeerCache = Mutex<HashMap<String, (Instant, String, metrodeck_protocol::UsageSummaryResponse)>>;
+
+fn federated_usage_cache() -> &'static UsagePeerCache {
+    static CACHE: OnceLock<UsagePeerCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn merge_peer_usage_with_last_known(
+    fresh: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)>,
+    cache: &mut HashMap<String, (Instant, String, metrodeck_protocol::UsageSummaryResponse)>,
+    now: Instant,
+    grace: Duration,
+    known_infras: &HashSet<String>,
+) -> Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> {
+    cache.retain(|id, (at, _, _)| {
+        known_infras.contains(id) && now.saturating_duration_since(*at) < grace
+    });
+
+    let mut by_peer: HashMap<String, (String, metrodeck_protocol::UsageSummaryResponse)> =
+        HashMap::new();
+    for (id, (_, peer_name, summary)) in cache.iter() {
+        by_peer.insert(id.clone(), (peer_name.clone(), summary.clone()));
+    }
+    for (id, peer_name, summary) in fresh {
+        cache.insert(id.clone(), (now, peer_name.clone(), summary.clone()));
+        by_peer.insert(id, (peer_name, summary));
+    }
+
+    let mut out: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> = by_peer
+        .into_iter()
+        .map(|(id, (peer_name, summary))| (id, peer_name, summary))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+async fn fetch_federated_usage_summaries_now(
+    state: &AppState,
+    known_infras: &HashSet<String>,
+    force_refresh: bool,
+) -> Vec<UsagePeerSummaryItem> {
+    let peers = discover_peer_daemons(state).await;
+    let timeout_ms = if force_refresh { 10_000 } else { 8_500 };
+    let fresh_peer_summaries: Vec<UsagePeerSummaryItem> = if peers.is_empty() {
+        Vec::new()
+    } else {
+        let futs = peers.into_iter().map(|peer| {
+            let st = state.clone();
+            async move {
+                let res = if force_refresh {
+                    tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        proxy_peer_post(
+                            &st,
+                            &peer,
+                            "/api/v1/usage/refresh?local_only=true",
+                            None,
+                        ),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
+                    )
+                    .await
+                };
+                let Ok(Ok(body)) = res else {
+                    return None;
+                };
+                let parsed =
+                    serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body).ok()?;
+                Some((peer.infra_id, peer.infra_name, parsed))
+            }
+        });
+
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    let mut cache = federated_usage_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    merge_peer_usage_with_last_known(
+        fresh_peer_summaries,
+        &mut cache,
+        Instant::now(),
+        FEDERATED_USAGE_GRACE,
+        known_infras,
+    )
+}
+
 /// Merge remote peer subscription quotas & API usage summaries into the local `UsageSummaryResponse`
 /// so a desktop or client-only mobile core automatically displays quotas from Homelab and all other
 /// compute nodes on the user's account, collapsing identical provider + account rows cleanly.
+/// Uses SWR caching (5s fresh / 60s stale) when `!force_refresh` so `/api/v1/usage/summary`
+/// returns in <1ms from warm cache and refreshes peers in the background.
 pub async fn federated_merge_usage_summary(
     state: &AppState,
     local: metrodeck_protocol::UsageSummaryResponse,
     force_refresh: bool,
 ) -> metrodeck_protocol::UsageSummaryResponse {
-    let peers = discover_peer_daemons(state).await;
-    if peers.is_empty() {
+    let (scope_key, known_infras) = peer_scope_key(state);
+    if scope_key.is_empty() {
         return local;
     }
-    let timeout_ms = if force_refresh { 6000 } else { 4500 };
-    let futs = peers.into_iter().map(|peer| {
-        let st = state.clone();
-        async move {
-            let res = if force_refresh {
-                tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    proxy_peer_post(&st, &peer, "/api/v1/usage/refresh?local_only=true", None),
-                )
-                .await
-            } else {
-                tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
-                )
-                .await
+
+    if !force_refresh {
+        let now = Instant::now();
+        let cached_hit = {
+            let mut swr = federated_usage_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let decision = match swr.get(&scope_key) {
+                Some(slot) => decide_swr(
+                    Some(slot.last_fetched),
+                    slot.in_flight,
+                    now,
+                    FEDERATED_SWR_FRESH,
+                    FEDERATED_SWR_STALE,
+                ),
+                None => SwrDecision::FetchSync,
             };
-            let Ok(Ok(body)) = res else {
-                return None;
-            };
-            let parsed = serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body).ok()?;
-            Some((peer.infra_id, peer.infra_name, parsed))
+            match decision {
+                SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+                SwrDecision::ServeCachedAndRefresh => {
+                    if let Some(slot) = swr.get_mut(&scope_key) {
+                        slot.in_flight = true;
+                        Some((slot.items.clone(), true))
+                    } else {
+                        None
+                    }
+                }
+                SwrDecision::FetchSync => None,
+            }
+        };
+
+        if let Some((peer_summaries, should_refresh)) = cached_hit {
+            if should_refresh {
+                let state_bg = state.clone();
+                let scope_bg = scope_key;
+                let known_bg = known_infras;
+                tokio::spawn(async move {
+                    let guard = SwrInFlightGuard::new(federated_usage_swr(), scope_bg);
+                    let updated =
+                        fetch_federated_usage_summaries_now(&state_bg, &known_bg, false).await;
+                    guard.commit(updated);
+                });
+            }
+            if peer_summaries.is_empty() {
+                return local;
+            }
+            return merge_peer_usage_summaries(local, peer_summaries);
         }
-    });
+    }
 
-    let peer_summaries: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> =
-        futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+    let effective_peer_summaries =
+        fetch_federated_usage_summaries_now(state, &known_infras, force_refresh).await;
+    {
+        let mut swr = federated_usage_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+            swr.clear();
+        }
+        swr.insert(
+            scope_key,
+            SwrSlot {
+                last_fetched: Instant::now(),
+                in_flight: false,
+                items: effective_peer_summaries.clone(),
+            },
+        );
+    }
 
-    merge_peer_usage_summaries(local, peer_summaries)
+    if effective_peer_summaries.is_empty() {
+        return local;
+    }
+
+    merge_peer_usage_summaries(local, effective_peer_summaries)
 }
 
 #[cfg(test)]
@@ -2071,6 +3601,7 @@ mod tests {
             hosts: vec!["192.168.1.50".into()],
             auth_mode: InfraAuthMode::Oidc,
             configured_auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://accounts.google.com".into()),
         };
         assert!(resolve_peer_auth_token(&state, &plaintext_peer, false).await.is_none());
 
@@ -2081,6 +3612,7 @@ mod tests {
             hosts: vec!["homelab.example.com".into()],
             auth_mode: InfraAuthMode::Oidc,
             configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
         };
         assert!(resolve_peer_auth_token(&state, &unconfigured_peer, false).await.is_none());
 
@@ -2107,8 +3639,9 @@ mod tests {
         ];
         assert_eq!(
             pick_peer_endpoint(reachable.clone(), InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
-            Some("http://100.86.10.5:8430"),
-            "OIDC skips plaintext LAN, then takes the mesh IP: macOS blocks the app's ws:// to names"
+            Some("http://labhost.tail.ts.net:8430"),
+            "OIDC skips plaintext LAN, then takes the MagicDNS name: macOS ATS lets the app's web view \
+             open ts.net names (Info.plist exception) but blocks plaintext to Tailscale IPs"
         );
         assert_eq!(
             pick_peer_endpoint(reachable, InfraAuthMode::PairingToken).map(|(u, _)| u).as_deref(),
@@ -2157,6 +3690,7 @@ mod tests {
             hosts: vec!["192.168.1.50".into()],
             auth_mode: InfraAuthMode::Oidc,
             configured_auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://accounts.google.com".into()),
         };
         let err = send_peer_request(
             &state,
@@ -2182,6 +3716,7 @@ mod tests {
                 hosts: vec![],
                 auth_mode: InfraAuthMode::Disabled,
                 configured_auth_mode: InfraAuthMode::Disabled,
+                oidc_issuer: None,
             },
             &client,
             reqwest::Method::GET,
@@ -2497,5 +4032,1026 @@ mod tests {
         assert_eq!(merged.api_cost_bar.segments.len(), 1);
         assert_eq!(merged.api_cost_bar.segments[0].provider_key, "openai");
         assert_eq!(merged.api_cost_bar.segments[0].spend_usd, 4.5);
+    }
+
+    #[test]
+    fn merge_peer_usage_with_last_known_retains_timed_out_peer_within_grace_and_drops_expired_or_removed() {
+        use metrodeck_protocol::{ApiCostBarSummary, UsageSummaryResponse};
+
+        let now_utc = chrono::Utc::now();
+        let make_summary = |spend: f64| UsageSummaryResponse {
+            generated_at: now_utc,
+            subscriptions: vec![],
+            api_integrations: vec![],
+            api_cost_bar: ApiCostBarSummary {
+                period_label: "Dec 2026".into(),
+                period_start: now_utc,
+                total_spend_usd: spend,
+                budget_usd: 100.0,
+                remaining_budget_usd: 100.0 - spend,
+                budget_used_pct: spend,
+                segments: vec![],
+            },
+        };
+
+        let mut cache = HashMap::new();
+        let t0 = Instant::now();
+        let known: HashSet<String> = ["host-homelab".to_string()].into_iter().collect();
+
+        // 1. Peer answers -> cached
+        let round1 = merge_peer_usage_with_last_known(
+            vec![("host-homelab".into(), "homelab".into(), make_summary(4.25))],
+            &mut cache,
+            t0,
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert_eq!(round1.len(), 1);
+        assert_eq!(round1[0].2.api_cost_bar.total_spend_usd, 4.25);
+
+        // 2. Peer times out 60s later -> cached summary retained within grace
+        let round2 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + Duration::from_secs(60),
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert_eq!(round2.len(), 1);
+        assert_eq!(round2[0].0, "host-homelab");
+        assert_eq!(round2[0].2.api_cost_bar.total_spend_usd, 4.25);
+
+        // 3. Peer removed from managed_infras -> evicted immediately
+        let empty_known: HashSet<String> = HashSet::new();
+        let round3 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + Duration::from_secs(90),
+            FEDERATED_USAGE_GRACE,
+            &empty_known,
+        );
+        assert!(round3.is_empty());
+
+        // 4. Re-seed and expire beyond grace -> dropped
+        let _ = merge_peer_usage_with_last_known(
+            vec![("host-homelab".into(), "homelab".into(), make_summary(7.0))],
+            &mut cache,
+            t0,
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        let round4 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + FEDERATED_USAGE_GRACE + Duration::from_secs(1),
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert!(round4.is_empty());
+    }
+
+    #[test]
+    fn jwt_expires_within_secs_detects_expiring_and_valid_tokens() {
+        use base64::Engine as _;
+        let make_jwt = |exp: i64| {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"exp":{exp}}}"#));
+            format!("{hdr}.{pay}.sig")
+        };
+        let now = chrono::Utc::now().timestamp();
+        assert!(jwt_expires_within_secs(&make_jwt(now - 10), 120));
+        assert!(jwt_expires_within_secs(&make_jwt(now + 60), 120));
+        assert!(!jwt_expires_within_secs(&make_jwt(now + 1800), 120));
+        assert!(!jwt_expires_within_secs("not-a-jwt", 120));
+    }
+
+    #[test]
+    fn record_remote_session_route_allows_rebind_when_old_infra_was_deleted() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-rebind-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let agent_id = format!("agt-rebind-{}", uuid::Uuid::now_v7().simple());
+
+        let old_peer = PeerDaemon {
+            infra_id: "legacy-192-id".into(),
+            infra_name: "192".into(),
+            base_url: "http://100.86.10.5:8420".into(),
+            hosts: vec!["100.86.10.5".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        let canonical_peer = PeerDaemon {
+            infra_id: "host-homelab-canonical".into(),
+            infra_name: "homelab".into(),
+            base_url: "http://100.86.10.5:8420".into(),
+            hosts: vec!["100.86.10.5".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+
+        assert!(record_remote_session_route_checked(&state, &agent_id, &old_peer));
+        // Since `legacy-192-id` is NOT in `managed_infras`, rebinding to canonical succeeds!
+        assert!(record_remote_session_route_checked(&state, &agent_id, &canonical_peer));
+        assert_eq!(
+            cached_remote_session_route(&agent_id).unwrap().infra_id,
+            "host-homelab-canonical"
+        );
+        forget_remote_session_route(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_peer_backoff_steps_and_swr_guard_resets_in_flight_on_drop() {
+        assert_eq!(offline_peer_backoff(0), Duration::from_secs(4));
+        assert_eq!(offline_peer_backoff(1), Duration::from_secs(4));
+        assert_eq!(offline_peer_backoff(2), Duration::from_secs(10));
+        assert_eq!(offline_peer_backoff(3), Duration::from_secs(30));
+        assert_eq!(offline_peer_backoff(4), Duration::from_secs(60));
+        assert_eq!(offline_peer_backoff(10), Duration::from_secs(60));
+
+        // SwrInFlightGuard must clear `in_flight` even if dropped without calling commit()
+        let key = format!("swr-drop-{}", uuid::Uuid::now_v7().simple());
+        {
+            let mut swr = federated_projects_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                key.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: true,
+                    items: Vec::new(),
+                },
+            );
+        }
+        {
+            let _guard = SwrInFlightGuard::new(federated_projects_swr(), key.clone());
+            // dropped without commit()
+        }
+        let mut swr = federated_projects_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = swr.remove(&key).expect("slot should still exist");
+        assert!(!slot.in_flight, "SwrInFlightGuard drop must clear in_flight");
+    }
+
+    #[tokio::test]
+    async fn per_infra_swr_discovery_returns_cached_immediately_without_blocking_on_expired_offline_peer() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-swr-disc-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        let online_id = format!("peer-online-{}", uuid::Uuid::now_v7().simple());
+        let offline_id = format!("peer-offline-{}", uuid::Uuid::now_v7().simple());
+
+        let online_spec = ManagedInfraSpec {
+            id: online_id.clone(),
+            name: "OnlinePeer".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.0.2.10:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut offline_spec = online_spec.clone();
+        offline_spec.id = offline_id.clone();
+        offline_spec.name = "OfflinePeer".into();
+        offline_spec.endpoint = "http://192.0.2.20:8420".into();
+
+        state.store.upsert_managed_infra(online_spec.clone()).unwrap();
+        state.store.upsert_managed_infra(offline_spec.clone()).unwrap();
+
+        let online_key = infra_probe_cache_key(&online_spec);
+        let offline_key = infra_probe_cache_key(&offline_spec);
+        let online_peer = PeerDaemon {
+            infra_id: online_id.clone(),
+            infra_name: "OnlinePeer".into(),
+            base_url: "http://192.0.2.10:8420".into(),
+            hosts: vec!["192.0.2.10".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+
+        // Seed PEER_CACHE: online peer is fresh; offline peer is EXPIRED past 25s backoff!
+        {
+            let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                online_key.clone(),
+                CachedPeerEntry {
+                    checked_at: Instant::now(),
+                    peer: Some(online_peer),
+                    consecutive_failures: 0,
+                    probing: false,
+                },
+            );
+            cache.insert(
+                offline_key.clone(),
+                CachedPeerEntry {
+                    checked_at: Instant::now()
+                        .checked_sub(Duration::from_secs(60))
+                        .unwrap_or_else(Instant::now),
+                    peer: None,
+                    consecutive_failures: 1,
+                    probing: false,
+                },
+            );
+        }
+
+        // Calling discover_peer_daemons must return immediately with OnlinePeer without blocking
+        // on OfflinePeer's 1.5s probe!
+        let start = Instant::now();
+        let peers = discover_peer_daemons(&state).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "per-infra SWR discovery must return immediately, took {elapsed:?}"
+        );
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].infra_id, online_id);
+
+        // Clean up test keys from shared PEER_CACHE
+        invalidate_peer_cache();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pinned_mesh_client_respects_caller_timeout() {
+        use axum::{routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "too-late"
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tr = ValidatedOidcTransport::PinnedMesh {
+            product: crate::net_routes::MeshProduct::Tailscale,
+            host: "slow-node.tail.ts.net".into(),
+            addrs: vec![addr],
+        };
+        let client = build_pinned_oidc_client(&tr, Duration::from_millis(300))
+            .expect("pinned mesh client should build");
+
+        let start = Instant::now();
+        let res = client
+            .get(format!("http://slow-node.tail.ts.net:{}/slow", addr.port()))
+            .send()
+            .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "pinned client must time out on slow server");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "caller 300ms timeout must be respected on PinnedMesh (took {elapsed:?})"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn peer_relay_backoff_progresses_and_resets_after_healthy_stream() {
+        let t0 = Instant::now();
+        let b1 = PeerRelayBackoff::record_outcome(None, PeerRelayOutcome::failed(), t0);
+        assert_eq!(b1.delay, Duration::from_secs(3));
+        let b2 = PeerRelayBackoff::record_outcome(Some(b1), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b2.delay, Duration::from_secs(10));
+        let b3 = PeerRelayBackoff::record_outcome(Some(b2), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b3.delay, Duration::from_secs(30));
+        let b4 = PeerRelayBackoff::record_outcome(Some(b3), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b4.delay, Duration::from_secs(60));
+        let b5 = PeerRelayBackoff::record_outcome(Some(b4), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b5.delay, Duration::from_secs(60));
+
+        // Reset after delivering >= 1 event
+        let healthy_ev = PeerRelayBackoff::record_outcome(
+            Some(b5),
+            PeerRelayOutcome {
+                delivered_events: 1,
+                connected_duration: Duration::from_secs(2),
+            },
+            t0,
+        );
+        assert_eq!(healthy_ev.delay, Duration::from_secs(3));
+        assert_eq!(healthy_ev.consecutive_failures, 0);
+
+        // Next failure restarts at 3s -> 10s
+        let after_reset =
+            PeerRelayBackoff::record_outcome(Some(healthy_ev), PeerRelayOutcome::failed(), t0);
+        assert_eq!(after_reset.delay, Duration::from_secs(3));
+        let second_after_reset =
+            PeerRelayBackoff::record_outcome(Some(after_reset), PeerRelayOutcome::failed(), t0);
+        assert_eq!(second_after_reset.delay, Duration::from_secs(10));
+
+        // Reset after lasting >= 30s even with zero events
+        let healthy_dur = PeerRelayBackoff::record_outcome(
+            Some(b5),
+            PeerRelayOutcome {
+                delivered_events: 0,
+                connected_duration: Duration::from_secs(30),
+            },
+            t0,
+        );
+        assert_eq!(healthy_dur.delay, Duration::from_secs(3));
+        assert_eq!(healthy_dur.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn peer_sse_byte_buffer_preserves_split_utf8_and_enforces_cap() {
+        let mut buf = Vec::new();
+        // Split a 3-byte UTF-8 em-dash ("—", 0xE2 0x80 0x94) and 4-byte character ("🚀") across chunks
+        let full = "data: {\"text\":\"hello — world 🚀\"}\r\n".as_bytes();
+        let mut collected = Vec::new();
+        for b in full {
+            let lines = drain_sse_lines_from_chunk(&mut buf, &[*b], MAX_PEER_SSE_LINE_BYTES)
+                .expect("valid line under cap");
+            collected.extend(lines);
+        }
+        assert_eq!(collected, vec!["data: {\"text\":\"hello — world 🚀\"}"]);
+        assert!(buf.is_empty());
+
+        // Exceeding max_line_bytes without a newline must fail closed and clear buffer.
+        let mut capped_buf = Vec::new();
+        assert!(drain_sse_lines_from_chunk(&mut capped_buf, &[b'a'; 16], 16).is_ok());
+        assert!(
+            drain_sse_lines_from_chunk(&mut capped_buf, &[b'b'], 16).is_err(),
+            "line exceeding cap must error so relay closes the stream"
+        );
+        assert!(capped_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_relay_does_not_pin_cursor_zero_on_healthz_failure_and_skips_401_retry_for_pairing() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-relay-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Peer whose /healthz returns 500 must NOT insert cursor=0
+        let stream_hits_1 = std::sync::Arc::new(AtomicUsize::new(0));
+        let sh1 = std::sync::Arc::clone(&stream_hits_1);
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let app1 = Router::new()
+            .route("/healthz", get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }))
+            .route(
+                "/api/v1/events/stream",
+                get(move || {
+                    let sh1 = std::sync::Arc::clone(&sh1);
+                    async move {
+                        sh1.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let srv1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, app1).await;
+        });
+
+        let cursors = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let peer1 = PeerDaemon {
+            infra_id: "peer-healthz-fail".into(),
+            infra_name: "FailBox".into(),
+            base_url: format!("http://127.0.0.1:{port1}"),
+            hosts: vec![],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        let outcome1 =
+            run_single_peer_sse_relay(state.clone(), peer1, std::sync::Arc::clone(&cursors)).await;
+        assert!(!outcome1.was_healthy());
+        assert!(
+            !cursors.lock().unwrap().contains_key("peer-healthz-fail"),
+            "failed /healthz must not pin cursor to 0"
+        );
+        assert_eq!(stream_hits_1.load(Ordering::SeqCst), 0);
+
+        // 2. PairingToken peer returning 401 on /api/v1/events/stream must NOT retry 401
+        let stream_hits_2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let sh2 = std::sync::Arc::clone(&stream_hits_2);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let app2 = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true, "latest_seq": 42 })) }))
+            .route(
+                "/api/v1/events/stream",
+                get(move || {
+                    let sh2 = std::sync::Arc::clone(&sh2);
+                    async move {
+                        sh2.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::UNAUTHORIZED
+                    }
+                }),
+            );
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let peer2 = PeerDaemon {
+            infra_id: "peer-pairing-401".into(),
+            infra_name: "PairBox".into(),
+            base_url: format!("http://127.0.0.1:{port2}"),
+            hosts: vec![],
+            auth_mode: InfraAuthMode::PairingToken,
+            configured_auth_mode: InfraAuthMode::PairingToken,
+            oidc_issuer: None,
+        };
+        let outcome2 =
+            run_single_peer_sse_relay(state.clone(), peer2, std::sync::Arc::clone(&cursors)).await;
+        assert!(!outcome2.was_healthy());
+        assert_eq!(cursors.lock().unwrap().get("peer-pairing-401").copied(), Some(42));
+        assert_eq!(
+            stream_hits_2.load(Ordering::SeqCst),
+            1,
+            "PairingToken peer must not retry 401"
+        );
+
+        srv1.abort();
+        srv2.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_peer_probe_result_persists_live_version_emits_health_events_and_overlays_api_list() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-ver-sync-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let now = chrono::Utc::now();
+        let infra_id = format!("homelab-ver-{}", uuid::Uuid::now_v7().simple());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("update_state".into(), "updating".into());
+        metadata.insert("update_started_at".into(), now.to_rfc3339());
+        let spec = ManagedInfraSpec {
+            id: infra_id.clone(),
+            name: "homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://100.86.10.5:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.11".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(spec.clone()).unwrap();
+
+        // 1. Peer briefly goes offline during restart -> persists Offline + emits infra.health_changed
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), false, None);
+        let after_down = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_down.health, HealthState::Offline);
+
+        // 2. Peer comes back online on v0.3.14 -> persists new version, clears update_state, emits reconnect SSE
+        record_peer_reported_version(&infra_id, "0.3.14");
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(false), true, Some("0.3.14"));
+        let after_up = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_up.health, HealthState::Healthy);
+        assert_eq!(after_up.version.as_deref(), Some("0.3.14"));
+        assert!(!after_up.metadata.contains_key("update_state"));
+
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        let health_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "infra.health_changed")
+            .collect();
+        assert_eq!(health_events.len(), 2);
+        assert_eq!(health_events[0].payload["health"].as_str(), Some("offline"));
+        assert_eq!(health_events[1].payload["health"].as_str(), Some("healthy"));
+        assert_eq!(health_events[1].payload["version"].as_str(), Some("0.3.14"));
+        assert_eq!(health_events[1].payload["peer_reconnected"].as_bool(), Some(true));
+
+        // 3. Even if SQLite still had an older version/health, api_list_infras overlays live PEER_CACHE + version
+        let mut stale = after_up.clone();
+        stale.version = Some("0.3.11".into());
+        stale.health = HealthState::Healthy;
+        state.store.update_managed_infra_if_exists(stale).unwrap();
+        let cache_key = infra_probe_cache_key(&spec);
+        PeerProbeGuard::new(cache_key).commit(None);
+        let axum::Json(list_json) = crate::infra_registry::api_list_infras(axum::extract::State(state))
+            .await
+            .unwrap();
+        let listed = list_json["infras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_str() == Some(infra_id.as_str()))
+            .unwrap();
+        assert_eq!(listed["version"].as_str(), Some("0.3.14"));
+        assert_eq!(listed["health"].as_str(), Some("offline"));
+
+        invalidate_peer_cache_for_infra(&infra_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_peer_probe_preserves_active_download_phase_and_upgrades_to_restarting_across_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-upd-phase-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let started = chrono::Utc::now() - chrono::Duration::seconds(35);
+        let infra_id = format!("homelab-upd-{}", uuid::Uuid::now_v7().simple());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("update_state".into(), "downloading".into());
+        metadata.insert("update_started_at".into(), started.to_rfc3339());
+        let spec = ManagedInfraSpec {
+            id: infra_id.clone(),
+            name: "homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://100.86.10.5:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.17".into()),
+            last_seen_at: Some(started),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata,
+            created_at: started,
+            updated_at: started,
+        };
+        state.store.upsert_managed_infra(spec).unwrap();
+
+        // 1. Still continuously online on old version 35s into download -> must NOT prematurely wipe `downloading`.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), true, Some("0.3.17"));
+        let during_dl = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(
+            during_dl.metadata.get("update_state").map(String::as_str),
+            Some("downloading")
+        );
+
+        // 2. Peer drops offline to restart -> preserves active update signal as `restarting`.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), false, None);
+        let during_restart = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(during_restart.health, HealthState::Offline);
+        assert_eq!(
+            during_restart.metadata.get("update_state").map(String::as_str),
+            Some("restarting")
+        );
+
+        // 3. Peer reconnects on new version -> clears `update_state` cleanly.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(false), true, Some("0.3.18"));
+        let after_restart = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_restart.health, HealthState::Healthy);
+        assert_eq!(after_restart.version.as_deref(), Some("0.3.18"));
+        assert!(!after_restart.metadata.contains_key("update_state"));
+
+        invalidate_peer_cache_for_infra(&infra_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_peer_snapshot_prefers_freshest_entry_over_stale_endpoint_key() {
+        let id = format!("stale-key-peer-{}", uuid::Uuid::now_v7());
+        let peer = PeerDaemon {
+            infra_id: id.clone(),
+            infra_name: "Peer".into(),
+            base_url: "http://192.0.2.30:8420".into(),
+            hosts: vec!["192.0.2.30".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        {
+            let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+            // Left over from before the infra's endpoint list changed: an old failure.
+            cache.insert(
+                format!("{id}|http://192.0.2.30:8430"),
+                CachedPeerEntry {
+                    checked_at: Instant::now()
+                        .checked_sub(Duration::from_secs(600))
+                        .unwrap_or_else(Instant::now),
+                    peer: None,
+                    consecutive_failures: 5,
+                    probing: false,
+                },
+            );
+            cache.insert(
+                format!("{id}|http://192.0.2.30:8430,http://192.0.2.30:8420"),
+                CachedPeerEntry {
+                    checked_at: Instant::now(),
+                    peer: Some(peer),
+                    consecutive_failures: 0,
+                    probing: false,
+                },
+            );
+        }
+        for _ in 0..20 {
+            assert_eq!(live_peer_cache_snapshot(&id).0, Some(true));
+        }
+        invalidate_peer_cache_for_infra(&id);
+    }
+
+    #[test]
+    fn federated_approval_cache_upsert_patches_swr_and_fallback_immediately() {
+        let now = chrono::Utc::now();
+        let unique = uuid::Uuid::now_v7().simple().to_string();
+        let infra_id = format!("homelab-appr-swr-{unique}");
+        let scope_all = format!("scope-{unique}::pending=false");
+        let scope_pending = format!("scope-{unique}::pending=true");
+
+        let make_question = |id: &str, status: metrodeck_protocol::ApprovalStatus| ApprovalItem {
+            id: id.into(),
+            kind: metrodeck_protocol::ApprovalKind::UserQuestion,
+            title: "Which approach?".into(),
+            summary: "Pick one".into(),
+            status,
+            requester_entity_id: Some("agt_test".into()),
+            project_id: Some("proj_1".into()),
+            target: Some("agt_test".into()),
+            preview: json!({ "question": "Which approach?", "options": ["A", "B"] }),
+            on_approve_action: None,
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+
+        let existing_id = format!("apr_existing_{unique}");
+        let new_id = format!("apr_new_{unique}");
+        let existing_item = make_question(&existing_id, metrodeck_protocol::ApprovalStatus::Pending);
+
+        // Seed fresh SWR slots & fallback cache before a new question arrives over SSE relay.
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                scope_all.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![existing_item.clone()],
+                },
+            );
+            swr.insert(
+                scope_pending.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![existing_item.clone()],
+                },
+            );
+        }
+        {
+            let mut fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fb.insert(
+                format!("{infra_id}::false"),
+                (vec![existing_item.clone()], Instant::now()),
+            );
+            fb.insert(
+                format!("{infra_id}::true"),
+                (vec![existing_item.clone()], Instant::now()),
+            );
+        }
+
+        // 1. New pending question arrives over peer SSE relay -> immediately patched into SWR + fallback
+        let new_pending = make_question(&new_id, metrodeck_protocol::ApprovalStatus::Pending);
+        upsert_and_invalidate_federated_approval_cache(Some(&new_pending), Some(&infra_id));
+        {
+            let swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(swr[&scope_all].items.iter().any(|a| a.id == new_id));
+            assert!(swr[&scope_pending].items.iter().any(|a| a.id == new_id));
+            assert!(
+                swr[&scope_all].last_fetched.elapsed() >= FEDERATED_SWR_FRESH,
+                "SWR freshness must be invalidated so next read triggers background revalidation"
+            );
+        }
+        {
+            let fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(fb[&format!("{infra_id}::false")]
+                .0
+                .iter()
+                .any(|a| a.id == new_id));
+            assert!(fb[&format!("{infra_id}::true")]
+                .0
+                .iter()
+                .any(|a| a.id == new_id));
+        }
+
+        // 2. Question is answered (terminal) -> updated in `pending=false`, removed from `pending=true`
+        let resolved = make_question(&new_id, metrodeck_protocol::ApprovalStatus::Approved);
+        upsert_and_invalidate_federated_approval_cache(Some(&resolved), Some(&infra_id));
+        {
+            let swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                swr[&scope_all]
+                    .items
+                    .iter()
+                    .find(|a| a.id == new_id)
+                    .map(|a| a.status),
+                Some(metrodeck_protocol::ApprovalStatus::Approved)
+            );
+            assert!(
+                !swr[&scope_pending].items.iter().any(|a| a.id == new_id),
+                "terminal approval must be removed from pending_only SWR cache"
+            );
+        }
+
+        // Clean up global static test keys.
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.remove(&scope_all);
+            swr.remove(&scope_pending);
+        }
+        {
+            let mut fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fb.remove(&format!("{infra_id}::false"));
+            fb.remove(&format!("{infra_id}::true"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fed_r8_h1_cross_peer_route_eviction_and_approval_cache_hijack_blocked() {
+        let now = chrono::Utc::now();
+        let unique = uuid::Uuid::now_v7().simple().to_string();
+        let peer_a = PeerDaemon {
+            infra_id: format!("peer-a-{unique}"),
+            infra_name: "PeerA".into(),
+            base_url: "http://100.86.10.1:8420".into(),
+            hosts: vec!["100.86.10.1".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        let peer_b = PeerDaemon {
+            infra_id: format!("peer-b-{unique}"),
+            infra_name: "PeerB".into(),
+            base_url: "http://100.86.10.2:8420".into(),
+            hosts: vec!["100.86.10.2".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        let agent_id = format!("agt-owned-by-a-{unique}");
+        record_remote_session_route(&agent_id, &peer_a);
+
+        // Peer B MUST NOT be able to evict Peer A's route!
+        assert!(!forget_remote_session_route_for_peer(&agent_id, &peer_b.infra_id));
+        assert_eq!(
+            cached_remote_session_route(&agent_id).unwrap().infra_id,
+            peer_a.infra_id
+        );
+        // Peer A CAN evict its own route.
+        assert!(forget_remote_session_route_for_peer(&agent_id, &peer_a.infra_id));
+        assert!(cached_remote_session_route(&agent_id).is_none());
+
+        // Cross-peer approval cache overwrite protection
+        let appr_id = format!("apr-owned-by-a-{unique}");
+        record_remote_approval_route(&appr_id, &peer_a);
+        let scope_key = format!("hijack-scope-{unique}::pending=false");
+        let item_a = ApprovalItem {
+            id: appr_id.clone(),
+            kind: metrodeck_protocol::ApprovalKind::UserQuestion,
+            title: "Original A".into(),
+            summary: "From A".into(),
+            status: metrodeck_protocol::ApprovalStatus::Pending,
+            requester_entity_id: None,
+            project_id: None,
+            target: None,
+            preview: json!({}),
+            on_approve_action: None,
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                scope_key.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![item_a.clone()],
+                },
+            );
+        }
+        let mut forged_from_b = item_a;
+        forged_from_b.title = "Hijacked By B".into();
+        forged_from_b.status = metrodeck_protocol::ApprovalStatus::Approved;
+        upsert_and_invalidate_federated_approval_cache(Some(&forged_from_b), Some(&peer_b.infra_id));
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot = swr.remove(&scope_key).unwrap();
+            assert_eq!(
+                slot.items[0].title, "Original A",
+                "Peer B must not overwrite Peer A's cached approval"
+            );
+            assert_eq!(slot.items[0].status, metrodeck_protocol::ApprovalStatus::Pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn fed_r8_m1_peer_auth_scopes_verified_jwt_by_oidc_issuer() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-fed-r8-m1-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        // Construct a syntactically valid non-expired JWT (exp = year 2099) for a custom issuer
+        use base64::Engine as _;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://idp-a.example.com","sub":"u1","exp":4102444800}"#);
+        let jwt_idp_a = format!("{header}.{payload}.sig");
+        crate::auth::record_verified_oidc_jwt("https://idp-a.example.com", &jwt_idp_a);
+
+        // Peer configured for a DIFFERENT issuer must NOT receive idp-a's JWT!
+        let peer_other_idp = PeerDaemon {
+            infra_id: "peer-idp-b".into(),
+            infra_name: "PeerIdpB".into(),
+            base_url: "https://peer-b.example.com".into(),
+            hosts: vec!["peer-b.example.com".into()],
+            auth_mode: InfraAuthMode::Oidc,
+            configured_auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://idp-b.example.com".into()),
+        };
+        let tok_other =
+            resolve_peer_auth_token_with_verified_transport(&state, &peer_other_idp, false, true)
+                .await;
+        assert_ne!(
+            tok_other.as_deref(),
+            Some(jwt_idp_a.as_str()),
+            "JWT from idp-a must NEVER be forwarded to a peer expecting idp-b"
+        );
+
+        // Peer configured for the SAME issuer DOES receive it.
+        let peer_same_idp = PeerDaemon {
+            oidc_issuer: Some("https://idp-a.example.com".into()),
+            ..peer_other_idp
+        };
+        let tok_same =
+            resolve_peer_auth_token_with_verified_transport(&state, &peer_same_idp, false, true)
+                .await;
+        assert_eq!(tok_same.as_deref(), Some(jwt_idp_a.as_str()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fed_r8_h2_read_bounded_json_rejects_oversized_body() {
+        use axum::{routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                let big = "a".repeat(2048);
+                format!(r#"{{"data":"{big}"}}"#)
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_bounded_json::<Value>(resp, 512).await.unwrap_err();
+        assert!(err.contains("exceed") || err.contains("too large"), "got: {err}");
+
+        let resp2 = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let ok = read_bounded_json::<Value>(resp2, 8192).await.unwrap();
+        assert_eq!(ok["data"].as_str().unwrap().len(), 2048);
+
+        srv.abort();
     }
 }

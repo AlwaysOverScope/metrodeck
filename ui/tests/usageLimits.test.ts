@@ -8,6 +8,8 @@ import {
   formatUsageWindowTag,
   isUsageBarActive,
   normalizeUsageAccountLabel,
+  reconcileUsageSummary,
+  USAGE_RECONCILE_GRACE_MS,
 } from '../src/utils/usageLimits.ts';
 
 test('isUsageBarActive hides 0% and sub-0.5% unused bars while keeping >= 1% bars', () => {
@@ -134,4 +136,97 @@ test('filterProjectUsageSubscriptions shows remote host subscriptions via prefix
     filtered.map((s) => s.integration_id),
     ['host-homelab::int_claude_hl', 'host-homelab::int_agy_hl']
   );
+});
+
+test('reconcileUsageSummary preserves remote subscriptions and active windows across transient blips', () => {
+  const nowMs = Date.parse('2026-12-18T12:00:00Z');
+  const futureReset = '2026-12-18T16:00:00Z';
+  const prev = {
+    generated_at: '2026-12-18T11:59:00Z',
+    subscriptions: [
+      {
+        integration_id: 'host-homelab::int_claude_hl',
+        name: 'Claude Code (homelab)',
+        provider: 'anthropic',
+        account_label: 'alex@example.com',
+        plan_label: 'Max 20x',
+        windows: [{ label: '5h', window_minutes: 300, used_pct: 28, resets_at: futureReset }],
+      },
+      {
+        integration_id: 'int_agy_local',
+        name: 'Gemini AGY',
+        provider: 'gemini',
+        account_label: 'alex@gmail.com',
+        plan_label: 'AI Ultra',
+        windows: [{ label: '5h', window_minutes: 300, used_pct: 15, resets_at: futureReset }],
+      },
+    ],
+    api_integrations: [
+      {
+        integration_id: 'host-homelab::int_openai_api',
+        name: 'OpenAI API (homelab)',
+        provider: 'openai',
+      },
+    ],
+    api_cost_bar: {
+      total_spend_usd: 4.5,
+      segments: [{ spend_usd: 4.5 }],
+    },
+  };
+
+  // Transient poll where homelab timed out and local Gemini temporarily lost windows
+  const degraded = {
+    generated_at: '2026-12-18T12:00:00Z',
+    subscriptions: [
+      {
+        integration_id: 'int_agy_local',
+        name: 'Gemini AGY',
+        provider: 'gemini',
+        account_label: 'alex@gmail.com',
+        plan_label: null,
+        windows: [],
+      },
+    ],
+    api_integrations: [],
+    api_cost_bar: {
+      total_spend_usd: 0,
+      segments: [],
+    },
+  };
+
+  const reconciled = reconcileUsageSummary(prev, degraded, {
+    nowMs,
+    prevReceivedAtMs: nowMs - 60_000,
+    knownInfraIds: new Set(['host-homelab']),
+    connectedLocalIntegrationIds: new Set(['int_agy_local']),
+  });
+
+  // Both subscriptions kept with their unexpired windows, plus remote API spend retained
+  assert.equal(reconciled.subscriptions.length, 2);
+  assert.equal(reconciled.subscriptions[0].integration_id, 'int_agy_local');
+  assert.equal(reconciled.subscriptions[0].windows?.length, 1);
+  assert.equal(reconciled.subscriptions[0].windows?.[0].used_pct, 15);
+  assert.equal(reconciled.subscriptions[1].integration_id, 'host-homelab::int_claude_hl');
+  assert.equal(reconciled.api_cost_bar.total_spend_usd, 4.5);
+
+  // If the remote machine was deleted, its subscription is NOT retained
+  const afterDelete = reconcileUsageSummary(prev, degraded, {
+    nowMs,
+    prevReceivedAtMs: nowMs - 60_000,
+    knownInfraIds: new Set(['other-host']),
+    connectedLocalIntegrationIds: new Set(['int_agy_local']),
+  });
+  assert.equal(afterDelete.subscriptions.length, 1);
+  assert.equal(afterDelete.subscriptions[0].integration_id, 'int_agy_local');
+  assert.equal(afterDelete.api_cost_bar.total_spend_usd, 0);
+
+  // Beyond grace TTL, degraded response replaces stale snapshot
+  const afterGrace = reconcileUsageSummary(prev, degraded, {
+    nowMs,
+    prevReceivedAtMs: nowMs - USAGE_RECONCILE_GRACE_MS - 1_000,
+    knownInfraIds: new Set(['host-homelab']),
+    connectedLocalIntegrationIds: new Set(['int_agy_local']),
+  });
+  assert.equal(afterGrace.subscriptions.length, 1);
+  assert.equal(afterGrace.subscriptions[0].windows?.length, 0);
 });

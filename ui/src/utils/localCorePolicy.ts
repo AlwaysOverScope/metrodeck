@@ -1,15 +1,20 @@
+import { isLoopbackHost } from './urlSafety.ts';
+
 export const DESKTOP_LOCAL_CORE_URL = 'http://127.0.0.1:8420';
 
-function isLoopbackUrl(raw: string): boolean {
-  const s = (raw || '').trim().toLowerCase();
-  return (
-    s.startsWith('http://127.0.0.1') ||
-    s.startsWith('https://127.0.0.1') ||
-    s.startsWith('http://localhost') ||
-    s.startsWith('https://localhost') ||
-    s.startsWith('http://[::1]') ||
-    s.startsWith('https://[::1]')
-  );
+export function isLoopbackUrl(raw: string): boolean {
+  const rawStr = raw || '';
+  if (/[\u0000-\u001f\u007f]/.test(rawStr)) return false;
+  const trimmed = rawStr.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 export type ManagedCoreMode =
@@ -136,6 +141,8 @@ export function buildMigratedRemoteInfraPayload(remoteUrl: string): {
   let hostLabel = 'Remote Machine';
   try {
     const parsed = new URL(normalized);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
     const host = parsed.hostname.replace(/\.ts\.net$/i, '');
     if (host) {
       const isIpLiteral =

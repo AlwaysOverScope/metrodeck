@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
 import { resolveCanvasGridVisible } from '@/utils/canvasGrid';
+import { remapMovedEntryPath } from '@/utils/folderTree';
 import { resolveSortSessionsByStatus } from '@/utils/sessionOrder';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
@@ -19,12 +20,27 @@ import {
   resolveNotificationChime,
   type NotificationChimeId,
 } from '@/utils/notificationChime';
+import {
+  DEFAULT_EXPORT_THEME_MODE,
+  DEFAULT_EXPORT_THEME_PRESET,
+  EXPORT_THEME_PRESET_OPTIONS,
+  normalizeExportThemeMode,
+  normalizeExportThemePreset,
+  resolveExportThemeMode,
+  type ExportThemeMode,
+  type ExportThemePresetId,
+  type ResolvedExportThemeMode,
+} from '@/utils/exportThemes';
 
 export {
+  EXPORT_THEME_PRESET_OPTIONS,
   FILE_OPEN_EDITOR_OPTIONS,
   NOTIFICATION_CHIME_OPTIONS,
+  type ExportThemeMode,
+  type ExportThemePresetId,
   type FileOpenEditorId,
   type NotificationChimeId,
+  type ResolvedExportThemeMode,
 };
 
 export type ThemeMode = 'dark' | 'light';
@@ -346,6 +362,9 @@ interface PersistedSettings {
   notificationChimeEnabled?: boolean;
   notificationChimeSound?: NotificationChimeId;
   notificationChimeVolume?: number;
+  /** PDF & PNG export appearance (Light / Dark / Match App + color preset) */
+  exportThemeMode?: ExportThemeMode;
+  exportThemePreset?: ExportThemePresetId;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -418,6 +437,8 @@ function loadInitialSettings(): PersistedSettings {
     collabNoteLiveSync: true,
     notificationsEnabled: true,
     notifyWhenFocused: true,
+    exportThemeMode: DEFAULT_EXPORT_THEME_MODE,
+    exportThemePreset: DEFAULT_EXPORT_THEME_PRESET,
     notificationChimeEnabled: true,
     notificationChimeSound: DEFAULT_NOTIFICATION_CHIME,
     notificationChimeVolume: DEFAULT_NOTIFICATION_VOLUME,
@@ -541,6 +562,8 @@ function loadInitialSettings(): PersistedSettings {
       notificationChimeEnabled: parsed.notificationChimeEnabled !== false,
       notificationChimeSound: resolveNotificationChime(parsed.notificationChimeSound),
       notificationChimeVolume: clampNotificationVolume(parsed.notificationChimeVolume),
+      exportThemeMode: normalizeExportThemeMode(parsed.exportThemeMode),
+      exportThemePreset: normalizeExportThemePreset(parsed.exportThemePreset),
     };
   } catch {
     return defaults;
@@ -603,6 +626,15 @@ export const useSettingsStore = defineStore('settings', () => {
   );
   const notificationChimeVolume = ref<number>(
     clampNotificationVolume(initial.notificationChimeVolume)
+  );
+  const exportThemeMode = ref<ExportThemeMode>(
+    normalizeExportThemeMode(initial.exportThemeMode)
+  );
+  const exportThemePreset = ref<ExportThemePresetId>(
+    normalizeExportThemePreset(initial.exportThemePreset)
+  );
+  const resolvedExportThemeMode = computed<ResolvedExportThemeMode>(() =>
+    resolveExportThemeMode(exportThemeMode.value, theme.value)
   );
 
   async function applyUiZoom(scale: number = uiZoom.value) {
@@ -768,6 +800,8 @@ export const useSettingsStore = defineStore('settings', () => {
         notificationChimeEnabled: notificationChimeEnabled.value,
         notificationChimeSound: notificationChimeSound.value,
         notificationChimeVolume: notificationChimeVolume.value,
+        exportThemeMode: exportThemeMode.value,
+        exportThemePreset: exportThemePreset.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -856,6 +890,8 @@ export const useSettingsStore = defineStore('settings', () => {
       notificationChimeEnabled,
       notificationChimeSound,
       notificationChimeVolume,
+      exportThemeMode,
+      exportThemePreset,
     ],
     () => {
       persist();
@@ -869,6 +905,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function setNotificationChimeVolume(vol: number) {
     notificationChimeVolume.value = clampNotificationVolume(vol);
+  }
+
+  function setExportThemeMode(mode: ExportThemeMode) {
+    exportThemeMode.value = normalizeExportThemeMode(mode);
+  }
+
+  function setExportThemePreset(preset: ExportThemePresetId) {
+    exportThemePreset.value = normalizeExportThemePreset(preset);
   }
 
   function setThemePreference(pref: ThemePreference) {
@@ -1012,11 +1056,39 @@ export const useSettingsStore = defineStore('settings', () => {
     return lastSessionByProject.value[sessionScopeKey(projectId)] ?? null;
   }
 
-  /** Record the note a project was last editing. */
+  function noteScopeKey(projectId: string | null | undefined): string {
+    const trimmed = projectId?.trim();
+    return trimmed ? trimmed : '__global__';
+  }
+
+  /** Retrieve the note/diagram a project (or default workspace) was last editing. */
+  function getRememberedProjectNote(projectId: string | null | undefined): string | null {
+    return lastNoteByProject.value[noteScopeKey(projectId)] ?? null;
+  }
+
+  /** Record the note/diagram a project (or default workspace) was last editing. */
   function rememberProjectNote(projectId: string | null | undefined, relPath: string) {
-    if (!projectId || !relPath.trim()) return;
-    if (lastNoteByProject.value[projectId] === relPath) return;
-    lastNoteByProject.value = { ...lastNoteByProject.value, [projectId]: relPath };
+    const cleanPath = relPath.trim();
+    if (!cleanPath) return;
+    const scope = noteScopeKey(projectId);
+    if (lastNoteByProject.value[scope] === cleanPath) return;
+    lastNoteByProject.value = { ...lastNoteByProject.value, [scope]: cleanPath };
+  }
+
+  /** Keep remembered note/diagram accurate when a file or parent folder is moved/renamed. */
+  function remapRememberedProjectNote(
+    projectId: string | null | undefined,
+    fromPath: string,
+    toPath: string,
+    isFolder: boolean
+  ) {
+    const scope = noteScopeKey(projectId);
+    const current = lastNoteByProject.value[scope];
+    if (!current) return;
+    const next = remapMovedEntryPath(current, fromPath, toPath, isFolder);
+    if (next !== current) {
+      lastNoteByProject.value = { ...lastNoteByProject.value, [scope]: next };
+    }
   }
 
   /**
@@ -1103,7 +1175,9 @@ export const useSettingsStore = defineStore('settings', () => {
     lastRouteByProject,
     rememberProjectRoute,
     lastNoteByProject,
+    getRememberedProjectNote,
     rememberProjectNote,
+    remapRememberedProjectNote,
     lastReadBySession,
     markSessionRead,
     lastWorkMode,
@@ -1149,6 +1223,11 @@ export const useSettingsStore = defineStore('settings', () => {
     notificationChimeVolume,
     setNotificationChimeSound,
     setNotificationChimeVolume,
+    exportThemeMode,
+    exportThemePreset,
+    resolvedExportThemeMode,
+    setExportThemeMode,
+    setExportThemePreset,
     setUseAcpMode,
     toggleUseAcpMode,
     setDeveloperMode,

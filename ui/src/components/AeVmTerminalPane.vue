@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useSettingsStore } from '@/stores/settings';
-import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
+import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
@@ -12,14 +12,31 @@ import {
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
 import { stripAnsiControlSequences } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
+import {
+  clearPendingTerminalInput,
+  createPendingTerminalInputBuffer,
+  drainPendingTerminalInput,
+  enqueuePendingTerminalInput,
+} from '@/utils/terminalInputBuffer';
+import {
+  copyTextToClipboard,
+  detectIsMac,
+  isCopyShortcut,
+  isPasteShortcut,
+  sanitizeTerminalPaste,
+} from '@/utils/terminalPaste';
 import {
   listenNativeSshData,
   listenNativeSshExit,
+  openExternalUrl,
   sshNativeResize,
   sshNativeScrollback,
   sshNativeWrite,
 } from '@/services/tauriBridge';
+import {
+  createTerminalLinkHandler,
+  registerTerminalLinkProvider,
+} from '@/utils/terminalLinks';
 import type { VmTerminalSession } from '@/types/protocol';
 
 const props = withDefaults(
@@ -99,6 +116,9 @@ function applyVmTerminalTheme() {
 }
 
 const transportBadge = computed(() => {
+  if (props.terminal.id.startsWith('peer__')) {
+    return 'Peer';
+  }
   switch (props.terminal.transport) {
     case 'ssh':
       return 'SSH';
@@ -123,6 +143,8 @@ function buildWsUrl(id: string, cols: number, rows: number): string {
   return `${wsBase}/api/v1/terminals/${encodeURIComponent(id)}/ws?cols=${cols}&rows=${rows}${tokenParam}`;
 }
 
+const pendingWsInput = createPendingTerminalInputBuffer();
+
 function sendRawInput(data: string) {
   if (isNativeSsh.value) {
     if (connState.value === 'connected') {
@@ -132,6 +154,8 @@ function sendRawInput(data: string) {
   }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'input', data }));
+  } else if (connState.value === 'connecting' || (ws && ws.readyState === WebSocket.CONNECTING)) {
+    enqueuePendingTerminalInput(pendingWsInput, data);
   }
 }
 
@@ -209,15 +233,14 @@ function ctxCopySelection() {
   const sel = canvasCtxMenu.value?.selection || term?.getSelection() || '';
   closeCanvasContextMenu();
   if (!sel) return;
-  void navigator.clipboard
-    .writeText(sel)
-    .then(() => {
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) {
       copiedSelection.value = true;
       setTimeout(() => {
         copiedSelection.value = false;
       }, 1200);
-    })
-    .catch(() => {});
+    }
+  });
   term?.focus();
 }
 
@@ -330,6 +353,7 @@ function closeSocket() {
     }
     ws = null;
   }
+  clearPendingTerminalInput(pendingWsInput);
 }
 
 async function connectNativeSsh(resetTerm: boolean) {
@@ -411,6 +435,9 @@ function connect(resetTerm = false) {
     socket.onopen = () => {
       if (disposed || ws !== socket) return;
       connState.value = props.terminal.status === 'exited' ? 'exited' : 'connected';
+      for (const chunk of drainPendingTerminalInput(pendingWsInput)) {
+        socket.send(JSON.stringify({ type: 'input', data: chunk }));
+      }
       fitIfNeeded(true);
       if (props.active) {
         term?.focus();
@@ -472,11 +499,13 @@ function copySelection() {
   if (!term) return;
   const sel = term.getSelection();
   if (!sel) return;
-  void navigator.clipboard.writeText(sel).then(() => {
-    copiedSelection.value = true;
-    setTimeout(() => {
-      copiedSelection.value = false;
-    }, 1200);
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) {
+      copiedSelection.value = true;
+      setTimeout(() => {
+        copiedSelection.value = false;
+      }, 1200);
+    }
   });
 }
 
@@ -494,6 +523,13 @@ function onPaneMouseDown(ev: MouseEvent) {
   // Preserve xterm text selection on right-click so Copy Selection works cleanly
   if (ev.button === 2) return;
   focusTerminal();
+}
+
+function onCanvasMouseUp(ev: MouseEvent) {
+  if (ev.button === 2) return;
+  if (term?.hasSelection()) {
+    copySelection();
+  }
 }
 
 function attachVmTouchScroll(container: HTMLElement) {
@@ -646,6 +682,17 @@ defineExpose({
   focusTerminal,
 });
 
+function openVmTerminalLink(url: string) {
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(url);
+    triggerHaptic('tick');
+  } else {
+    void openExternalUrl(url);
+  }
+}
+
+let disposeVmLinkProvider: (() => void) | null = null;
+
 onMounted(() => {
   if (!hostEl.value) return;
 
@@ -660,12 +707,16 @@ onMounted(() => {
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,
+    macOptionClickForcesSelection: true,
     allowProposedApi: true,
+    linkHandler: createTerminalLinkHandler(openVmTerminalLink),
   });
 
   fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(hostEl.value);
+  const linkDisp = registerTerminalLinkProvider(term, openVmTerminalLink);
+  disposeVmLinkProvider = () => linkDisp.dispose();
   cleanupVmTouchScroll = attachVmTouchScroll(hostEl.value);
 
   if (term.textarea) {
@@ -680,16 +731,33 @@ onMounted(() => {
         term.paste(cleaned);
       }
     };
+    const onCopyCapture = (ev: ClipboardEvent) => {
+      if (!term || !term.hasSelection()) return;
+      const sel = term.getSelection();
+      if (!sel) return;
+      if (ev.clipboardData) {
+        ev.clipboardData.setData('text/plain', sel);
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        copiedSelection.value = true;
+        setTimeout(() => {
+          copiedSelection.value = false;
+        }, 1200);
+      }
+    };
     ta.addEventListener('paste', onPasteCapture, true);
+    ta.addEventListener('copy', onCopyCapture, true);
     cleanupVmPasteCapture = () => {
       ta.removeEventListener('paste', onPasteCapture, true);
+      ta.removeEventListener('copy', onCopyCapture, true);
     };
   }
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
     const mod = ev.ctrlKey || ev.metaKey;
-    if (mod && ev.shiftKey && ev.code === 'KeyC') {
+    if (isCopyShortcut(ev, isMacPlatform, Boolean(term?.hasSelection()))) {
+      ev.preventDefault();
       copySelection();
       return false;
     }
@@ -777,6 +845,10 @@ watch(
 
 onUnmounted(() => {
   disposed = true;
+  if (disposeVmLinkProvider) {
+    disposeVmLinkProvider();
+    disposeVmLinkProvider = null;
+  }
   if (cleanupVmTouchScroll) {
     cleanupVmTouchScroll();
     cleanupVmTouchScroll = null;
@@ -868,7 +940,12 @@ onUnmounted(() => {
           <button
             type="button"
             class="ae-btn ae-btn--ghost ae-btn--xs"
-            title="Copy selected text (Ctrl+Shift+C)"
+            :title="
+              isMacPlatform
+                ? 'Copy selected text (Cmd+C — hold Option while dragging if app mouse mode is active)'
+                : 'Copy selected text (Ctrl+C / Ctrl+Shift+C — hold Shift while dragging if app mouse mode is active)'
+            "
+            @mousedown.prevent
             @click="copySelection"
           >
             {{ copiedSelection ? 'Copied' : 'Copy' }}
@@ -896,6 +973,7 @@ onUnmounted(() => {
       ref="hostEl"
       class="vm-term-canvas"
       @click="focusTerminal"
+      @mouseup="onCanvasMouseUp"
       @contextmenu.prevent.stop="openCanvasContextMenu"
     />
 
@@ -927,7 +1005,7 @@ onUnmounted(() => {
             @click="ctxCopySelection"
           >
             <span>Copy Selection</span>
-            <span class="vm-ctx-kbd mono">Ctrl+Shift+C</span>
+            <span class="vm-ctx-kbd mono">{{ isMacPlatform ? '⌘C' : 'Ctrl+C' }}</span>
           </button>
           <button
             type="button"

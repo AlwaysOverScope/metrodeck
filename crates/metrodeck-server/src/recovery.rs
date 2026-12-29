@@ -464,9 +464,7 @@ pub fn claude_transcript_path(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
-        return None;
-    }
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     let projects = claude_dir.join("projects");
     let file = format!("{conv_id}.jsonl");
     if let Some(dir) = cwd {
@@ -621,9 +619,9 @@ fn any_claude_transcript_in_cwd(claude_dir: &Path, cwd: Option<&Path>) -> bool {
 
 /// Check if an AGY conversation exists inside an isolated `HOME`.
 pub fn agy_conversation_exists(home: &Path, conv_id: &str) -> bool {
-    if conv_id.trim().is_empty() || conv_id.contains('/') {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
         return false;
-    }
+    };
     let base = home.join(".gemini").join("antigravity-cli");
     base.join("conversations")
         .join(format!("{conv_id}.db"))
@@ -672,18 +670,31 @@ pub async fn discover_agy_conversation_id_from_tmux(
     isolated_home: &Path,
     current: Option<&str>,
 ) -> Option<String> {
-    let out = crate::tmux::tmux_command()
-        .args(["list-panes", "-t", &format!("={sess_name}"), "-F", "#{pane_pid}"])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut root_pids: Vec<u32> = Vec::new();
+    if crate::pty_backend::is_pty_enabled_or_running() {
+        if let Some(info) = crate::pty_backend::PtyPool::global()
+            .session_info(sess_name)
+            .await
+        {
+            if let Some(pid) = info.pid.filter(|p| *p > 0) {
+                root_pids.push(pid);
+            }
+        }
     }
-    let root_pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .collect();
+    if root_pids.is_empty() {
+        let out = crate::tmux::tmux_command()
+            .args(["list-panes", "-t", &format!("={sess_name}"), "-F", "#{pane_pid}"])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        root_pids = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .collect();
+    }
     if root_pids.is_empty() {
         return None;
     }
@@ -724,7 +735,9 @@ pub async fn discover_agy_conversation_id_from_tmux(
             } else {
                 None
             };
-            if let Some(cid) = id.filter(|s| !s.is_empty()) {
+            if let Some(cid) = id
+                .and_then(|s| crate::net_security::validate_conversation_id(s).ok())
+            {
                 open.push((fd_num, cid.to_string()));
             }
         }
@@ -794,6 +807,7 @@ fn ensure_claude_transcript_in_profile(
     cwd: Option<&Path>,
     conv_id: &str,
 ) -> Option<PathBuf> {
+    let conv_id = crate::net_security::validate_conversation_id(conv_id).ok()?;
     if let Some(existing) = claude_transcript_path(target_claude_dir, cwd, conv_id) {
         return Some(existing);
     }
@@ -842,6 +856,9 @@ fn ensure_agy_conversation_in_profile(
     target_home: &Path,
     conv_id: &str,
 ) -> bool {
+    let Ok(conv_id) = crate::net_security::validate_conversation_id(conv_id) else {
+        return false;
+    };
     if agy_conversation_exists(target_home, conv_id) {
         return true;
     }
@@ -1472,9 +1489,38 @@ fn auto_recover_enabled() -> bool {
 // Background Supervisor: Live Metadata Harvester + Auto-Recovery + Idle Reaper
 // -----------------------------------------------------------------------------
 
+/// Extract the effective binary basename from a `metrodeck-pty` argv (skipping `env -u VAR`).
+fn pty_argv_effective_command(argv: &[String]) -> String {
+    let mut i = 0;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        let base = std::path::Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok);
+        if i == 0 && base == "env" {
+            i += 1;
+            continue;
+        }
+        if tok == "-u" || tok == "--unset" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.contains('=') {
+            i += 1;
+            continue;
+        }
+        return base.to_string();
+    }
+    argv.first()
+        .and_then(|s| std::path::Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
     let mut map = HashMap::new();
-    let Ok(out) = crate::tmux::tmux_command()
+    if let Ok(out) = crate::tmux::tmux_command()
         .args([
             "list-panes",
             "-a",
@@ -1483,47 +1529,72 @@ pub async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
         ])
         .output()
         .await
-    else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut parts = line.split('\t');
-        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        // Keep the primary (first) pane per session so extra background panes never mask it.
-        if map.contains_key(name) {
-            continue;
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split('\t');
+                let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // Keep the primary (first) pane per session so extra background panes never mask it.
+                if map.contains_key(name) {
+                    continue;
+                }
+                let attached = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let activity_secs = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let pane_dead = parts.next().map(str::trim) == Some("1");
+                let pane_pid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let current_command = parts.next().map(str::trim).unwrap_or("").to_string();
+                map.insert(
+                    name.to_string(),
+                    LivePaneSnapshot {
+                        attached,
+                        activity_secs,
+                        pane_dead,
+                        pane_pid,
+                        current_command,
+                        is_unauth_shell: false,
+                    },
+                );
+            }
         }
-        let attached = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let activity_secs = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let pane_dead = parts.next().map(str::trim) == Some("1");
-        let pane_pid = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let current_command = parts.next().map(str::trim).unwrap_or("").to_string();
-        map.insert(
-            name.to_string(),
-            LivePaneSnapshot {
-                attached,
-                activity_secs,
-                pane_dead,
-                pane_pid,
-                current_command,
-                is_unauth_shell: false,
-            },
-        );
     }
+
+    // Merge live sessions hosted in `metrodeck-pty` (taking precedence over any legacy tmux
+    // session of the same name during cutover).
+    if crate::pty_backend::is_pty_enabled_or_running() {
+        if let Ok(pty_sessions) = crate::pty_backend::PtyPool::global().list_sessions().await {
+            for s in pty_sessions {
+                let activity_secs = s
+                    .last_output_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.timestamp().max(0) as u64)
+                    .unwrap_or_else(now_secs);
+                map.insert(
+                    s.id.clone(),
+                    LivePaneSnapshot {
+                        attached: s.attached_clients as u32,
+                        activity_secs,
+                        pane_dead: !s.alive,
+                        pane_pid: s.pid.unwrap_or(0),
+                        current_command: pty_argv_effective_command(&s.argv),
+                        is_unauth_shell: false,
+                    },
+                );
+            }
+        }
+    }
+
     map
 }
 
@@ -1788,6 +1859,33 @@ pub fn spawn_tmux_recovery_supervisor(state: AppState) {
 /// - an **attached** pane is left alone (someone is looking at it) and only warned about;
 /// - an unattached pane is reaped only when `AcpManager` really does own a live session for the
 ///   same agent, which makes it a provable duplicate rather than the only thing still running.
+fn stray_tmux_warn_state() -> &'static std::sync::Mutex<HashMap<(String, String), &'static str>> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), &'static str>>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn should_log_stray_tmux_warn(agent_id: &str, sess_name: &str, reason: &'static str) -> bool {
+    let mut guard = stray_tmux_warn_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (agent_id.to_string(), sess_name.to_string());
+    if guard.get(&key).copied() == Some(reason) {
+        return false;
+    }
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, reason);
+    true
+}
+
+fn clear_stray_tmux_warn(agent_id: &str, sess_name: &str) {
+    if let Ok(mut guard) = stray_tmux_warn_state().lock() {
+        guard.remove(&(agent_id.to_string(), sess_name.to_string()));
+    }
+}
+
 async fn reap_stray_tmux_pane_for_acp_session(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -1795,38 +1893,47 @@ async fn reap_stray_tmux_pane_for_acp_session(
 ) {
     let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     let Some(pane) = live_map.get(&sess_name) else {
+        clear_stray_tmux_warn(&spec.entity_id, &sess_name);
         return;
     };
 
     if pane.attached > 0 {
-        tracing::warn!(
-            agent_id = %spec.entity_id,
-            tmux_session = %sess_name,
-            "ACP session has an attached tmux pane running a second CLI on the same conversation; \
-             leaving it alone because it is attached"
-        );
+        if should_log_stray_tmux_warn(&spec.entity_id, &sess_name, "attached") {
+            tracing::warn!(
+                agent_id = %spec.entity_id,
+                tmux_session = %sess_name,
+                "ACP session has an attached tmux pane running a second CLI on the same conversation; \
+                 leaving it alone because it is attached"
+            );
+        }
         return;
     }
 
-    if state.acp.live_snapshot(&spec.entity_id).await.is_none() {
-        tracing::warn!(
-            agent_id = %spec.entity_id,
-            tmux_session = %sess_name,
-            "ACP session has a stray tmux pane but no live ACP child; leaving it rather than \
-             killing the only process that may still be running"
-        );
+    if !state.acp.has_live_handle(&spec.entity_id).await {
+        if should_log_stray_tmux_warn(&spec.entity_id, &sess_name, "no_live_child") {
+            tracing::warn!(
+                agent_id = %spec.entity_id,
+                tmux_session = %sess_name,
+                "ACP session has a stray tmux pane but no live ACP child; leaving it rather than \
+                 killing the only process that may still be running"
+            );
+        }
         return;
     }
+
+    clear_stray_tmux_warn(&spec.entity_id, &sess_name);
 
     tracing::warn!(
         agent_id = %spec.entity_id,
         tmux_session = %sess_name,
         "reaping stray tmux pane duplicating a live ACP session on the same conversation id"
     );
-    let _ = crate::tmux::tmux_command()
-        .args(["kill-session", "-t", &format!("={sess_name}")])
-        .output()
-        .await;
+    let _ = crate::tmux::kill_session_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await;
     let _ = state.store.append_event(
         "agent.stray_tmux_pane_reaped",
         Some(spec.entity_id.clone()),
@@ -1839,11 +1946,48 @@ async fn reap_stray_tmux_pane_for_acp_session(
     );
 }
 
+fn last_idle_reconcile_activity_map() -> &'static Mutex<HashMap<String, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a healthy `Idle` tmux session can skip `capture-pane` / JSONL harvest & reconcile on
+/// this supervisor tick because its tmux pane activity timestamp has not changed since the last
+/// pass and its `conversation_id` is already persisted.
+fn should_skip_unchanged_idle_tmux_work(
+    spec: &AgentSessionSpec,
+    manifest_entry: Option<&RecoveryEntry>,
+    live: Option<&LivePaneSnapshot>,
+    prev_activity_secs: Option<u64>,
+) -> bool {
+    if spec.status != EntityStatus::Idle {
+        return false;
+    }
+    let Some(pane) = live else {
+        return false;
+    };
+    if pane.activity_secs == 0 || prev_activity_secs != Some(pane.activity_secs) {
+        return false;
+    }
+    let has_conv = spec
+        .conversation_id
+        .as_deref()
+        .or_else(|| manifest_entry.and_then(|e| e.conversation_id.as_deref()))
+        .is_some_and(|c| !c.trim().is_empty());
+    has_conv
+}
+
 pub async fn run_supervisor_pass(state: &AppState) {
-    let live_map = list_live_tmux_sessions().await;
     let Ok(sessions) = state.store.list_agent_sessions() else {
         return;
     };
+    if sessions.is_empty() {
+        if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+            guard.clear();
+        }
+        return;
+    }
+    let live_map = list_live_tmux_sessions().await;
 
     let manifest = {
         let state_bg = state.clone();
@@ -1856,6 +2000,8 @@ pub async fn run_supervisor_pass(state: &AppState) {
     let policy = CrashRecoveryPolicy::default();
     let now = now_secs();
     let mut pending_patches: Vec<SupervisorManifestPatch> = Vec::new();
+    let live_entity_ids: HashSet<String> =
+        sessions.iter().map(|s| s.entity_id.clone()).collect();
 
     for mut spec in sessions {
         // ACP-transport sessions run over direct structured stdio (never tmux); never spawn or
@@ -1880,12 +2026,29 @@ pub async fn run_supervisor_pass(state: &AppState) {
             if !snap.pane_dead && is_bare_shell_command(&snap.current_command) {
                 snap.is_unauth_shell = tmux_session_is_unauth_shell(&sess_name).await;
                 if !snap.is_unauth_shell {
-                    has_descendant = has_live_agent_descendant(snap.pane_pid, &spec.runtime);
+                    let pane_pid = snap.pane_pid;
+                    let runtime = spec.runtime.clone();
+                    has_descendant = tokio::task::spawn_blocking(move || {
+                        has_live_agent_descendant(pane_pid, &runtime)
+                    })
+                    .await
+                    .unwrap_or(false);
                 }
             }
         }
 
         let health = classify_pane_health(&spec.runtime, live_snap.as_ref(), has_descendant);
+        let prev_idle_activity = last_idle_reconcile_activity_map()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&spec.entity_id).copied());
+        let skip_unchanged_idle = health == PaneHealth::Healthy
+            && should_skip_unchanged_idle_tmux_work(
+                &spec,
+                manifest_entry,
+                live_snap.as_ref(),
+                prev_idle_activity,
+            );
 
         if health == PaneHealth::Healthy {
             // Reset crash streak after sustained healthy runtime; heal Degraded back to Idle.
@@ -1905,10 +2068,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     json!({ "status": EntityStatus::Idle, "reason": "crash_streak_cleared" }),
                 );
             }
-            // Always harvest latest conversation ID & mode while tmux is healthy, batching the
-            // manifest flush to a single atomic write at the end of the supervisor pass.
-            if let Some(patch) = harvest_live_session_patch(state, &spec, &sess_name).await {
-                pending_patches.push(patch);
+            // Harvest latest conversation ID & mode whenever the pane is non-idle, missing a
+            // persisted conversation ID, or has observed new tmux activity since the last pass.
+            if !skip_unchanged_idle {
+                if let Some(patch) = harvest_live_session_patch(state, &spec, &sess_name).await {
+                    pending_patches.push(patch);
+                }
             }
         } else {
             // Inspect whether this crashed / missing / exited-to-shell session should auto-recover.
@@ -1957,10 +2122,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     );
                     if kill_existing_pane {
                         invalidate_tmux_conv_env_cache(&sess_name);
-                        let _ = crate::tmux::tmux_command()
-                            .args(["kill-session", "-t", &format!("={sess_name}")])
-                            .output()
-                            .await;
+                        let _ = crate::tmux::kill_session_for(
+                            &sess_name,
+                            spec.execution_target,
+                            spec.execution_distro.as_deref(),
+                        )
+                        .await;
                     }
                     match crate::tmux::ensure_tmux_session_detailed(state, &spec.entity_id).await {
                         Ok(res) => {
@@ -2059,12 +2226,26 @@ pub async fn run_supervisor_pass(state: &AppState) {
             }
         }
 
-        // Reconcile live healthy tmux sessions (including `Idle` sessions that woke up reactively
-        // or survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
+        // Reconcile live healthy tmux sessions (skipping unchanged idle panes that already have a
+        // durable conversation ID) and self-heal stale `Working` / `WaitingOnSubagents` /
         // `NeedsInput` sessions even if their tmux session already exited/became dormant.
-        if health == PaneHealth::Healthy || spec.status.heals_when_stale()
+        if (health == PaneHealth::Healthy && !skip_unchanged_idle)
+            || spec.status.heals_when_stale()
         {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
+        }
+
+        if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+            if health == PaneHealth::Healthy
+                && spec.status == EntityStatus::Idle
+                && live_snap.as_ref().is_some_and(|p| p.activity_secs > 0)
+            {
+                if let Some(ref p) = live_snap {
+                    guard.insert(spec.entity_id.clone(), p.activity_secs);
+                }
+            } else {
+                guard.remove(&spec.entity_id);
+            }
         }
 
         let Some(live) = live_snap.filter(|_| health == PaneHealth::Healthy) else {
@@ -2086,12 +2267,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
             let spec_updated = spec.updated_at.timestamp().max(0) as u64;
             let last_seen = live.activity_secs.max(spec_updated);
             if last_seen > 0 && now.saturating_sub(last_seen) >= reap_secs {
-                let kill_ok = crate::tmux::tmux_command()
-                    .args(["kill-session", "-t", &format!("={sess_name}")])
-                    .output()
-                    .await
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let kill_ok = crate::tmux::kill_session_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await;
                 if kill_ok {
                     invalidate_tmux_conv_env_cache(&sess_name);
                     tracing::info!(
@@ -2117,6 +2298,10 @@ pub async fn run_supervisor_pass(state: &AppState) {
                 }
             }
         }
+    }
+
+    if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+        guard.retain(|id, _| live_entity_ids.contains(id));
     }
 
     flush_supervisor_manifest_patches(state, pending_patches).await;
@@ -2270,42 +2455,282 @@ pub struct RecoverOneBody {
     pub force: bool,
 }
 
-/// `POST /api/v1/agents/{id}/tmux/recover` — rebuild a dead/dormant (or force-restarted) tmux
-/// session with its full conversation transcript and saved permission/agent mode.
+fn clear_recovered_error_status(
+    state: &AppState,
+    agent_id: &str,
+    project_id: Option<String>,
+    prev_status: EntityStatus,
+    reason: &str,
+    transport: &str,
+) {
+    if matches!(prev_status, EntityStatus::Degraded | EntityStatus::Error) {
+        let _ = state
+            .store
+            .update_agent_session_status(agent_id, EntityStatus::Idle);
+        let _ = state
+            .store
+            .update_entity_status(agent_id, EntityStatus::Idle);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.to_string()),
+            project_id,
+            json!({
+                "agent_id": agent_id,
+                "status": EntityStatus::Idle,
+                "reason": reason,
+                "transport": transport,
+            }),
+        );
+    }
+}
+
+/// `POST /api/v1/agents/{id}/tmux/recover` — rebuild a dead/dormant (or force-restarted) agent
+/// session with its full conversation transcript and saved permission/agent mode, resetting any
+/// tripped crash-loop circuit breaker or `Degraded`/`Error` status.
 pub async fn api_tmux_recover_one(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<RecoverOneBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({ "force": force });
+        // ACP crash recovery may initialize + fail over from a stale session/load to session/new
+        // on the remote host (up to ~45s), so use a 55s peer proxy timeout instead of 15s.
+        let val = crate::peer_federation::proxy_peer_post_with_timeout(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/tmux/recover"),
+            Some(&payload),
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .map_err(|e| {
+            if e.to_ascii_lowercase().contains("not found: agent session") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "ended": true, "error": format!("session ended: {e}") })),
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            }
+        })?;
+        crate::peer_federation::update_cached_federated_agent_status(&id, EntityStatus::Idle);
+        return Ok(Json(val));
+    }
+
     let spec = state
         .store
         .get_agent_session(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
     // Explicit manual recovery resets any tripped crash-loop circuit breaker.
     reset_crash_tracker(&id);
+
+    // Native ACP sessions run over direct structured stdio (never tmux): recover by tearing down
+    // any dead/errored ACP child handle (preserving retained transcript) and resuming in a fresh child.
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        crate::engine::cancel_watcher(&id);
+        crate::engine::clear_acp_inflight_checkpoint(&state, &id);
+        if force {
+            state.acp.recycle_session_preserving_transcript(&id).await;
+        }
+        match state.acp.ensure_session(&state, &id).await {
+            Ok(_) => {
+                clear_recovered_error_status(
+                    &state,
+                    &id,
+                    spec.project_id.clone(),
+                    spec.status,
+                    "manual_recovery",
+                    "acp",
+                );
+                state.acp.set_live_status(&id, EntityStatus::Idle).await;
+                let fresh_cid = state
+                    .acp
+                    .live_snapshot(&id)
+                    .await
+                    .and_then(|s| s.session_id)
+                    .or_else(|| {
+                        state
+                            .store
+                            .get_agent_session(&id)
+                            .ok()
+                            .and_then(|s| s.conversation_id)
+                    })
+                    .or(spec.conversation_id.clone());
+                let recovered = fresh_cid.is_some();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "transport": "acp",
+                    "created": true,
+                    "recovered": recovered,
+                    "conversation_id": fresh_cid,
+                    "resume_source": if recovered { "acp_resume" } else { "acp_fresh" },
+                })));
+            }
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                ));
+            }
+        }
+    }
+
+    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
 
     if force {
         // Harvest latest conversation_id & mode BEFORE killing so rebuild preserves everything.
         harvest_live_session(&state, &spec, &sess_name).await;
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &format!("={sess_name}")])
-            .output()
-            .await;
+        crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+        let _ = crate::tmux::kill_session_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await;
     }
+
+    match crate::tmux::ensure_tmux_session_detailed(&state, &id).await {
+        Ok(res) => {
+            clear_recovered_error_status(
+                &state,
+                &id,
+                spec.project_id.clone(),
+                spec.status,
+                "manual_recovery",
+                "tmux",
+            );
+            let now = now_secs();
+            update_manifest(&state, |m| {
+                if let Some(e) = m.entries.iter_mut().find(|e| e.agent_id == id) {
+                    e.last_recovered_at = Some(now);
+                    e.reaped_at = None;
+                }
+            });
+            Ok(Json(json!({
+                "ok": true,
+                "agent_id": id,
+                "transport": "tmux",
+                "tmux_session": res.session_name,
+                "created": res.created,
+                "recovered": res.recovered,
+                "conversation_id": res.conversation_id,
+                "resume_source": res.resume_source,
+                "mode": res.mode,
+                "attach_command": res.attach_command,
+            })))
+        }
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+/// `POST /api/v1/agents/{id}/mcp/reconnect` — 1-click MCP reconnect for a session.
+/// Re-seeds the session's MCP config with the current `metrodeck-daemon` binary + fresh signed
+/// token and safely recycles an idle ACP or tmux session (preserving conversation & transcript)
+/// so the CLI picks up the latest MetroDeck MCP tools without manual `/mcp` menus.
+pub async fn api_reconnect_agent_mcp(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let val = crate::peer_federation::proxy_peer_post_with_timeout(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/mcp/reconnect"),
+            Some(&json!({})),
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .map_err(|e| {
+            if e.to_ascii_lowercase().contains("409") || e.to_ascii_lowercase().contains("currently") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            }
+        })?;
+        return Ok(Json(val));
+    }
+
+    let spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_active_turn(&id).await || state.acp.has_pending_permission(&id).await {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "Session is currently mid-turn or waiting on a permission prompt — wait for it to finish or interrupt first before reconnecting MCP."
+                })),
+            ));
+        }
+        crate::mcp_integrations::reseed_agent_mcp_config(&state, &spec);
+        reset_crash_tracker(&id);
+        state.acp.recycle_session_preserving_transcript(&id).await;
+        match state.acp.ensure_session(&state, &id).await {
+            Ok(_) => {
+                state.acp.set_live_status(&id, EntityStatus::Idle).await;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "transport": "acp",
+                    "reconnected": true,
+                })));
+            }
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                ));
+            }
+        }
+    }
+
+    if spec.status == EntityStatus::Working {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "Session is currently working — wait for it to go idle or interrupt first before reconnecting MCP."
+            })),
+        ));
+    }
+
+    crate::mcp_integrations::reseed_agent_mcp_config(&state, &spec);
+    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+    harvest_live_session(&state, &spec, &sess_name).await;
+    crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+    let _ = crate::tmux::kill_session_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await;
 
     match crate::tmux::ensure_tmux_session_detailed(&state, &id).await {
         Ok(res) => Ok(Json(json!({
             "ok": true,
             "agent_id": id,
-            "tmux_session": res.session_name,
-            "created": res.created,
-            "recovered": res.recovered,
+            "transport": "tmux",
+            "reconnected": true,
             "conversation_id": res.conversation_id,
             "resume_source": res.resume_source,
-            "mode": res.mode,
-            "attach_command": format!("tmux attach -t {}", res.session_name),
         }))),
         Err(e) => Err((
             StatusCode::BAD_REQUEST,
@@ -2338,6 +2763,9 @@ pub async fn api_tmux_recover_all(
     let mut errors = Vec::new();
 
     for spec in sessions {
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            continue;
+        }
         if let Some(ref pid) = project_filter {
             if spec.project_id.as_deref() != Some(pid.as_str()) {
                 continue;
@@ -2361,20 +2789,33 @@ pub async fn api_tmux_recover_all(
         }
         reset_crash_tracker(&spec.entity_id);
         if matches!(health, PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell) {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &format!("={sess_name}")])
-                .output()
-                .await;
+            crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+            let _ = crate::tmux::kill_session_for(
+                &sess_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await;
         }
         match crate::tmux::ensure_tmux_session_detailed(&state, &spec.entity_id).await {
-            Ok(res) => recovered.push(json!({
-                "agent_id": spec.entity_id,
-                "tmux_session": res.session_name,
-                "recovered": res.recovered,
-                "conversation_id": res.conversation_id,
-                "resume_source": res.resume_source,
-                "mode": res.mode,
-            })),
+            Ok(res) => {
+                clear_recovered_error_status(
+                    &state,
+                    &spec.entity_id,
+                    spec.project_id.clone(),
+                    spec.status,
+                    "manual_recover_all",
+                    "tmux",
+                );
+                recovered.push(json!({
+                    "agent_id": spec.entity_id,
+                    "tmux_session": res.session_name,
+                    "recovered": res.recovered,
+                    "conversation_id": res.conversation_id,
+                    "resume_source": res.resume_source,
+                    "mode": res.mode,
+                }));
+            }
             Err(err) => errors.push(json!({
                 "agent_id": spec.entity_id,
                 "error": err,
@@ -3181,6 +3622,281 @@ mod tests {
             }
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_tmux_recover_one_proxies_federated_agent_to_peer() {
+        use axum::{routing::post, Router};
+
+        let tmp = std::env::temp_dir().join(format!("ae-rec-fed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("hub.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let peer_app = Router::new().route(
+            "/api/v1/agents/{id}/tmux/recover",
+            post(
+                |AxumPath(id): AxumPath<String>, body: Option<Json<RecoverOneBody>>| async move {
+                    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+                    Json(json!({
+                        "ok": true,
+                        "agent_id": id,
+                        "proxied": true,
+                        "force": force,
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_app).await;
+        });
+
+        let remote_id = format!("agt-remote-recover-{}", uuid::Uuid::new_v4());
+        let peer = crate::peer_federation::PeerDaemon {
+            infra_id: "infra-peer-recover".into(),
+            infra_name: "Peer Recover".into(),
+            base_url: format!("http://{addr}"),
+            hosts: vec!["127.0.0.1".into()],
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        crate::peer_federation::record_remote_session_route(&remote_id, &peer);
+
+        let res = api_tmux_recover_one(
+            State(state),
+            AxumPath(remote_id.clone()),
+            Some(Json(RecoverOneBody { force: true })),
+        )
+        .await
+        .expect("federated session recovery must proxy to owning peer instead of 404");
+
+        assert_eq!(res.0["ok"], json!(true));
+        assert_eq!(res.0["proxied"], json!(true));
+        assert_eq!(res.0["force"], json!(true));
+        assert_eq!(res.0["agent_id"], json!(remote_id));
+
+        crate::peer_federation::forget_remote_session_route(&remote_id);
+        peer_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_tmux_recover_one_recovers_acp_session_and_clears_error_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("ae-rec-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("acp.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let mock_bin = tmp.join("mock_acp_recover.py");
+        std::fs::write(
+            &mock_bin,
+            r#"#!/usr/bin/env python3
+import sys, json
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": msg["params"]["sessionId"]}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fresh-acp-cid"}}), flush=True)
+    elif m == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = format!("agt-acp-recover-{}", uuid::Uuid::new_v4());
+        let mut spec = dummy_spec(&agent_id, AgentRuntime::Agy, EntityStatus::Error);
+        spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        spec.conversation_id = Some("existing-acp-cid".into());
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        state
+            .store
+            .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: spec.name.clone(),
+                status: EntityStatus::Error,
+                parent_id: None,
+                labels: BTreeMap::new(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let res = api_tmux_recover_one(
+            State(state.clone()),
+            AxumPath(agent_id.clone()),
+            Some(Json(RecoverOneBody { force: true })),
+        )
+        .await
+        .expect("ACP recovery must succeed without spawning tmux");
+
+        assert_eq!(res.0["ok"], json!(true));
+        assert_eq!(res.0["transport"], json!("acp"));
+        assert_eq!(res.0["recovered"], json!(true));
+        assert_eq!(res.0["conversation_id"], json!("existing-acp-cid"));
+
+        let healed = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(
+            healed.status,
+            EntityStatus::Idle,
+            "manual recovery must reset Error/Degraded status back to Idle in SQLite"
+        );
+        let healed_entity = state.store.get_entity(&agent_id).unwrap();
+        assert_eq!(healed_entity.status, EntityStatus::Idle);
+        let snap = state
+            .acp
+            .live_snapshot(&agent_id)
+            .await
+            .expect("recovered ACP child should be live");
+        assert_eq!(snap.status, Some(EntityStatus::Idle));
+
+        state.acp.close_session(&agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_recovered_error_status_heals_degraded_and_error_only() {
+        let tmp = std::env::temp_dir().join(format!("ae-rec-heal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("heal.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let spec = dummy_spec("agt-degraded", AgentRuntime::Claude, EntityStatus::Degraded);
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        state
+            .store
+            .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(spec.entity_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: spec.name.clone(),
+                status: EntityStatus::Degraded,
+                parent_id: None,
+                labels: BTreeMap::new(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        clear_recovered_error_status(
+            &state,
+            &spec.entity_id,
+            spec.project_id.clone(),
+            EntityStatus::Degraded,
+            "manual_recovery",
+            "tmux",
+        );
+
+        assert_eq!(
+            state.store.get_agent_session(&spec.entity_id).unwrap().status,
+            EntityStatus::Idle
+        );
+        assert_eq!(
+            state.store.get_entity(&spec.entity_id).unwrap().status,
+            EntityStatus::Idle
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unchanged_idle_tmux_session_skips_redundant_capture_and_harvest() {
+        let mut spec = dummy_spec("agt-idle", AgentRuntime::Claude, EntityStatus::Idle);
+        spec.conversation_id = Some("conv-123".into());
+        let pane = LivePaneSnapshot {
+            pane_pid: 1234,
+            pane_dead: false,
+            current_command: "claude".into(),
+            attached: 0,
+            activity_secs: 1_700_000_100,
+            is_unauth_shell: false,
+        };
+
+        // First observation (no cached timestamp) must still run harvest + reconcile.
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            None
+        ));
+        // Unchanged activity_secs on an idle session with persisted conversation_id skips work.
+        assert!(should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
+        // Any new tmux pane activity immediately wakes harvest + reconcile.
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_090)
+        ));
+        // Missing conversation_id must still harvest even when idle.
+        spec.conversation_id = None;
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
+        // Working sessions never skip reconcile.
+        spec.conversation_id = Some("conv-123".into());
+        spec.status = EntityStatus::Working;
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
+    }
+
+    #[test]
+    fn recovery_rejects_path_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-recovery-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for bad in ["", ".", "..", "../secret", r"..\secret", "a/b", "cid\0x"] {
+            assert!(claude_transcript_path(&tmp, None, bad).is_none());
+            assert!(!agy_conversation_exists(&tmp, bad));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

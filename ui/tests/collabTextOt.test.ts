@@ -5,6 +5,7 @@ import {
   applyTextOps,
   assignCollaboratorColor,
   CollabDraftOtSession,
+  computePeerCursorIdlePhase,
   computeTextOp,
   transformCursorPos,
   transformCursorRange,
@@ -282,11 +283,248 @@ test('CollabDraftOtSession reconciles equal-version remote broadcast when idle a
   assert.equal(res.remoteCursorStart, 19);
 });
 
-test('assignCollaboratorColor is deterministic and returns valid tokens', () => {
+test('assignCollaboratorColor is deterministic and returns valid translucent selection tokens', () => {
   const a1 = assignCollaboratorColor('mac-mbp-123');
   const a2 = assignCollaboratorColor('mac-mbp-123');
   assert.deepEqual(a1, a2);
   assert.ok(a1.caret.startsWith('#'));
   assert.ok(a1.tagBg.startsWith('#'));
   assert.ok(a1.selectionBg.startsWith('rgba('));
+  assert.ok(a1.selectionBg.includes('0.11'));
+});
+
+test('computePeerCursorIdlePhase transitions active -> fading -> hidden as peer idles', () => {
+  assert.equal(computePeerCursorIdlePhase(10_000, 10_000), 'active');
+  assert.equal(computePeerCursorIdlePhase(10_000, 15_999), 'active');
+  assert.equal(computePeerCursorIdlePhase(10_000, 16_000), 'fading');
+  assert.equal(computePeerCursorIdlePhase(10_000, 21_999), 'fading');
+  assert.equal(computePeerCursorIdlePhase(10_000, 22_000), 'hidden');
+  assert.equal(computePeerCursorIdlePhase(10_000, 90_000), 'hidden');
+  // Future/clock-skewed timestamp stays active
+  assert.equal(computePeerCursorIdlePhase(20_000, 19_000), 'active');
+});
+
+test('CollabDraftOtSession resyncs downward when hub room resets so Mac -> Windows never drops text', () => {
+  const macActor = makeActor('mac-mbp', 'MacBook Pro');
+  const win = new CollabDraftOtSession('win-pc', '');
+
+  // Windows previously reached serverVersion=12 before the room was evicted or hub restarted.
+  win.hydrateFromSnapshot({ text: 'old draft', version: 12 });
+  assert.equal(win.serverVersion, 12);
+
+  // Mac starts fresh on the recreated hub room (v1, v2) and broadcasts to Windows.
+  const b1 = win.handleRemoteBroadcast({
+    text: 'Hello',
+    version: 1,
+    ops: [{ base_version: 0, index: 0, delete_count: 0, insert: 'Hello' }],
+    cursor_start: 5,
+    cursor_end: 5,
+    updated_by: macActor,
+  });
+  assert.equal(b1.changed, true);
+  assert.equal(b1.nextLocalText, 'Hello');
+  assert.equal(win.serverVersion, 1);
+  assert.equal(b1.remoteCursorStart, 5);
+
+  const b2 = win.handleRemoteBroadcast({
+    text: 'Hello from Mac',
+    version: 2,
+    ops: [{ base_version: 1, index: 5, delete_count: 0, insert: ' from Mac' }],
+    cursor_start: 14,
+    cursor_end: 14,
+    updated_by: macActor,
+  });
+  assert.equal(b2.changed, true);
+  assert.equal(b2.nextLocalText, 'Hello from Mac');
+  assert.equal(win.serverVersion, 2);
+});
+
+test('CollabDraftOtSession handleAck and hydrateFromSnapshot adopt authoritative lower server version', () => {
+  const win = new CollabDraftOtSession('win-pc', '');
+  win.hydrateFromSnapshot({ text: 'stale', version: 10 });
+  assert.equal(win.serverVersion, 10);
+
+  // Authoritative RoomSnapshot at v2 heals version downward
+  const snap = win.hydrateFromSnapshot({ text: 'fresh', version: 2 });
+  assert.equal(snap.changed, true);
+  assert.equal(snap.nextLocalText, 'fresh');
+  assert.equal(win.serverVersion, 2);
+
+  // Even if client somehow drifted to v9, an authoritative DraftAck at v3 resets to v3
+  win.serverVersion = 9;
+  const edit = win.applyLocalEdit('fresh!', 1000);
+  assert.ok(edit.opToSend);
+  win.handleAck(
+    {
+      version: 3,
+      client_op_id: edit.opToSend.client_op_id,
+      text: 'fresh!',
+      ops: [{ base_version: 2, index: 5, delete_count: 0, insert: '!' }],
+    },
+    1020
+  );
+  assert.equal(win.serverVersion, 3);
+});
+
+test('CollabDraftOtSession does not retransmit or double words when RTT exceeds 350ms on modern ack hub', () => {
+  const desktop = new CollabDraftOtSession('win-pc', '');
+  let serverText = '';
+  let serverVersion = 0;
+
+  // First op establishes that the hub emits authoritative DraftAcks.
+  const e1 = desktop.applyLocalEdit('N', 1000);
+  assert.ok(e1.opToSend);
+  serverText = applyTextOp(serverText, e1.opToSend);
+  serverVersion += 1;
+  desktop.handleAck(
+    {
+      version: serverVersion,
+      client_op_id: e1.opToSend.client_op_id,
+      text: serverText,
+      ops: [e1.opToSend],
+    },
+    1020
+  );
+
+  // User types a full sentence rapidly while an ack takes 700ms (> LEGACY_ACK_TIMEOUT_MS).
+  const sentence = 'Now my collab words are doubling (just like that) fix it';
+  let cur = 'N';
+  let t = 1100;
+  let wireOp: CollabTextOp | null = null;
+  for (let i = 1; i < sentence.length; i += 1) {
+    cur += sentence[i];
+    t += 45;
+    const res = desktop.applyLocalEdit(cur, t);
+    if (res.opToSend) {
+      // Must NEVER have two ops simultaneously in flight on a modern ack hub!
+      assert.equal(wireOp, null);
+      wireOp = res.opToSend;
+    }
+    // Even if flushUnackedTimeout runs after 500ms while wireOp is in flight, it must NOT
+    // retransmit with a new client_op_id or bump serverVersion (which caused character doubling!).
+    assert.equal(desktop.flushUnackedTimeout(t + 500), null);
+
+    // Deliver delayed ack every ~10 keystrokes (> 450ms after send)
+    if (wireOp && (i % 10 === 0 || i === sentence.length - 1)) {
+      const opText = applyTextOp(desktop.syncedText, wireOp);
+      serverText = applyTextOp(serverText, wireOp);
+      assert.equal(serverText, opText);
+      serverVersion += 1;
+      const ackRes = desktop.handleAck(
+        {
+          version: serverVersion,
+          client_op_id: wireOp.client_op_id,
+          text: serverText,
+          ops: [wireOp],
+        },
+        t
+      );
+      // Solo rapid typing must NEVER rewrite/clobber the local composer text!
+      assert.equal(ackRes.reconciledText, null);
+      wireOp = ackRes.nextOpToSend;
+    }
+  }
+
+  // Drain any remaining batched pending op
+  while (wireOp) {
+    serverText = applyTextOp(serverText, wireOp);
+    serverVersion += 1;
+    const ackRes = desktop.handleAck(
+      {
+        version: serverVersion,
+        client_op_id: wireOp.client_op_id,
+        text: serverText,
+        ops: [wireOp],
+      },
+      t + 50
+    );
+    assert.equal(ackRes.reconciledText, null);
+    wireOp = ackRes.nextOpToSend;
+  }
+
+  assert.equal(desktop.localText, sentence);
+  assert.equal(serverText, sentence);
+});
+
+test('CollabDraftOtSession does not fire premature 350ms fallback before very first ack or lose cached local draft', () => {
+  // 1. Pre-first-ack slow RTT (>350ms): applyLocalEdit must NOT fabricate serverVersion+=1 or send a 2nd op!
+  const fresh = new CollabDraftOtSession('win-pc', '');
+  const op1 = fresh.applyLocalEdit('H', 1000).opToSend;
+  assert.ok(op1);
+  // 500ms later, still waiting on the very first ack — typing more must buffer in pendingOps!
+  const op2 = fresh.applyLocalEdit('He', 1500).opToSend;
+  assert.equal(op2, null);
+  const op3 = fresh.applyLocalEdit('Hel', 1550).opToSend;
+  assert.equal(op3, null);
+  assert.equal(fresh.serverVersion, 0);
+
+  // When the first ack finally lands, pendingOps flush cleanly with zero text clobbering
+  const ackRes = fresh.handleAck(
+    { version: 1, client_op_id: op1.client_op_id, text: 'H', ops: [op1] },
+    1600
+  );
+  assert.equal(ackRes.reconciledText, null);
+  assert.ok(ackRes.nextOpToSend);
+  assert.equal(applyTextOp('H', ackRes.nextOpToSend), 'Hel');
+
+  // 2. LocalStorage cached draft loaded via syncLocalOnly on an empty hub room (v0):
+  // typing before RoomSnapshot arrives must publish the full text (syncedText stays '').
+  const cached = new CollabDraftOtSession('win-pc', '');
+  cached.syncLocalOnly('cached draft');
+  const firstEdit = cached.applyLocalEdit('cached draft!', 2000).opToSend;
+  assert.ok(firstEdit);
+  assert.equal(applyTextOp('', firstEdit), 'cached draft!');
+});
+
+test('UI-R7-M2: transformOpLists clamps negative indices and caps adversarial op-list blowup without freezing', () => {
+  // Negative indices and delete counts are clamped defensively
+  const negRes = transformOpLists(
+    [{ base_version: 1, index: -50, delete_count: -10, insert: 'A' }],
+    [{ base_version: 1, index: -5, delete_count: 2, insert: 'B' }],
+    true,
+    2
+  );
+  assert.equal(negRes.overflow, false);
+  assert.ok(negRes.aPrime.every((op) => op.index >= 0 && op.delete_count >= 0));
+  assert.ok(negRes.bPrime.every((op) => op.index >= 0 && op.delete_count >= 0));
+
+  // Adversarial O(K^2) op list triggers bounded overflow quickly (<100ms) instead of freezing renderer
+  const manyAs: CollabTextOp[] = Array.from({ length: 200 }, (_, i) => ({
+    base_version: 1,
+    index: i,
+    delete_count: 10,
+    insert: 'x',
+  }));
+  const manyBs: CollabTextOp[] = Array.from({ length: 200 }, (_, i) => ({
+    base_version: 1,
+    index: i + 1,
+    delete_count: 0,
+    insert: 'y',
+  }));
+  const t0 = Date.now();
+  const capped = transformOpLists(manyAs, manyBs, true, 2);
+  const elapsed = Date.now() - t0;
+  assert.equal(capped.overflow, true);
+  assert.ok(elapsed < 250, `bounded OT must bail out rapidly, took ${elapsed}ms`);
+
+  // CollabDraftOtSession falls back cleanly to snapshot convergence on oversized op broadcast
+  const sess = new CollabDraftOtSession('mac-1', 'hello');
+  sess.hydrateFromSnapshot({ text: 'hello', version: 1 });
+  sess.applyLocalEdit('hello world', 1000);
+  const hugeOps: CollabTextOp[] = Array.from({ length: 400 }, (_, i) => ({
+    base_version: 1,
+    index: i % 5,
+    delete_count: 0,
+    insert: 'z',
+  }));
+  const merged = sess.handleRemoteBroadcast({
+    text: 'authoritative snapshot text',
+    version: 2,
+    ops: hugeOps,
+    cursor_start: 5,
+    cursor_end: 5,
+    updated_by: makeActor('win-1', 'Windows PC'),
+  });
+  assert.ok(typeof merged.nextLocalText === 'string');
+  assert.equal(sess.serverVersion, 2);
 });

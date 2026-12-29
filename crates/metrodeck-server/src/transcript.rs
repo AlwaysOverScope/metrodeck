@@ -31,14 +31,23 @@ pub struct TranscriptQuery {
     /// Load messages strictly older than this 0-based index into the full transcript.
     #[serde(default)]
     pub before_index: Option<usize>,
+    /// Optional anchor message ID when paging older history from a lazy tail-only slice
+    /// (`partial: true`, `start_index: 0`). Triggers on-demand full transcript hydration and
+    /// resolves to the canonical index of this message in the full transcript.
+    #[serde(default)]
+    pub before_id: Option<String>,
 }
 
 const MAX_CACHED_TRANSCRIPTS: usize = 24;
+const MAX_CACHED_TAIL_TRANSCRIPTS: usize = 32;
 const HEAD_FINGERPRINT_LEN: usize = 64;
 /// Uncached Claude/AGY JSONL files larger than this use an instant tail-first read on initial
-/// `limit`-only opens while hydrating the full file into `parsed_transcript_cache()` in the background.
-const TAIL_COLD_LOAD_MIN_BYTES: u64 = 2 * 1024 * 1024;
+/// `limit`-only opens (cached in `parsed_tail_cache()`). Full-file parsing is deferred lazily
+/// until the user pages older history (`before_index` / `before_id`) or requests the full log.
+const TAIL_COLD_LOAD_MIN_BYTES: u64 = 512 * 1024;
+const TAIL_COLD_LOAD_INITIAL_WINDOW_BYTES: u64 = 512 * 1024;
 const TAIL_COLD_LOAD_WINDOW_BYTES: u64 = 1_536 * 1024;
+const TAIL_COLD_LOAD_EXPANDED_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TOOL_ARG_STRING_BYTES: usize = 4_000;
 const MAX_TOOL_ARG_ARRAY_LEN: usize = 64;
 const STARTUP_PREWARM_MAX_SESSIONS: usize = 10;
@@ -72,6 +81,20 @@ struct CachedParsedTranscript {
 struct TranscriptCacheSlot {
     entry: Arc<Mutex<Option<CachedParsedTranscript>>>,
     last_touched: Instant,
+}
+
+struct CachedTailTranscript {
+    kind: TranscriptCacheKind,
+    len: u64,
+    mtime: SystemTime,
+    min_msgs: usize,
+    messages: Arc<Vec<TranscriptMessage>>,
+    last_used: Instant,
+}
+
+fn parsed_tail_cache() -> &'static Mutex<HashMap<PathBuf, CachedTailTranscript>> {
+    static TAIL_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTailTranscript>>> = OnceLock::new();
+    TAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn parsed_transcript_cache() -> &'static Mutex<HashMap<PathBuf, TranscriptCacheSlot>> {
@@ -329,6 +352,9 @@ fn parse_transcript_cached_sync(
         materialized: Arc::clone(&arc_msgs),
         last_hit: Instant::now(),
     });
+    if let Ok(mut tail_guard) = parsed_tail_cache().lock() {
+        tail_guard.remove(path);
+    }
     Ok(arc_msgs)
 }
 
@@ -389,23 +415,13 @@ pub(crate) fn cap_tool_arg_value(val: Value) -> Value {
     }
 }
 
-fn parse_tail_slice_cold_sync(
+fn parse_tail_window_sync(
     path: &Path,
+    len: u64,
+    window_bytes: u64,
     kind: &TranscriptCacheKind,
-    min_messages: usize,
 ) -> Option<Vec<TranscriptMessage>> {
-    if !matches!(
-        kind,
-        TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
-    ) {
-        return None;
-    }
-    let meta = std::fs::metadata(path).ok()?;
-    let len = meta.len();
-    if len < TAIL_COLD_LOAD_MIN_BYTES {
-        return None;
-    }
-    let seek_pos = len.saturating_sub(TAIL_COLD_LOAD_WINDOW_BYTES);
+    let seek_pos = len.saturating_sub(window_bytes);
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(seek_pos)).ok()?;
     let mut buf = Vec::with_capacity((len - seek_pos) as usize);
@@ -429,15 +445,130 @@ fn parse_tail_slice_cold_sync(
         TranscriptCacheKind::Claude => {
             let mut base = Vec::new();
             let mut live_queue = Vec::new();
-            let _ = parse_claude_jsonl_lines(&text, 0, &mut base, &mut live_queue);
+            let _ = parse_claude_jsonl_lines_impl(
+                &text,
+                0,
+                &mut base,
+                &mut live_queue,
+                seek_pos > 0,
+            );
             materialize_claude_messages(&base, &live_queue)
         }
         TranscriptCacheKind::Codex { .. } => return None,
     };
-    if msgs.len() < min_messages {
+    Some(msgs)
+}
+
+fn parse_tail_slice_cold_sync(
+    path: &Path,
+    kind: &TranscriptCacheKind,
+    min_messages: usize,
+) -> Option<Vec<TranscriptMessage>> {
+    if !matches!(
+        kind,
+        TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
+    ) {
         return None;
     }
-    Some(msgs)
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len < TAIL_COLD_LOAD_MIN_BYTES {
+        return None;
+    }
+    // 3-tier tail read window (512 KiB -> 1.5 MiB -> 4 MiB): start small for instant open and
+    // low RAM/CPU overhead, expanding only when a tool-heavy tail yields fewer than
+    // `min_messages.clamp(10, 20)` messages. Never reject a non-empty slice at 4 MiB to fall
+    // back to blocking full-file parsing on huge multi-megabyte JSONL files!
+    let expand_threshold = min_messages.clamp(10, 20);
+    let mut best = parse_tail_window_sync(path, len, TAIL_COLD_LOAD_INITIAL_WINDOW_BYTES, kind)
+        .unwrap_or_default();
+    if best.len() < expand_threshold && len > TAIL_COLD_LOAD_INITIAL_WINDOW_BYTES {
+        if let Some(mid) =
+            parse_tail_window_sync(path, len, TAIL_COLD_LOAD_WINDOW_BYTES, kind)
+        {
+            if mid.len() > best.len() {
+                best = mid;
+            }
+        }
+    }
+    if best.len() < expand_threshold && len > TAIL_COLD_LOAD_WINDOW_BYTES {
+        if let Some(expanded) =
+            parse_tail_window_sync(path, len, TAIL_COLD_LOAD_EXPANDED_WINDOW_BYTES, kind)
+        {
+            if expanded.len() > best.len() {
+                best = expanded;
+            }
+        }
+    }
+    if best.is_empty() {
+        return None;
+    }
+    Some(best)
+}
+
+fn parse_tail_slice_cached_sync(
+    path: &Path,
+    kind: &TranscriptCacheKind,
+    min_msgs: usize,
+) -> Option<Arc<Vec<TranscriptMessage>>> {
+    if !matches!(
+        kind,
+        TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
+    ) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len < TAIL_COLD_LOAD_MIN_BYTES {
+        return None;
+    }
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+
+    {
+        let mut guard = parsed_tail_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get_mut(path) {
+            if &cached.kind == kind
+                && cached.len == len
+                && cached.mtime == mtime
+                && cached.min_msgs >= min_msgs
+            {
+                cached.last_used = Instant::now();
+                return Some(Arc::clone(&cached.messages));
+            }
+        }
+    }
+
+    let msgs = parse_tail_slice_cold_sync(path, kind, min_msgs)?;
+    let arc = Arc::new(msgs);
+    {
+        let mut guard = parsed_tail_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if !guard.contains_key(path) && guard.len() >= MAX_CACHED_TAIL_TRANSCRIPTS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedTailTranscript {
+                kind: kind.clone(),
+                len,
+                mtime,
+                min_msgs,
+                messages: Arc::clone(&arc),
+                last_used: now,
+            },
+        );
+    }
+    Some(arc)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -486,7 +617,7 @@ async fn load_cached_or_tail_transcript(
     runtime: AgentRuntime,
     agent_id: String,
     tail_limit: Option<usize>,
-) -> Result<(Vec<TranscriptMessage>, bool), String> {
+) -> Result<(Arc<Vec<TranscriptMessage>>, bool), String> {
     let kind = match runtime {
         AgentRuntime::Agy => TranscriptCacheKind::Agy { agent_id },
         AgentRuntime::Claude => TranscriptCacheKind::Claude,
@@ -503,31 +634,24 @@ async fn load_cached_or_tail_transcript(
             if probe == TranscriptCacheProbe::Warm {
                 return None;
             }
-            parse_tail_slice_cold_sync(&path_tail, &kind_tail, min_msgs)
-                .map(|msgs| (msgs, probe == TranscriptCacheProbe::ColdIdle))
+            parse_tail_slice_cached_sync(&path_tail, &kind_tail, min_msgs)
         })
         .await
         .ok()
         .flatten();
 
-        if let Some((tail_msgs, should_hydrate)) = tail_hit {
-            if should_hydrate {
-                // Hydrate the full transcript into the cache in the background so the follow-up
-                // refresh / scroll-up immediately hits the warm cache with canonical indices.
-                let bg_path = path;
-                let bg_kind = kind;
-                tokio::task::spawn_blocking(move || {
-                    let _ = parse_transcript_cached_sync(&bg_path, bg_kind);
-                });
-            }
-            return Ok((tail_msgs, true));
+        if let Some(tail_arc) = tail_hit {
+            // Lazy on-demand hydration: do NOT spawn a background full-file parse on tail opens.
+            // Full parsing only happens when the user scrolls up (`before_index` / `before_id`)
+            // or requests an unpaginated transcript (`limit: None`).
+            return Ok((tail_arc, true));
         }
     }
 
     let arc = tokio::task::spawn_blocking(move || parse_transcript_cached_sync(&path, kind))
         .await
         .map_err(|e| format!("transcript parse join error: {e}"))??;
-    Ok(((*arc).clone(), false))
+    Ok((arc, false))
 }
 
 fn resolve_pinned_transcript_path(
@@ -583,7 +707,7 @@ pub fn spawn_startup_transcript_prewarmer(state: AppState) {
         for spec in sessions.into_iter().take(STARTUP_PREWARM_MAX_SESSIONS) {
             let resolved_env = state
                 .integrations
-                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
                 .ok()
                 .map(|(_, m)| m);
             let Some((_, path)) =
@@ -609,7 +733,17 @@ pub fn spawn_startup_transcript_prewarmer(state: AppState) {
         }
         let _ = tokio::task::spawn_blocking(move || {
             for (path, kind) in targets {
-                let _ = parse_transcript_cached_sync(&path, kind);
+                let is_large_tail_eligible = matches!(
+                    kind,
+                    TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
+                ) && std::fs::metadata(&path)
+                    .map(|m| m.len() >= TAIL_COLD_LOAD_MIN_BYTES)
+                    .unwrap_or(false);
+                if is_large_tail_eligible {
+                    let _ = parse_tail_slice_cached_sync(&path, &kind, 75);
+                } else {
+                    let _ = parse_transcript_cached_sync(&path, kind);
+                }
             }
         })
         .await;
@@ -626,15 +760,98 @@ pub fn spawn_startup_transcript_prewarmer(state: AppState) {
 /// Order matters: the receipts are matched against the *whole* transcript and only then is the
 /// window cut. Annotating after the cut would reintroduce the bug this fixes — an echo outside the
 /// loaded page would go unstamped, and the client would be back to guessing from text.
+fn resolve_before_index(
+    all: &[TranscriptMessage],
+    before_index: Option<usize>,
+    before_id: Option<&str>,
+    limit: Option<usize>,
+) -> Option<usize> {
+    if before_index.is_some() {
+        return before_index;
+    }
+    let anchor = before_id.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(idx) = all.iter().position(|m| m.id == anchor) {
+        Some(idx)
+    } else {
+        let lim = limit.unwrap_or(75).clamp(1, 500);
+        Some(all.len().saturating_sub(lim))
+    }
+}
+
 fn paginate_with_prompt_identity(
     state: &AppState,
     agent_id: &str,
     mut all: Vec<TranscriptMessage>,
     limit: Option<usize>,
     before_index: Option<usize>,
+    before_id: Option<&str>,
 ) -> (Vec<TranscriptMessage>, usize, usize, bool) {
     annotate_prompt_receipts(&mut all, &receipts_for_agent(&state.store, agent_id));
-    paginate_messages_recent_first(all, limit, before_index)
+    let effective_before = resolve_before_index(&all, before_index, before_id, limit);
+    paginate_messages_recent_first(all, limit, effective_before)
+}
+
+/// Slice an `Arc<Vec<TranscriptMessage>>` to the requested page + 64-message receipt context window
+/// BEFORE cloning, overlay unconsumed `agent.prompted` events (which runs `annotate_prompt_receipts`
+/// exactly ONCE), and return `(page, total_count, start_index, has_more)`.
+fn paginate_arc_with_overlay(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+    all: Arc<Vec<TranscriptMessage>>,
+    limit: Option<usize>,
+    before_index: Option<usize>,
+    before_id: Option<&str>,
+) -> (Vec<TranscriptMessage>, usize, usize, bool) {
+    let base_len = all.len();
+    let effective_before = resolve_before_index(all.as_slice(), before_index, before_id, limit);
+    match (limit, effective_before) {
+        (Some(raw_lim), None) => {
+            let lim = raw_lim.clamp(1, 500);
+            let window_start = base_len.saturating_sub(lim.saturating_add(64));
+            let mut window = all[window_start..].to_vec();
+            let prior = if window_start > 0 {
+                Some(&all[..window_start])
+            } else {
+                None
+            };
+            overlay_unconsumed_prompted_events_with_prior(state, spec, &mut window, prior);
+            let total_count = window_start + window.len();
+            let start = total_count.saturating_sub(lim);
+            let rel_start = start.saturating_sub(window_start);
+            let slice = if rel_start == 0 {
+                window
+            } else if rel_start >= window.len() {
+                Vec::new()
+            } else {
+                window.into_iter().skip(rel_start).collect()
+            };
+            (slice, total_count, start, start > 0)
+        }
+        (Some(raw_lim), Some(bi)) if bi <= base_len => {
+            let lim = raw_lim.clamp(1, 500);
+            let end = bi;
+            let start = end.saturating_sub(lim);
+            let window_start = start.saturating_sub(64);
+            let mut window = all[window_start..end].to_vec();
+            let receipts = receipts_for_agent(&state.store, &spec.entity_id);
+            annotate_prompt_receipts(&mut window, &receipts);
+            let rel_start = start.saturating_sub(window_start);
+            let slice = if rel_start == 0 {
+                window
+            } else if rel_start >= window.len() {
+                Vec::new()
+            } else {
+                window.into_iter().skip(rel_start).collect()
+            };
+            (slice, base_len, start, start > 0)
+        }
+        _ => {
+            let mut owned = (*all).clone();
+            overlay_unconsumed_prompted_events(state, spec, &mut owned);
+            let eff = resolve_before_index(&owned, before_index, before_id, limit);
+            paginate_messages_recent_first(owned, limit, eff)
+        }
+    }
 }
 
 pub fn paginate_messages_recent_first(
@@ -786,7 +1003,7 @@ pub fn record_prompt_receipt(
     prompt: &str,
     event_seq: Option<i64>,
 ) {
-    let prompt_norm = normalize_prompt_text(prompt);
+    let prompt_norm = prompt_match_key(prompt);
     if prompt_norm.is_empty() || command_id.is_empty() {
         return;
     }
@@ -871,21 +1088,41 @@ pub(crate) fn annotate_prompt_receipts(
         .collect();
     ordered.sort_by_key(|r| r.delivered_at);
 
+    // For messages lacking `created_at`, compute the nearest subsequent message's timestamp as an
+    // upper bound so a brand-new receipt from a later turn can never falsely claim an old
+    // timestamp-less user message that was already followed by an earlier assistant reply.
+    let mut next_known_ts: Vec<Option<DateTime<Utc>>> = vec![None; messages.len()];
+    let mut running_next: Option<DateTime<Utc>> = None;
+    for i in (0..messages.len()).rev() {
+        next_known_ts[i] = running_next;
+        if let Some(ts) = messages[i]
+            .created_at
+            .as_deref()
+            .and_then(parse_transcript_timestamp)
+        {
+            running_next = Some(ts);
+        }
+    }
+
     for receipt in ordered {
         let floor = receipt.delivered_at - chrono::Duration::seconds(RECEIPT_CLOCK_SLACK_SECS);
         let found = messages.iter().enumerate().position(|(i, m)| {
             if claimed.contains(&i) || m.role != "user" || m.queued {
                 return false;
             }
-            if normalize_prompt_text(&m.text) != receipt.prompt_norm {
+            if message_prompt_match_key(m) != receipt.prompt_norm {
                 return false;
             }
-            // An entry written before the command was even sent cannot be its echo. One with no
-            // timestamp at all is still a candidate: refusing it would hand the message back to
-            // the text matching this exists to replace.
+            // An entry written before the command was even sent cannot be its echo. When a
+            // message has no timestamp of its own, bound it by the nearest subsequent timestamped
+            // message if one exists; otherwise keep it claimable rather than falling back to
+            // client-side text guessing.
             match m.created_at.as_deref().and_then(parse_transcript_timestamp) {
                 Some(at) => at >= floor,
-                None => true,
+                None => match next_known_ts[i] {
+                    Some(upper_bound) => upper_bound >= floor,
+                    None => true,
+                },
             }
         });
         if let Some(idx) = found {
@@ -1014,6 +1251,7 @@ fn find_pinned_across_profiles(
     runtime: &AgentRuntime,
     pinned_cid: &str,
 ) -> Option<PathBuf> {
+    let pinned_cid = crate::net_security::validate_conversation_id(pinned_cid).ok()?;
     let creds_root = state.integrations.credentials_dir();
     let entries = std::fs::read_dir(creds_root).ok()?;
     for entry in entries.flatten() {
@@ -1065,9 +1303,10 @@ fn find_pinned_across_profiles(
 async fn tmux_env_var(spec: &metrodeck_protocol::AgentSessionSpec, key: &str) -> Option<String> {
     let sess = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     let exact = format!("={sess}");
-    let out = crate::tmux::tmux_command_for(spec.execution_target, spec.execution_distro.as_deref())
-        .args(["show-environment", "-t", &exact, key])
-        .output()
+    let mut cmd =
+        crate::tmux::tmux_command_for(spec.execution_target, spec.execution_distro.as_deref());
+    cmd.args(["show-environment", "-t", &exact, key]);
+    let out = crate::tmux::run_tmux_output_with_timeout(&mut cmd, Duration::from_millis(1500))
         .await
         .ok()?;
     if !out.status.success() {
@@ -1094,15 +1333,22 @@ pub async fn api_agent_transcript(
             if let Some(bi) = query.before_index {
                 qs_parts.push(format!("before_index={bi}"));
             }
+            if let Some(ref bid) = query.before_id {
+                let trimmed = bid.trim();
+                if !trimmed.is_empty() {
+                    qs_parts.push(format!("before_id={}", url_encode_query_component(trimmed)));
+                }
+            }
             let suffix = if qs_parts.is_empty() {
                 String::new()
             } else {
                 format!("?{}", qs_parts.join("&"))
             };
-            let val = crate::peer_federation::proxy_peer_get(
+            let val = crate::peer_federation::proxy_peer_get_with_timeout(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/transcript{suffix}"),
+                std::time::Duration::from_secs(15),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
@@ -1120,11 +1366,24 @@ pub async fn api_agent_transcript(
                     resp.messages,
                     query.limit,
                     query.before_index,
+                    query.before_id.as_deref(),
                 );
                 resp.messages = sliced;
                 resp.total_count = total_count;
                 resp.start_index = start_index;
                 resp.has_more = has_more;
+            }
+            // Merge any local `waiting_for_infra` queued prompts parked on this hub daemon
+            // alongside the peer's own queue items (deduplicated by queue id).
+            let local_items = crate::engine::list_queued_prompts(&id);
+            if !local_items.is_empty() {
+                let mut seen_ids: HashSet<String> =
+                    resp.queued_prompts.iter().map(|q| q.id.clone()).collect();
+                for local in local_items {
+                    if seen_ids.insert(local.id.clone()) {
+                        resp.queued_prompts.push(local);
+                    }
+                }
             }
             // Peer's event sequence space is distinct from the hub daemon's sequence space.
             resp.queue_seq = None;
@@ -1150,46 +1409,66 @@ pub async fn api_agent_transcript(
 
         let resolved_env = state
             .integrations
-            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+            .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
             .ok()
             .map(|(_, m)| m);
 
-        let mut disk_messages: Vec<TranscriptMessage> = Vec::new();
+        let mut disk_messages_arc: Option<Arc<Vec<TranscriptMessage>>> = None;
         let mut acp_partial = false;
         if let Some(ref cid) = effective_cid {
-            let claimed = HashSet::new();
-            let disk_path = match &spec.runtime {
-                AgentRuntime::Agy => resolved_env
-                    .as_ref()
-                    .and_then(|m| m.get("HOME"))
-                    .and_then(|home| {
-                        find_agy_transcript(Path::new(home), Some(cid.as_str()), &claimed, None)
+            // Offload filesystem directory scans (`read_dir`/`stat` across workspaces/profiles)
+            // onto Tokio's blocking pool so slow storage never stalls HTTP/health worker threads.
+            let state_c = state.clone();
+            let runtime_c = spec.runtime.clone();
+            let cid_c = cid.clone();
+            let resolved_env_c = resolved_env.clone();
+            let disk_path = tokio::task::spawn_blocking(move || {
+                let claimed = HashSet::new();
+                match &runtime_c {
+                    AgentRuntime::Agy => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| m.get("HOME"))
+                        .and_then(|home| {
+                            find_agy_transcript(Path::new(home), Some(cid_c.as_str()), &claimed, None)
+                                .map(|(_, p)| p)
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Claude => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+                        .and_then(|dir| {
+                            find_claude_transcript(
+                                Path::new(dir),
+                                Some(cid_c.as_str()),
+                                &claimed,
+                                None,
+                            )
                             .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Claude => resolved_env
-                    .as_ref()
-                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
-                    .and_then(|dir| {
-                        find_claude_transcript(Path::new(dir), Some(cid.as_str()), &claimed, None)
-                            .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Codex => resolved_env
-                    .as_ref()
-                    .and_then(|m| {
-                        m.get("CODEX_HOME")
-                            .map(PathBuf::from)
-                            .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
-                    })
-                    .and_then(|dir| {
-                        find_codex_transcript(&dir, Some(cid.as_str()), &claimed, None)
-                            .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Custom(_) => None,
-            };
-            let tail_fast_limit = if query.before_index.is_none() {
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Codex => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| {
+                            m.get("CODEX_HOME")
+                                .map(PathBuf::from)
+                                .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
+                        })
+                        .and_then(|dir| {
+                            find_codex_transcript(&dir, Some(cid_c.as_str()), &claimed, None)
+                                .map(|(_, p)| p)
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Custom(_) => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            let has_before_id = query
+                .before_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let tail_fast_limit = if query.before_index.is_none() && !has_before_id {
                 query.limit
             } else {
                 None
@@ -1203,7 +1482,7 @@ pub async fn api_agent_transcript(
                 )
                 .await
                 {
-                    disk_messages = msgs;
+                    disk_messages_arc = Some(msgs);
                     acp_partial = is_partial;
                 }
             }
@@ -1214,14 +1493,11 @@ pub async fn api_agent_transcript(
             .map(|s| s.messages.clone())
             .unwrap_or_default();
 
-        let mut messages = merge_acp_disk_and_live_messages(disk_messages, live_messages);
-
-        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-
         let status = live_snap
             .as_ref()
             .and_then(|s| s.status)
             .unwrap_or(spec.status);
+        spec.status = status;
         let activity = if status == metrodeck_protocol::EntityStatus::Working {
             live_snap.as_ref().and_then(|s| s.activity.clone())
         } else {
@@ -1231,8 +1507,66 @@ pub async fn api_agent_transcript(
 
         let queue_seq = state.store.latest_seq().ok();
         let queued_prompts = crate::engine::list_queued_prompts(&id);
-        let (messages, total_count, start_index, mut has_more) =
-            paginate_with_prompt_identity(&state, &id, messages, query.limit, query.before_index);
+
+        // Slice cached disk transcript BEFORE cloning on tail-only polls and offload the SQLite
+        // receipt/event overlay onto the blocking pool so Tokio workers stay non-blocking.
+        let (messages, total_count, start_index, mut has_more) = {
+            let state_c = state.clone();
+            let spec_c = spec.clone();
+            let q_limit = query.limit;
+            let q_before = query.before_index;
+            let q_before_id = query.before_id.clone();
+            let q_has_before_id = q_before_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            tokio::task::spawn_blocking(move || {
+                if let (Some(disk_arc), Some(raw_lim), None, false) =
+                    (disk_messages_arc.as_ref(), q_limit, q_before, q_has_before_id)
+                {
+                    let lim = raw_lim.clamp(1, 500);
+                    let window_start = acp_tail_window_start(disk_arc.as_slice(), &live_messages, lim);
+                    let disk_tail = disk_arc[window_start..].to_vec();
+                    let mut merged = merge_acp_disk_and_live_messages(disk_tail, live_messages);
+                    let prior = if window_start > 0 {
+                        Some(&disk_arc[..window_start])
+                    } else {
+                        None
+                    };
+                    overlay_unconsumed_prompted_events_with_prior(
+                        &state_c,
+                        &spec_c,
+                        &mut merged,
+                        prior,
+                    );
+                    let total_count = window_start + merged.len();
+                    let start = total_count.saturating_sub(lim);
+                    let rel_start = start.saturating_sub(window_start);
+                    let slice = if rel_start == 0 {
+                        merged
+                    } else if rel_start >= merged.len() {
+                        Vec::new()
+                    } else {
+                        merged.into_iter().skip(rel_start).collect()
+                    };
+                    (slice, total_count, start, start > 0)
+                } else {
+                    let disk_messages = disk_messages_arc
+                        .map(|arc| (*arc).clone())
+                        .unwrap_or_default();
+                    let mut messages = merge_acp_disk_and_live_messages(disk_messages, live_messages);
+                    overlay_unconsumed_prompted_events(&state_c, &spec_c, &mut messages);
+                    let effective_before = resolve_before_index(
+                        &messages,
+                        q_before,
+                        q_before_id.as_deref(),
+                        q_limit,
+                    );
+                    paginate_messages_recent_first(messages, q_limit, effective_before)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), 0, 0, false))
+        };
         if acp_partial {
             has_more = true;
         }
@@ -1254,7 +1588,11 @@ pub async fn api_agent_transcript(
         }));
     }
 
-    let tail_fast_limit = if query.before_index.is_none() {
+    let has_before_id = query
+        .before_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let tail_fast_limit = if query.before_index.is_none() && !has_before_id {
         query.limit
     } else {
         None
@@ -1262,24 +1600,50 @@ pub async fn api_agent_transcript(
 
     let resolved_env = state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
         .ok()
         .map(|(_, m)| m);
+
+    // Small sidebar/rail prefetches (`limit <= 12`) for already-`Idle` sessions skip tmux
+    // capture-pane completely so switching projects or loading the rail never spawns tmux floods.
+    let skip_tmux_reconcile = spec.status == metrodeck_protocol::EntityStatus::Idle
+        && query.before_index.is_none()
+        && !has_before_id
+        && query.limit.is_some_and(|lim| lim <= 12);
 
     // Fast concurrent path: when `spec` already has a pinned conversation_id and transcript file
     // on disk (the common case for every established session), run `reconcile_live_state_from_tmux`
     // AND disk/cache transcript loading concurrently via `tokio::join!` instead of waiting for
     // `tmux capture-pane` before starting the transcript read.
-    let pinned_fast = resolve_pinned_transcript_path(&state, &spec, resolved_env.as_ref());
+    let pinned_fast = {
+        let state_c = state.clone();
+        let spec_c = spec.clone();
+        let env_c = resolved_env.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_pinned_transcript_path(&state_c, &spec_c, env_c.as_ref())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
     let ((reconciled_status, interactive_prompt, live_activity), fast_loaded) =
         if let Some((cid, path)) = pinned_fast {
             let runtime_clone = spec.runtime.clone();
             let id_clone = id.clone();
-            let (reconciled, loaded) = tokio::join!(
-                crate::engine::reconcile_live_state_from_tmux(&state, &spec),
-                load_cached_or_tail_transcript(path, runtime_clone, id_clone, tail_fast_limit),
-            );
-            (reconciled, loaded.ok().map(|(m, p)| (cid, m, p)))
+            if skip_tmux_reconcile {
+                let loaded =
+                    load_cached_or_tail_transcript(path, runtime_clone, id_clone, tail_fast_limit)
+                        .await;
+                ((spec.status, None, None), loaded.ok().map(|(m, p)| (cid, m, p)))
+            } else {
+                let (reconciled, loaded) = tokio::join!(
+                    crate::engine::reconcile_live_state_from_tmux(&state, &spec),
+                    load_cached_or_tail_transcript(path, runtime_clone, id_clone, tail_fast_limit),
+                );
+                (reconciled, loaded.ok().map(|(m, p)| (cid, m, p)))
+            }
+        } else if skip_tmux_reconcile {
+            ((spec.status, None, None), None)
         } else {
             (
                 crate::engine::reconcile_live_state_from_tmux(&state, &spec).await,
@@ -1291,12 +1655,13 @@ pub async fn api_agent_transcript(
     let queue_seq = state.store.latest_seq().ok();
     let queued_prompts = crate::engine::list_queued_prompts(&id);
 
-    let make_paginated_response = |source: &str,
-                                   conversation_id: Option<String>,
-                                   all_messages: Vec<TranscriptMessage>,
-                                   partial: bool| {
-        let (messages, total_count, start_index, mut has_more) =
-            paginate_with_prompt_identity(&state, &id, all_messages, query.limit, query.before_index);
+    let build_response = |source: &str,
+                          conversation_id: Option<String>,
+                          messages: Vec<TranscriptMessage>,
+                          total_count: usize,
+                          start_index: usize,
+                          mut has_more: bool,
+                          partial: bool| {
         if partial {
             has_more = true;
         }
@@ -1317,16 +1682,108 @@ pub async fn api_agent_transcript(
         }))
     };
 
-    if let Some((conv_id, mut messages, is_partial)) = fast_loaded {
+    let make_paginated_arc_response = |source: &'static str,
+                                       conversation_id: Option<String>,
+                                       all_messages: Arc<Vec<TranscriptMessage>>,
+                                       partial: bool| {
+        let state_bg = state.clone();
+        let spec_bg = spec.clone();
+        let limit = query.limit;
+        let before_index = query.before_index;
+        let before_id = query.before_id.clone();
+        let queued_prompts_bg = queued_prompts.clone();
+        let interactive_prompt_bg = interactive_prompt.clone();
+        let live_activity_bg = live_activity.clone();
+        async move {
+            let (messages, total_count, start_index, mut has_more) =
+                tokio::task::spawn_blocking(move || {
+                    paginate_arc_with_overlay(
+                        &state_bg,
+                        &spec_bg,
+                        all_messages,
+                        limit,
+                        before_index,
+                        before_id.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), 0, 0, false));
+            if partial {
+                has_more = true;
+            }
+            Ok(Json(TranscriptResponse {
+                ok: true,
+                source: source.into(),
+                conversation_id,
+                messages,
+                total_count,
+                start_index,
+                has_more,
+                partial,
+                queued_prompts: queued_prompts_bg,
+                queue_seq,
+                status: Some(spec.status),
+                interactive_prompt: interactive_prompt_bg,
+                activity: live_activity_bg,
+            }))
+        }
+    };
+
+    let make_paginated_annotated_response = |source: &str,
+                                             conversation_id: Option<String>,
+                                             all_messages: Vec<TranscriptMessage>,
+                                             partial: bool| {
+        let effective_before = resolve_before_index(
+            &all_messages,
+            query.before_index,
+            query.before_id.as_deref(),
+            query.limit,
+        );
+        let (messages, total_count, start_index, has_more) =
+            paginate_messages_recent_first(all_messages, query.limit, effective_before);
+        build_response(
+            source,
+            conversation_id,
+            messages,
+            total_count,
+            start_index,
+            has_more,
+            partial,
+        )
+    };
+
+    let make_paginated_response = |source: &str,
+                                   conversation_id: Option<String>,
+                                   all_messages: Vec<TranscriptMessage>,
+                                   partial: bool| {
+        let (messages, total_count, start_index, has_more) = paginate_with_prompt_identity(
+            &state,
+            &id,
+            all_messages,
+            query.limit,
+            query.before_index,
+            query.before_id.as_deref(),
+        );
+        build_response(
+            source,
+            conversation_id,
+            messages,
+            total_count,
+            start_index,
+            has_more,
+            partial,
+        )
+    };
+
+    if let Some((conv_id, messages_arc, is_partial)) = fast_loaded {
         let src = match &spec.runtime {
             AgentRuntime::Agy => Some("agy_jsonl"),
             AgentRuntime::Claude => Some("claude_jsonl"),
-            AgentRuntime::Codex if !messages.is_empty() => Some("codex_jsonl"),
+            AgentRuntime::Codex if !messages_arc.is_empty() => Some("codex_jsonl"),
             _ => None,
         };
         if let Some(source) = src {
-            overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-            return make_paginated_response(source, Some(conv_id), messages, is_partial);
+            return make_paginated_arc_response(source, Some(conv_id), messages_arc, is_partial).await;
         }
     }
 
@@ -1415,7 +1872,7 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok((mut messages, is_partial)) =
+                if let Ok((messages_arc, is_partial)) =
                     load_cached_or_tail_transcript(path, AgentRuntime::Agy, id.clone(), tail_fast_limit).await
                 {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
@@ -1423,13 +1880,12 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return make_paginated_response("agy_jsonl", Some(conv_id), messages, is_partial);
+                    return make_paginated_arc_response("agy_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if home_dir.is_some() {
                 let mut messages = vec![];
                 overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                return make_paginated_response(
+                return make_paginated_annotated_response(
                     "agy_jsonl",
                     effective_conv_id.or(spec.conversation_id),
                     messages,
@@ -1472,7 +1928,7 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok((mut messages, is_partial)) =
+                if let Ok((messages_arc, is_partial)) =
                     load_cached_or_tail_transcript(path, AgentRuntime::Claude, id.clone(), tail_fast_limit).await
                 {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
@@ -1480,13 +1936,12 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return make_paginated_response("claude_jsonl", Some(conv_id), messages, is_partial);
+                    return make_paginated_arc_response("claude_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if spec.conversation_id.is_some() {
                 let mut messages = vec![];
                 overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                return make_paginated_response("claude_jsonl", spec.conversation_id, messages, false);
+                return make_paginated_annotated_response("claude_jsonl", spec.conversation_id, messages, false);
             }
         }
         AgentRuntime::Codex => {
@@ -1530,17 +1985,16 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok((mut messages, is_partial)) =
+                if let Ok((messages_arc, is_partial)) =
                     load_cached_or_tail_transcript(path, AgentRuntime::Codex, id.clone(), tail_fast_limit).await
                 {
-                    if !messages.is_empty() {
+                    if !messages_arc.is_empty() {
                         if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                             let mut updated = spec.clone();
                             updated.conversation_id = Some(conv_id.clone());
                             let _ = state.store.upsert_agent_session(updated);
                         }
-                        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                        return make_paginated_response("codex_jsonl", Some(conv_id), messages, is_partial);
+                        return make_paginated_arc_response("codex_jsonl", Some(conv_id), messages_arc, is_partial).await;
                     }
                 }
             }
@@ -1585,6 +2039,7 @@ fn find_agy_transcript(
     let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let logs_dir = brain_dir
             .join(cid)
             .join(".system_generated")
@@ -1638,6 +2093,7 @@ fn find_claude_transcript(
     let proj_entries = std::fs::read_dir(&projects_dir).ok()?;
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
         let target = format!("{cid}.jsonl");
         for proj in proj_entries.flatten() {
             if !proj.path().is_dir() {
@@ -1729,6 +2185,24 @@ fn extract_codex_session_id(path: &Path) -> String {
         .to_string()
 }
 
+fn codex_transcript_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn codex_cache_key(codex_dir: &Path, cid: &str) -> String {
+    format!("{}::{}", codex_dir.display(), cid)
+}
+
+fn remember_codex_transcript_path(codex_dir: &Path, cid: &str, path: &Path) {
+    if let Ok(mut guard) = codex_transcript_path_cache().lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(codex_cache_key(codex_dir, cid), path.to_path_buf());
+    }
+}
+
 /// Locate THIS agent's Codex `.jsonl` rollout transcript under `<codex_dir>/sessions/**/*.jsonl`.
 /// When `pinned_conv_id` is set, ONLY matches that exact session and NEVER falls back to another
 /// session's transcript.
@@ -1738,6 +2212,19 @@ fn find_codex_transcript(
     claimed_by_others: &HashSet<String>,
     created_cutoff: Option<SystemTime>,
 ) -> Option<(String, PathBuf)> {
+    if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let cid = crate::net_security::validate_conversation_id(cid.trim()).ok()?;
+        let key = codex_cache_key(codex_dir, cid);
+        if let Ok(mut guard) = codex_transcript_path_cache().lock() {
+            if let Some(cached) = guard.get(&key).cloned() {
+                if cached.is_file() {
+                    return Some((cid.to_string(), cached));
+                }
+                guard.remove(&key);
+            }
+        }
+    }
+
     let sessions_dir = codex_dir.join("sessions");
     if !sessions_dir.is_dir() {
         return None;
@@ -1749,6 +2236,7 @@ fn find_codex_transcript(
         for p in files {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if stem == cid || stem.ends_with(&format!("-{cid}")) || extract_codex_session_id(&p) == cid {
+                remember_codex_transcript_path(codex_dir, cid, &p);
                 return Some((cid.to_string(), p));
             }
         }
@@ -1771,7 +2259,12 @@ fn find_codex_transcript(
             best = Some((mtime, cid, p));
         }
     }
-    best.map(|(_, cid, p)| (cid, p))
+    if let Some((_, cid, p)) = best {
+        remember_codex_transcript_path(codex_dir, &cid, &p);
+        Some((cid, p))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1977,7 +2470,7 @@ pub fn claude_jsonl_turn_state(
 
     let resolved_env = state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
         .ok()
         .map(|(_, m)| m);
 
@@ -2126,7 +2619,7 @@ pub fn agy_jsonl_turn_state(
 
     let resolved_env = state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
         .ok()
         .map(|(_, m)| m);
 
@@ -2181,7 +2674,7 @@ pub fn runtime_jsonl_file_stamp(
     }
     let resolved_env = state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_readonly(&spec.runtime, spec.integration_id.as_deref())
         .ok()
         .map(|(_, m)| m);
     let (_, path) = resolve_pinned_transcript_path(state, spec, resolved_env.as_ref())?;
@@ -2195,6 +2688,25 @@ pub fn runtime_jsonl_file_stamp(
     Some((meta.len(), mtime_ms))
 }
 
+/// Async wrapper for `runtime_jsonl_file_stamp` that runs disk stat/lookup off Tokio workers.
+pub async fn runtime_jsonl_file_stamp_async(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Option<(u64, u128)> {
+    if !matches!(
+        spec.runtime,
+        AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
+    ) {
+        return None;
+    }
+    let state_bg = state.clone();
+    let spec_bg = spec.clone();
+    tokio::task::spawn_blocking(move || runtime_jsonl_file_stamp(&state_bg, &spec_bg))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Unified structured JSONL turn-state probe for both Claude and Gemini Antigravity (AGY).
 pub fn runtime_jsonl_turn_state(
     state: &AppState,
@@ -2205,6 +2717,23 @@ pub fn runtime_jsonl_turn_state(
         AgentRuntime::Agy => agy_jsonl_turn_state(state, spec),
         _ => None,
     }
+}
+
+/// Async wrapper for `runtime_jsonl_turn_state` that runs profile path lookup and 256 KiB tail
+/// reads on Tokio's blocking thread pool instead of stalling async worker threads.
+pub async fn runtime_jsonl_turn_state_async(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Option<ClaudeJsonlTurnState> {
+    if !matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
+        return None;
+    }
+    let state_bg = state.clone();
+    let spec_bg = spec.clone();
+    tokio::task::spawn_blocking(move || runtime_jsonl_turn_state(&state_bg, &spec_bg))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Extract clean user request text from AGY's `<USER_REQUEST>...</USER_REQUEST>` wrapper.
@@ -2436,6 +2965,68 @@ fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<Transcrip
     }
 }
 
+/// Unwraps Claude Code's `<pasted_content id="c103">...</pasted_content id="c103">` (and
+/// `<pasted_content ...>...</pasted_content>` / unclosed trailing `<pasted_content ...>`)
+/// wrappers that Claude Code writes around bracketed-pasted user messages in its `.jsonl`
+/// transcripts, returning clean human-readable prompt text.
+pub(crate) fn unwrap_claude_pasted_content_tags(text: &str) -> String {
+    if !text.contains("<pasted_content") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("<pasted_content") else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_start;
+        let after_name = tag_start + "<pasted_content".len();
+        let next_byte = bytes.get(after_name).copied();
+        let valid_delim = matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'));
+        if !valid_delim {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let search_limit = (after_name + 256).min(text.len());
+        let Some(rel_gt) = text[after_name..search_limit].find('>') else {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        };
+        let open_end = after_name + rel_gt;
+        let open_inner = &text[tag_start + 1..open_end];
+        if open_inner.contains('<') || open_inner.contains('\n') {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+
+        out.push_str(&text[cursor..tag_start]);
+        let body_start = open_end + 1;
+        let exact_close = format!("</{open_inner}>");
+        if let Some(rel_close) = text[body_start..].find(&exact_close) {
+            out.push_str(&text[body_start..body_start + rel_close]);
+            cursor = body_start + rel_close + exact_close.len();
+        } else if open_inner != "pasted_content" {
+            if let Some(rel_close) = text[body_start..].find("</pasted_content>") {
+                out.push_str(&text[body_start..body_start + rel_close]);
+                cursor = body_start + rel_close + "</pasted_content>".len();
+            } else {
+                // Unclosed `<pasted_content ...>` extending to EOF
+                out.push_str(&text[body_start..]);
+                cursor = text.len();
+            }
+        } else {
+            out.push_str(&text[body_start..]);
+            cursor = text.len();
+        }
+    }
+    out
+}
+
 /// Returns `true` when a Claude Code JSONL user/attachment text payload is an internal runtime
 /// XML envelope (background task notifications, system reminders, local slash-command noise)
 /// that should never be rendered as a user chat bubble.
@@ -2469,6 +3060,16 @@ fn parse_claude_jsonl_lines(
     messages: &mut Vec<TranscriptMessage>,
     live_queue: &mut Vec<(usize, String, Option<String>)>,
 ) -> usize {
+    parse_claude_jsonl_lines_impl(raw, start_line_idx, messages, live_queue, false)
+}
+
+fn parse_claude_jsonl_lines_impl(
+    raw: &str,
+    start_line_idx: usize,
+    messages: &mut Vec<TranscriptMessage>,
+    live_queue: &mut Vec<(usize, String, Option<String>)>,
+    tail_slice: bool,
+) -> usize {
     let mut next_idx = start_line_idx;
     for (offset, line) in raw.lines().enumerate() {
         let idx = start_line_idx + offset;
@@ -2482,6 +3083,11 @@ fn parse_claude_jsonl_lines(
         };
 
         let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let row_uuid = v
+            .get("uuid")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let created_at = v
             .get("timestamp")
             .and_then(|x| x.as_str())
@@ -2494,21 +3100,28 @@ fn parse_claude_jsonl_lines(
                 let content = v
                     .get("content")
                     .and_then(|x| x.as_str())
-                    .map(|s| s.trim().to_string())
+                    .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                     .unwrap_or_default();
                 match op {
                     "enqueue" if !content.is_empty() && !is_internal_claude_xml_envelope(&content) => {
                         live_queue.push((idx, content, created_at));
                     }
                     "remove" | "dequeue" => {
+                        // Skip internal Claude XML envelopes (e.g. `<task-notification>`) just
+                        // like `"enqueue"` does, so their removals never fall through to FIFO and
+                        // steal a real queued user prompt.
+                        if is_internal_claude_xml_envelope(&content) {
+                            continue;
+                        }
                         // With content, drop that prompt. Without it (or on a mismatch) fall back
                         // to FIFO, which is the order Claude drains its own queue in.
                         let matched = if content.is_empty() {
                             None
                         } else {
-                            live_queue.iter().position(|(_, c, _)| {
-                                normalize_prompt_text(c) == normalize_prompt_text(&content)
-                            })
+                            let key = prompt_match_key(&content);
+                            live_queue
+                                .iter()
+                                .position(|(_, c, _)| prompt_match_key(c) == key)
                         };
                         match matched {
                             Some(pos) => {
@@ -2532,16 +3145,28 @@ fn parse_claude_jsonl_lines(
                         let prompt = att
                             .get("prompt")
                             .and_then(|x| x.as_str())
-                            .map(|s| s.trim().to_string())
+                            .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                             .unwrap_or_default();
                         if !prompt.is_empty() && !is_internal_claude_xml_envelope(&prompt) {
-                            let ts = att
+                            let att_ts = att
                                 .get("timestamp")
                                 .and_then(|x| x.as_str())
-                                .map(String::from)
-                                .or(created_at);
+                                .map(String::from);
+                            let prompt_key = prompt_match_key(&prompt);
+                            if let Some(pos) = live_queue.iter().position(|(_, c, q_ts)| {
+                                (!prompt_key.is_empty() && prompt_match_key(c) == prompt_key)
+                                    || (att_ts.is_some() && q_ts.as_deref() == att_ts.as_deref())
+                            }) {
+                                live_queue.remove(pos);
+                            }
+                            let ts = att_ts.or(created_at);
+                            let msg_id = match row_uuid {
+                                Some(u) => format!("claude-att-{u}"),
+                                None if tail_slice => format!("claude-att-tail-{idx}"),
+                                None => format!("claude-att-{idx}"),
+                            };
                             messages.push(TranscriptMessage {
-                                id: format!("claude-att-{idx}"),
+                                id: msg_id,
                                 role: "user".into(),
                                 text: prompt,
                                 thinking: None,
@@ -2562,7 +3187,7 @@ fn parse_claude_jsonl_lines(
                 }
                 let content = msg.and_then(|m| m.get("content"));
                 let mut user_images: Vec<String> = Vec::new();
-                let text = match content {
+                let raw_text = match content {
                     Some(Value::String(s)) => s.trim().to_string(),
                     Some(Value::Array(blocks)) => {
                         for b in blocks {
@@ -2591,6 +3216,14 @@ fn parse_claude_jsonl_lines(
                     }
                     _ => String::new(),
                 };
+                let text = unwrap_claude_pasted_content_tags(&raw_text)
+                    .trim()
+                    .to_string();
+                if text.contains("[Request interrupted by user") {
+                    // User interrupted the active turn — any prior `live_queue` entries were
+                    // aborted and must not remain pinned at the bottom of the transcript.
+                    live_queue.retain(|(q_idx, _, _)| *q_idx >= idx);
+                }
                 if (!text.is_empty() || !user_images.is_empty())
                     && !is_internal_claude_xml_envelope(&text)
                 {
@@ -2600,14 +3233,31 @@ fn parse_claude_jsonl_lines(
                     // message that consumed it — the same prompt rendered twice, permanently.
                     // Only the earliest match goes, so sending identical text twice still shows
                     // one delivered copy and one still waiting.
-                    if let Some(pos) = live_queue
-                        .iter()
-                        .position(|(_, c, _)| normalize_prompt_text(c) == normalize_prompt_text(&text))
-                    {
-                        live_queue.remove(pos);
+                    let user_key = {
+                        let norm = normalize_prompt_text(&text);
+                        if !norm.is_empty() {
+                            norm
+                        } else if !user_images.is_empty() || prompt_has_attached_image_marker(&text) {
+                            IMAGE_ONLY_PROMPT_KEY.to_string()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if !user_key.is_empty() {
+                        if let Some(pos) = live_queue
+                            .iter()
+                            .position(|(_, c, _)| prompt_match_key(c) == user_key)
+                        {
+                            live_queue.remove(pos);
+                        }
                     }
+                    let msg_id = match row_uuid {
+                        Some(u) => format!("claude-{u}"),
+                        None if tail_slice => format!("claude-tail-{idx}"),
+                        None => format!("claude-{idx}"),
+                    };
                     messages.push(TranscriptMessage {
-                        id: format!("claude-{idx}"),
+                        id: msg_id,
                         role: "user".into(),
                         text,
                         thinking: None,
@@ -2678,6 +3328,15 @@ fn parse_claude_jsonl_lines(
                 } else {
                     Some(thinking_parts.join("\n\n"))
                 };
+                let stop_reason_val = msg.and_then(|m| m.get("stop_reason"));
+                let stop_reason = stop_reason_val.and_then(|x| x.as_str());
+                let is_completed_assistant_turn = is_terminal_claude_stop_reason(stop_reason)
+                    || (stop_reason_val.is_none() && calls.is_empty() && !combined.is_empty());
+                if is_completed_assistant_turn {
+                    // Evict any stale `live_queue` entries enqueued before a completed assistant
+                    // turn so missed `remove` ops never pin old queued prompts at the bottom.
+                    live_queue.retain(|(q_idx, _, _)| *q_idx >= idx);
+                }
                 if !combined.is_empty() || !calls.is_empty() || thinking.is_some() {
                     if let Some(prev) = messages.last_mut() {
                         if prev.role == "assistant"
@@ -2696,8 +3355,13 @@ fn parse_claude_jsonl_lines(
                             continue;
                         }
                     }
+                    let msg_id = match row_uuid {
+                        Some(u) => format!("claude-{u}"),
+                        None if tail_slice => format!("claude-tail-{idx}"),
+                        None => format!("claude-{idx}"),
+                    };
                     messages.push(TranscriptMessage {
-                        id: format!("claude-{idx}"),
+                        id: msg_id,
                         role: "assistant".into(),
                         text: combined,
                         thinking,
@@ -3082,14 +3746,100 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
     Ok(messages)
 }
 
+const IMAGE_ONLY_PROMPT_KEY: &str = "[image-only]";
+/// Hard upper age bound (seconds) for overlaying an unconsumed `agent.prompted` event even while
+/// the agent is active, preventing stale unmatched events from ever resurrecting at the bottom.
+const MAX_PENDING_OVERLAY_AGE_SECS: i64 = 180;
+/// Clock-skew tolerance (seconds) when comparing an `agent.prompted` timestamp against a
+/// subsequent assistant reply timestamp.
+const ASSISTANT_REPLY_CLOCK_SKEW_SECS: i64 = 2;
+
+const OVERLAY_EVENT_TYPES: &[&str] = &[
+    "agent.prompted",
+    "agent.prompt_retracted",
+    "agent.integration_updated",
+    "agent.session_restarted",
+    "agent.session_reset",
+    "agent.restarted",
+    "agent.status_changed",
+];
+
+fn strip_metrodeck_system_notices(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if !trimmed.starts_with("[MetroDeck System Notice:") {
+            return trimmed;
+        }
+        let next = match (trimmed.find(']'), trimmed.find("\n\n")) {
+            (Some(c), Some(b)) => {
+                if c < b {
+                    &trimmed[c + 1..]
+                } else {
+                    &trimmed[b + 2..]
+                }
+            }
+            (Some(c), None) => &trimmed[c + 1..],
+            (None, Some(b)) => &trimmed[b + 2..],
+            (None, None) => return "",
+        };
+        s = next;
+    }
+}
+
+fn prompt_has_attached_image_marker(raw: &str) -> bool {
+    raw.contains("[Attached image:")
+}
+
 fn normalize_prompt_text(s: &str) -> String {
-    strip_attached_image_markers(s)
+    let unwrapped = unwrap_claude_pasted_content_tags(s);
+    let stripped = strip_attached_image_markers(&unwrapped);
+    strip_metrodeck_system_notices(&stripped)
         .replace("\r\n", "\n")
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Canonical match key for a raw prompt string (used by receipts, `agent.prompted` overlays, and
+/// Claude `live_queue` matching). Falls back to `IMAGE_ONLY_PROMPT_KEY` when an image-only prompt
+/// carries `[Attached image: ...]` markers with no caption text.
+fn prompt_match_key(raw: &str) -> String {
+    let norm = normalize_prompt_text(raw);
+    if !norm.is_empty() {
+        norm
+    } else if prompt_has_attached_image_marker(raw) {
+        IMAGE_ONLY_PROMPT_KEY.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Canonical match key for a parsed user `TranscriptMessage`. Falls back to
+/// `IMAGE_ONLY_PROMPT_KEY` when the message carries attached images with no caption text.
+fn message_prompt_match_key(msg: &TranscriptMessage) -> String {
+    let norm = normalize_prompt_text(&msg.text);
+    if !norm.is_empty() {
+        norm
+    } else if !msg.images.is_empty() || prompt_has_attached_image_marker(&msg.text) {
+        IMAGE_ONLY_PROMPT_KEY.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Returns `true` for local/meta slash commands that do not echo as normal user turns and should
+/// never be synthesized as `pending-ev-*` bubbles at the bottom of the transcript.
+fn is_local_slash_command(text: &str) -> bool {
+    let cleaned = strip_metrodeck_system_notices(text);
+    let Some(first_token) = cleaned.split_whitespace().next() else {
+        return false;
+    };
+    matches!(
+        first_token.to_ascii_lowercase().as_str(),
+        "/compact" | "/clear" | "/model" | "/status" | "/help" | "/goal"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3105,7 +3855,8 @@ pub(crate) struct PromptEventEntry {
 ///
 /// Handles AGY's behavior of combining multiple queued messages into a single newline-joined
 /// `USER_INPUT` block (e.g., `"Test"` + `"What"` -> `"Test\nWhat"`), and strips `[Attached image: ...]`
-/// markers before comparing so image+caption and image-only prompts never duplicate.
+/// and `[MetroDeck System Notice: ...]` markers before comparing so image+caption, image-only,
+/// and system-notice-prefixed prompts never duplicate.
 fn compute_unconsumed_queued_prompts(
     existing_messages: &[TranscriptMessage],
     prompted: &[PromptEventEntry],
@@ -3116,12 +3867,23 @@ fn compute_unconsumed_queued_prompts(
         return vec![];
     }
 
-    let user_entries: Vec<(String, bool)> = existing_messages
+    let user_entries: Vec<(String, Option<DateTime<Utc>>)> = existing_messages
         .iter()
         .filter(|m| m.role == "user")
-        .map(|m| (normalize_prompt_text(&m.text), !m.images.is_empty()))
-        .filter(|(s, has_img)| !s.is_empty() || *has_img)
+        .map(|m| {
+            (
+                message_prompt_match_key(m),
+                m.created_at.as_deref().and_then(parse_transcript_timestamp),
+            )
+        })
+        .filter(|(k, _)| !k.is_empty())
         .collect();
+
+    let latest_assistant_ts: Option<DateTime<Utc>> = existing_messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.created_at.as_deref().and_then(parse_transcript_timestamp))
+        .max();
 
     let mut u_cursor = 0usize;
     let mut p_idx = 0usize;
@@ -3129,23 +3891,18 @@ fn compute_unconsumed_queued_prompts(
 
     while p_idx < prompted.len() {
         let raw_p = &prompted[p_idx].text;
-        let has_img_marker = raw_p.contains("[Attached image:");
-        let p_norm = normalize_prompt_text(raw_p);
+        if is_local_slash_command(raw_p) {
+            if last_matched_end == p_idx {
+                last_matched_end = p_idx + 1;
+            }
+            p_idx += 1;
+            continue;
+        }
+        let p_key = prompt_match_key(raw_p);
+        let p_ts = prompted[p_idx].created_at;
 
-        if p_norm.is_empty() {
-            if has_img_marker {
-                // Image-only prompt (no caption): match against the next user message carrying images.
-                if let Some((offset, _)) = user_entries[u_cursor..]
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (_, has_img))| *has_img)
-                {
-                    u_cursor = u_cursor + offset + 1;
-                    p_idx += 1;
-                    last_matched_end = p_idx;
-                    continue;
-                }
-            } else if last_matched_end == p_idx {
+        if p_key.is_empty() {
+            if last_matched_end == p_idx {
                 last_matched_end = p_idx + 1;
             }
             p_idx += 1;
@@ -3153,31 +3910,60 @@ fn compute_unconsumed_queued_prompts(
         }
 
         let mut matched_u: Option<(usize, usize)> = None; // (u_index, consumed_count)
-        for (offset, (u_norm, _)) in user_entries[u_cursor..].iter().enumerate() {
+        for (offset, (u_key, u_ts)) in user_entries[u_cursor..].iter().enumerate() {
             let uj = u_cursor + offset;
-            if *u_norm == p_norm {
+            // A transcript message stamped strictly earlier than this prompt (beyond 10s clock
+            // slack) cannot be its echo.
+            if let Some(u_at) = *u_ts {
+                if u_at + chrono::Duration::seconds(10) < p_ts {
+                    continue;
+                }
+            }
+            if *u_key == p_key {
+                // Prevent an older repeated prompt (e.g. `"yes"` from 20 minutes ago) from
+                // greedily stealing a newer `"yes"` echo and stranding the newer identical prompt.
+                if let Some(u_at) = *u_ts {
+                    let gap_secs = (u_at - p_ts).num_seconds();
+                    if gap_secs > 60 {
+                        let has_closer_later_same = prompted[p_idx + 1..].iter().any(|later| {
+                            !is_local_slash_command(&later.text)
+                                && prompt_match_key(&later.text) == p_key
+                                && later.created_at <= u_at + chrono::Duration::seconds(10)
+                                && (u_at - later.created_at).num_seconds().abs() < gap_secs
+                        });
+                        if has_closer_later_same {
+                            continue;
+                        }
+                    }
+                }
                 matched_u = Some((uj, 1));
                 break;
             }
             // Check AGY combined multi-message USER_INPUT (consecutive prompts joined by '\n')
-            if u_norm.starts_with(&p_norm)
-                && u_norm.as_bytes().get(p_norm.len()) == Some(&b'\n')
+            if p_key != IMAGE_ONLY_PROMPT_KEY
+                && u_key.starts_with(&p_key)
+                && u_key.as_bytes().get(p_key.len()) == Some(&b'\n')
             {
-                let mut combined = p_norm.clone();
+                let mut combined = p_key.clone();
                 let mut count = 1usize;
                 while p_idx + count < prompted.len() {
-                    let next_norm = normalize_prompt_text(&prompted[p_idx + count].text);
+                    let next_raw = &prompted[p_idx + count].text;
+                    if is_local_slash_command(next_raw) {
+                        count += 1;
+                        continue;
+                    }
+                    let next_norm = normalize_prompt_text(next_raw);
                     if next_norm.is_empty() {
                         count += 1;
                         continue;
                     }
                     let candidate = format!("{combined}\n{next_norm}");
-                    if *u_norm == candidate {
+                    if *u_key == candidate {
                         combined = candidate;
                         count += 1;
                         break;
-                    } else if u_norm.starts_with(&candidate)
-                        && u_norm.as_bytes().get(candidate.len()) == Some(&b'\n')
+                    } else if u_key.starts_with(&candidate)
+                        && u_key.as_bytes().get(candidate.len()) == Some(&b'\n')
                     {
                         combined = candidate;
                         count += 1;
@@ -3185,7 +3971,7 @@ fn compute_unconsumed_queued_prompts(
                         break;
                     }
                 }
-                if *u_norm == combined {
+                if *u_key == combined {
                     matched_u = Some((uj, count));
                     break;
                 }
@@ -3203,12 +3989,28 @@ fn compute_unconsumed_queued_prompts(
 
     let mut queued_out = Vec::new();
     for ev in &prompted[last_matched_end..] {
+        if is_local_slash_command(&ev.text) {
+            continue;
+        }
         let cleaned = strip_attached_image_markers(&ev.text);
-        let has_img_marker = ev.text.contains("[Attached image:");
+        let has_img_marker = prompt_has_attached_image_marker(&ev.text);
         if cleaned.is_empty() && !has_img_marker {
             continue;
         }
         let age_sec = (now - ev.created_at).num_seconds();
+        // Hard upper age cap even while active so an ancient unmatched prompt never resurrects.
+        if age_sec > MAX_PENDING_OVERLAY_AGE_SECS {
+            continue;
+        }
+        // Once an assistant reply has already been recorded after this prompt was sent (with a
+        // small clock-skew tolerance), this prompt can no longer be "unconsumed pending at bottom".
+        if let Some(last_asst_ts) = latest_assistant_ts {
+            if ev.created_at
+                < last_asst_ts - chrono::Duration::seconds(ASSISTANT_REPLY_CLOCK_SKEW_SECS)
+            {
+                continue;
+            }
+        }
         // Keep showing while agent is actively working/provisioning, or within a 10s grace window
         // for newly submitted prompts before the runtime picks them up.
         if is_active || age_sec <= 10 {
@@ -3251,16 +4053,17 @@ pub(crate) fn echoed_prompt_event_seqs(
         .collect()
 }
 
-/// Drop the prompt events whose transcript entry is already on screen.
+/// Drop the prompt events whose transcript entry is already on screen — and every earlier prompt
+/// event up to `max_echoed_seq`.
 ///
-/// Known by identity, so this runs before `compute_unconsumed_queued_prompts` and spares it the
-/// question entirely. What remains is genuinely awaiting an echo — or predates receipts, in which
-/// case the text matching there is still the only answer available.
+/// Once a newer prompt has already appeared in the transcript, no earlier unmatched `agent.prompted`
+/// event can still be "unconsumed pending at the bottom"; retaining it would leave it as the sole
+/// survivor for `compute_unconsumed_queued_prompts` and resurrect it at the end of the thread.
 pub(crate) fn drop_echoed_prompts(prompted: &mut Vec<PromptEventEntry>, echoed: &HashSet<i64>) {
-    if echoed.is_empty() {
+    let Some(&max_echoed_seq) = echoed.iter().max() else {
         return;
-    }
-    prompted.retain(|p| !echoed.contains(&p.seq));
+    };
+    prompted.retain(|p| p.seq > max_echoed_seq);
 }
 
 fn overlay_unconsumed_prompted_events(
@@ -3268,7 +4071,31 @@ fn overlay_unconsumed_prompted_events(
     spec: &metrodeck_protocol::AgentSessionSpec,
     messages: &mut Vec<TranscriptMessage>,
 ) {
-    let Ok(events) = state.store.list_events_for_entity(&spec.entity_id, 500) else {
+    overlay_unconsumed_prompted_events_with_prior(state, spec, messages, None);
+}
+
+fn overlay_unconsumed_prompted_events_with_prior(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+    messages: &mut Vec<TranscriptMessage>,
+    prior_messages: Option<&[TranscriptMessage]>,
+) {
+    // When the session is Idle / Stopped / Error, never pin stale Claude `live_queue` overlays
+    // (`claude-q-*`, `queued: true`) from a cached transcript parse at the bottom.
+    if matches!(
+        spec.status,
+        metrodeck_protocol::EntityStatus::Idle
+            | metrodeck_protocol::EntityStatus::Stopped
+            | metrodeck_protocol::EntityStatus::Error
+    ) {
+        messages.retain(|m| !(m.queued && m.id.starts_with("claude-q-")));
+    }
+
+    let Ok(events) = state.store.list_events_for_entity_by_types(
+        &spec.entity_id,
+        OVERLAY_EVENT_TYPES,
+        500,
+    ) else {
         return;
     };
 
@@ -3276,34 +4103,57 @@ fn overlay_unconsumed_prompted_events(
     // yet", and that is only answerable exactly once the entries carry their command ids.
     let receipts = receipts_for_agent(&state.store, &spec.entity_id);
     annotate_prompt_receipts(messages, &receipts);
-    let echoed_seqs = echoed_prompt_event_seqs(messages, &receipts);
+    let mut echoed_seqs = echoed_prompt_event_seqs(messages, &receipts);
 
     let mut reset_seq: i64 = 0;
+    let mut retracted_seqs: HashSet<i64> = HashSet::new();
     for ev in &events {
         if ev.entity_id.as_deref() != Some(spec.entity_id.as_str()) {
             continue;
         }
-        if ev.event_type == "agent.integration_updated"
-            || (ev.event_type == "agent.status_changed"
-                && ev
+        match ev.event_type.as_str() {
+            "agent.prompt_retracted" => {
+                if let Some(seq) = ev.payload.get("retracted_seq").and_then(|v| v.as_i64()) {
+                    retracted_seqs.insert(seq);
+                }
+            }
+            "agent.integration_updated"
+            | "agent.session_restarted"
+            | "agent.session_reset"
+            | "agent.restarted" => {
+                reset_seq = reset_seq.max(ev.seq);
+            }
+            "agent.status_changed" => {
+                let is_interrupted = ev
                     .payload
                     .get("interrupted")
                     .and_then(|v| v.as_bool())
-                    == Some(true))
-        {
-            reset_seq = reset_seq.max(ev.seq);
+                    == Some(true);
+                let is_idle = ev
+                    .payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("idle"));
+                if is_interrupted || is_idle {
+                    reset_seq = reset_seq.max(ev.seq);
+                }
+            }
+            _ => {}
         }
     }
 
     let mut prompted: Vec<PromptEventEntry> = Vec::new();
     for ev in events {
-        if ev.seq <= reset_seq || ev.entity_id.as_deref() != Some(spec.entity_id.as_str()) {
+        if ev.seq <= reset_seq
+            || ev.entity_id.as_deref() != Some(spec.entity_id.as_str())
+            || retracted_seqs.contains(&ev.seq)
+        {
             continue;
         }
         if ev.event_type == "agent.prompted" {
             if let Some(p) = ev.payload.get("prompt").and_then(|x| x.as_str()) {
                 let trimmed = p.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !is_local_slash_command(trimmed) {
                     prompted.push(PromptEventEntry {
                         seq: ev.seq,
                         text: trimmed.to_string(),
@@ -3314,8 +4164,67 @@ fn overlay_unconsumed_prompted_events(
         }
     }
 
-    // Anything already echoed is dropped before the text matching below ever sees it.
+    // Anything already echoed (and anything older than the newest echoed prompt) is dropped
+    // before the text matching below ever sees it.
     drop_echoed_prompts(&mut prompted, &echoed_seqs);
+
+    // When `messages` is a tail slice (`prior_messages` is `Some`), prevent prompts that scrolled
+    // past the tail window (`limit + 64`) from ever resurrecting as unechoed `pending-ev-*` items.
+    if !prompted.is_empty() {
+        if let Some(prior) = prior_messages {
+            if !prior.is_empty() {
+                let window_floor_ts = messages
+                    .iter()
+                    .filter_map(|m| m.created_at.as_deref().and_then(parse_transcript_timestamp))
+                    .min()
+                    .or_else(|| {
+                        prior
+                            .iter()
+                            .rev()
+                            .filter_map(|m| {
+                                m.created_at.as_deref().and_then(parse_transcript_timestamp)
+                            })
+                            .next()
+                    });
+                if let Some(floor) = window_floor_ts {
+                    prompted.retain(|p| p.created_at >= floor);
+                }
+                // Handle prompts near the tail-slice boundary (within clock slack) or transcripts
+                // lacking timestamps by checking whether they already echoed inside `prior`.
+                let check_prior_keys = !prompted.is_empty()
+                    && (window_floor_ts.is_none()
+                        || window_floor_ts.is_some_and(|floor| {
+                            let boundary =
+                                floor + chrono::Duration::seconds(RECEIPT_CLOCK_SLACK_SECS);
+                            prompted.iter().any(|p| p.created_at <= boundary)
+                        }));
+                if check_prior_keys {
+                    let prior_user_keys: HashSet<String> = prior
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .map(message_prompt_match_key)
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    for p in &prompted {
+                        let eligible = match window_floor_ts {
+                            None => true,
+                            Some(floor) => {
+                                p.created_at
+                                    <= floor + chrono::Duration::seconds(RECEIPT_CLOCK_SLACK_SECS)
+                            }
+                        };
+                        if eligible {
+                            let pk = prompt_match_key(&p.text);
+                            if !pk.is_empty() && prior_user_keys.contains(&pk) {
+                                echoed_seqs.insert(p.seq);
+                            }
+                        }
+                    }
+                    drop_echoed_prompts(&mut prompted, &echoed_seqs);
+                }
+            }
+        }
+    }
 
     let is_active = spec.status.is_busy();
     let mut queued =
@@ -3401,6 +4310,86 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
     out
 }
 
+const ACP_SEAM_CLOCK_SLACK_SECS: i64 = 30;
+
+/// Compute the starting index on `disk` for tail-only ACP transcript reads so we never slice past
+/// the live ACP session's anchor timestamp (which would corrupt `total_count` and hide disk blocks
+/// belonging to the live-owned turn).
+fn acp_tail_window_start(
+    disk: &[TranscriptMessage],
+    live: &[TranscriptMessage],
+    lim: usize,
+) -> usize {
+    let disk_len = disk.len();
+    let mut window_start =
+        disk_len.saturating_sub(lim.saturating_add(live.len()).saturating_add(64));
+    if window_start == 0 || live.is_empty() {
+        return window_start;
+    }
+    let live_first_ts = live
+        .first()
+        .and_then(|m| m.created_at.as_deref())
+        .and_then(parse_transcript_timestamp)
+        .or_else(|| {
+            live.iter()
+                .filter_map(|m| m.created_at.as_deref().and_then(parse_transcript_timestamp))
+                .next()
+        });
+    if let Some(anchor_ts) = live_first_ts {
+        let safe_floor = anchor_ts - chrono::Duration::seconds(ACP_SEAM_CLOCK_SLACK_SECS);
+        if let Some(first_overlap_idx) = disk.iter().position(|m| {
+            m.created_at
+                .as_deref()
+                .and_then(parse_transcript_timestamp)
+                .is_some_and(|ts| ts >= safe_floor)
+        }) {
+            window_start = window_start.min(first_overlap_idx.saturating_sub(1));
+        }
+    }
+    window_start
+}
+
+fn same_acp_seam_msg(a: &TranscriptMessage, b: &TranscriptMessage) -> bool {
+    if a.role != b.role {
+        return false;
+    }
+    if let (Some(ts_a), Some(ts_b)) = (
+        a.created_at.as_deref().and_then(parse_transcript_timestamp),
+        b.created_at.as_deref().and_then(parse_transcript_timestamp),
+    ) {
+        let max_skew = if a.role == "user" {
+            ACP_SEAM_CLOCK_SLACK_SECS
+        } else {
+            300
+        };
+        if (ts_b - ts_a).num_seconds().abs() > max_skew {
+            return false;
+        }
+    }
+    if a.role == "user" {
+        let ka = message_prompt_match_key(a);
+        let kb = message_prompt_match_key(b);
+        !ka.is_empty() && ka == kb
+    } else {
+        a.text.trim() == b.text.trim()
+    }
+}
+
+fn same_acp_anchor_msg(disk_msg: &TranscriptMessage, anchor: &TranscriptMessage) -> bool {
+    if disk_msg.role != anchor.role {
+        return false;
+    }
+    if anchor.role == "user" {
+        let ka = message_prompt_match_key(anchor);
+        let kd = message_prompt_match_key(disk_msg);
+        !ka.is_empty() && ka == kd
+    } else {
+        let ta = anchor.text.trim();
+        let td = disk_msg.text.trim();
+        !ta.is_empty() && !td.is_empty() && ta == td
+    }
+}
+
 /// Merge the canonical on-disk runtime transcript with the live in-memory ACP stream.
 ///
 /// The two sources describe the same turns at different granularity: the live ACP handle
@@ -3409,10 +4398,11 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
 /// Overlaying the live aggregate onto the disk tail therefore rendered every assistant text
 /// block emitted *before* a tool call twice.
 ///
-/// Instead, pick a single owner per turn: live is authoritative from the first turn it owns
+/// Instead, pick a single owner per turn: live is authoritative from the first message it owns
 /// onward (it is the streaming source of truth), disk is authoritative for everything before.
-/// The cut point is found by timestamp when both sides carry one — robust to repeated identical
-/// prompts — and falls back to matching the anchoring user turn's text.
+/// The cut point anchors on `live.first()` — matching disk's copy of that message within ±30s
+/// using normalized prompt text (for user messages) or trimmed text (for assistant messages) so
+/// slight disk/live timestamp skew never leaves split assistant blocks duplicated across the seam.
 pub(crate) fn merge_acp_disk_and_live_messages(
     disk: Vec<TranscriptMessage>,
     live: Vec<TranscriptMessage>,
@@ -3431,27 +4421,69 @@ pub(crate) fn merge_acp_disk_and_live_messages(
             .map(|dt| dt.with_timezone(&chrono::Utc))
     };
 
-    // Anchor on the first turn the live ACP session owns.
-    let anchor = live.iter().find(|m| m.role == "user").or_else(|| live.first());
-    let Some(anchor) = anchor else {
+    // Anchor on `live.first()` so leading assistant messages (e.g. when `retained` was sliced by
+    // `RETAINED_MAX_MESSAGES`) never get prepended on top of disk's copy of the same messages.
+    let Some(anchor) = live.first() else {
         return disk;
     };
 
-    let cut = parse_ts(anchor)
-        .and_then(|anchor_ts| {
-            // Keep every disk message written before the live session's first message. Disk
-            // entries for the same turn are flushed at or after we recorded it in memory.
-            disk.iter()
-                .position(|m| parse_ts(m).map(|ts| ts >= anchor_ts).unwrap_or(false))
-        })
-        .or_else(|| {
-            let anchor_text = anchor.text.trim();
-            if anchor_text.is_empty() {
-                return None;
-            }
-            disk.iter()
-                .rposition(|m| m.role == anchor.role && m.text.trim() == anchor_text)
-        });
+    let slack = chrono::Duration::seconds(ACP_SEAM_CLOCK_SLACK_SECS);
+    let cut = match parse_ts(anchor) {
+        Some(anchor_ts) => {
+            let min_ts = anchor_ts - slack;
+            let max_ts = anchor_ts + slack;
+            // 1. Prefer an exact role + normalized-content match within ±30s of `anchor_ts`
+            //    (latest match with `ts <= anchor_ts`, else earliest match with `ts > anchor_ts`).
+            //    Cutting right AT disk's copy of the anchoring message drops the entire live-owned
+            //    turn (including any differently-split multi-step assistant blocks) in one shot.
+            let near_exact = disk
+                .iter()
+                .rposition(|m| {
+                    same_acp_anchor_msg(m, anchor)
+                        && parse_ts(m).is_some_and(|ts| ts >= min_ts && ts <= anchor_ts)
+                })
+                .or_else(|| {
+                    disk.iter().position(|m| {
+                        same_acp_anchor_msg(m, anchor)
+                            && parse_ts(m).is_some_and(|ts| ts > anchor_ts && ts <= max_ts)
+                    })
+                });
+            // 2. If `live` starts with an accumulated `assistant` message whose text starts with
+            //    an earlier disk split block within `[anchor_ts - 30s, anchor_ts]`, cut there too.
+            let near_assistant_prefix = if near_exact.is_none() && anchor.role == "assistant" {
+                let anchor_t = anchor.text.trim();
+                if anchor_t.is_empty() {
+                    None
+                } else {
+                    disk.iter().rposition(|m| {
+                        m.role == "assistant"
+                            && !m.text.trim().is_empty()
+                            && anchor_t.starts_with(m.text.trim())
+                            && parse_ts(m).is_some_and(|ts| ts >= min_ts && ts <= anchor_ts)
+                    })
+                }
+            } else {
+                None
+            };
+            near_exact
+                .or(near_assistant_prefix)
+                .or_else(|| {
+                    // 3. Fall back to the first disk entry stamped at or after `anchor_ts`.
+                    disk.iter()
+                        .position(|m| parse_ts(m).is_some_and(|ts| ts >= anchor_ts))
+                })
+                .or_else(|| {
+                    // 4. Only fall back to timestamp-less text anchor when disk carries no
+                    //    timestamps at all; otherwise all of `disk` strictly predates `live`.
+                    if disk.iter().all(|m| parse_ts(m).is_none()) {
+                        disk.iter().rposition(|m| same_acp_anchor_msg(m, anchor))
+                    } else {
+                        None
+                    }
+                })
+        }
+        None => disk.iter().rposition(|m| same_acp_anchor_msg(m, anchor)),
+    };
 
     let mut merged = match cut {
         Some(idx) => disk[..idx].to_vec(),
@@ -3459,13 +4491,6 @@ pub(crate) fn merge_acp_disk_and_live_messages(
     };
 
     // Remove any overlap at the seam before joining.
-    //
-    // The cut above is "the first disk entry at or after the live session's first message", which
-    // steps STRAIGHT OVER the disk copy of that very message whenever the two sides stamp it
-    // differently — Claude writes its own record for the prompt, and the ACP layer stamps its
-    // in-memory copy separately. One second of disagreement is enough: the cut lands on the
-    // assistant reply instead, the disk copy of the prompt is kept, the live copy is appended
-    // after it, and the operator sees their prompt twice with no reply under the second one.
     //
     // Deliberately a seam operation rather than a global dedup: it only ever drops a run of disk
     // entries that the live side is about to restate, so a genuinely repeated prompt earlier in
@@ -3479,18 +4504,15 @@ pub(crate) fn merge_acp_disk_and_live_messages(
 }
 
 /// Length of the longest suffix of `head` that is also a prefix of `tail`, comparing role and
-/// trimmed text — the same turn recorded on both sides.
+/// normalized prompt text (for user messages) or trimmed text (for other roles).
 fn seam_overlap_len(head: &[TranscriptMessage], tail: &[TranscriptMessage]) -> usize {
-    let same = |a: &TranscriptMessage, b: &TranscriptMessage| {
-        a.role == b.role && a.text.trim() == b.text.trim()
-    };
     let max = head.len().min(tail.len());
     // Longest first: a two-turn overlap must not be reported as a one-turn overlap.
     (1..=max)
         .rev()
         .find(|&n| {
             let h = &head[head.len() - n..];
-            h.iter().zip(tail.iter()).all(|(a, b)| same(a, b))
+            h.iter().zip(tail.iter()).all(|(a, b)| same_acp_seam_msg(a, b))
         })
         .unwrap_or(0)
 }
@@ -4244,6 +5266,46 @@ mod tests {
         let agy_done = r#"{"type":"PLANNER_RESPONSE","status":"DONE","response":"Finished."}"#;
         let st5 = parse_agy_jsonl_turn_state_str(agy_done, 100);
         assert!(st5.active_activity.is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_tail_accepts_non_empty_tool_heavy_slice_without_full_file_fallback() {
+        let dir = std::env::temp_dir().join(format!("ae-cold-tail-heavy-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tool-heavy-session.jsonl");
+
+        // Write a >5 MB Claude JSONL file where each message is ~600 KB (tool-heavy logs),
+        // so even the 4 MB expanded tail only holds ~6 messages (well below a requested `limit=50`).
+        // Cold tail loading MUST accept this non-empty slice instead of rejecting to a full-file scan.
+        let big_payload = "T".repeat(600_000);
+        let mut buf = String::with_capacity(6_200_000);
+        for i in 0..10 {
+            buf.push_str(&format!(
+                "{{\"type\":\"user\",\"timestamp\":\"2026-12-15T00:00:01Z\",\"message\":{{\"content\":\"heavy-turn-{i} {big_payload}\"}}}}\n"
+            ));
+        }
+        assert!(buf.len() as u64 > TAIL_COLD_LOAD_EXPANDED_WINDOW_BYTES);
+        std::fs::write(&path, &buf).unwrap();
+
+        let direct_tail = parse_tail_slice_cold_sync(&path, &TranscriptCacheKind::Claude, 50)
+            .expect("non-empty tool-heavy tail slice must NOT be rejected when msgs.len() < min_messages");
+        assert!(!direct_tail.is_empty());
+        assert!(direct_tail.len() < 50);
+        assert!(direct_tail.last().unwrap().text.starts_with("heavy-turn-9"));
+
+        let (tail_msgs, is_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-tool-heavy".into(),
+            Some(50),
+        )
+        .await
+        .unwrap();
+        assert!(is_partial, "expected fast tail-only cold response even with <50 messages in tail");
+        assert!(!tail_msgs.is_empty());
+        assert!(tail_msgs.last().unwrap().text.starts_with("heavy-turn-9"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -5111,7 +6173,7 @@ mod overlay_wiring_tests {
     }
 
     #[tokio::test]
-    async fn tail_cold_load_returns_partial_slice_immediately_and_hydrates_full_cache() {
+    async fn tail_cold_load_returns_partial_slice_lazily_and_hydrates_on_demand() {
         let dir = std::env::temp_dir().join(format!("ae-cold-tail-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("huge-session.jsonl");
@@ -5121,14 +6183,14 @@ mod overlay_wiring_tests {
         let mut buf = String::with_capacity(2_500_000);
         for i in 0..600 {
             buf.push_str(&format!(
-                "{{\"type\":\"user\",\"timestamp\":\"2026-12-15T00:00:01Z\",\"message\":{{\"content\":\"turn-{i} {pad}\"}}}}\n"
+                "{{\"type\":\"user\",\"uuid\":\"u-{i}\",\"timestamp\":\"2026-12-15T00:00:01Z\",\"message\":{{\"content\":\"turn-{i} {pad}\"}}}}\n"
             ));
         }
         assert!(buf.len() as u64 > TAIL_COLD_LOAD_MIN_BYTES);
         std::fs::write(&path, &buf).unwrap();
 
         // First cold open with a tail limit should return immediately with `is_partial = true`
-        // and include the very latest turn (`turn-599`).
+        // and include the very latest turn (`turn-599`), WITHOUT eagerly populating the full cache.
         let (tail_msgs, is_partial) = load_cached_or_tail_transcript(
             path.clone(),
             AgentRuntime::Claude,
@@ -5137,33 +6199,927 @@ mod overlay_wiring_tests {
         )
         .await
         .unwrap();
-        assert!(is_partial, "expected fast tail-only cold response for >2MB uncached file");
+        assert!(is_partial, "expected fast tail-only cold response for >512KiB uncached file");
         assert!(tail_msgs.len() >= 25);
         assert!(tail_msgs.last().unwrap().text.starts_with("turn-599"));
+        assert!(
+            probe_transcript_cache(&path, &TranscriptCacheKind::Claude)
+                == TranscriptCacheProbe::ColdIdle,
+            "tail-only open must NOT populate parsed_transcript_cache()"
+        );
 
-        // Wait briefly for the background full-cache hydration task to finish, then confirm
-        // the next call serves the complete warm cache (`is_partial = false`, 600 messages).
-        let mut hydrated = false;
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let (msgs, partial) = load_cached_or_tail_transcript(
-                path.clone(),
-                AgentRuntime::Claude,
-                "agt-huge".into(),
-                Some(25),
-            )
-            .await
-            .unwrap();
-            if !partial {
-                assert_eq!(msgs.len(), 600);
-                assert!(msgs.first().unwrap().text.starts_with("turn-0 "));
-                assert!(msgs.last().unwrap().text.starts_with("turn-599 "));
-                hydrated = true;
-                break;
-            }
-        }
-        assert!(hydrated, "background full-cache hydration should complete promptly");
+        // Requesting full hydration (`tail_limit = None`, e.g. on scroll-up / `before_id`)
+        // populates `parsed_transcript_cache()`, after which subsequent tail-limited calls hit
+        // the warm full cache (`is_partial = false`, 600 messages).
+        let (full_msgs, full_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-huge".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!full_partial);
+        assert_eq!(full_msgs.len(), 600);
+        assert!(full_msgs.first().unwrap().text.starts_with("turn-0 "));
+        assert!(full_msgs.last().unwrap().text.starts_with("turn-599 "));
+
+        let (warm_msgs, warm_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-huge".into(),
+            Some(25),
+        )
+        .await
+        .unwrap();
+        assert!(!warm_partial, "subsequent tail open should serve warm full cache");
+        assert!(Arc::ptr_eq(&full_msgs, &warm_msgs));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lazy_tail_cache_skips_full_hydration_hits_lru_and_invalidates_on_append() {
+        let dir = std::env::temp_dir().join(format!("ae-tail-lru-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lazy-600k.jsonl");
+
+        // Write a >= 512 KiB (~650 KiB) Claude JSONL file with 200 turns.
+        let pad = "y".repeat(3_200);
+        let mut buf = String::with_capacity(700_000);
+        for i in 0..200 {
+            buf.push_str(&format!(
+                "{{\"type\":\"user\",\"uuid\":\"msg-{i}\",\"timestamp\":\"2026-12-16T00:00:01Z\",\"message\":{{\"content\":\"turn-{i} {pad}\"}}}}\n"
+            ));
+        }
+        assert!(buf.len() as u64 >= TAIL_COLD_LOAD_MIN_BYTES);
+        std::fs::write(&path, &buf).unwrap();
+
+        // 1. First open with tail_limit=Some(75) returns partial=true WITHOUT populating full cache.
+        let (first_tail, first_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-lazy".into(),
+            Some(75),
+        )
+        .await
+        .unwrap();
+        assert!(first_partial, "expected partial=true on >= 512 KiB file");
+        assert!(first_tail.last().unwrap().text.starts_with("turn-199 "));
+
+        // Wait briefly to confirm no background task populates `parsed_transcript_cache()`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            probe_transcript_cache(&path, &TranscriptCacheKind::Claude)
+                == TranscriptCacheProbe::ColdIdle,
+            "full parsed_transcript_cache() must remain cold after tail-only load"
+        );
+
+        // 2. Second tail_limit=Some(75) call on unchanged file hits parsed_tail_cache() (same Arc).
+        let (second_tail, second_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-lazy".into(),
+            Some(75),
+        )
+        .await
+        .unwrap();
+        assert!(second_partial);
+        assert!(
+            Arc::ptr_eq(&first_tail, &second_tail),
+            "expected identical Arc from parsed_tail_cache() hit"
+        );
+
+        // 3. Appending a new line invalidates the tail cache entry and returns the updated tail.
+        use std::io::Write;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"user\",\"uuid\":\"msg-200\",\"timestamp\":\"2026-12-16T00:01:00Z\",\"message\":{{\"content\":\"turn-200 appended\"}}}}"
+            )
+            .unwrap();
+        }
+        let (third_tail, third_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-lazy".into(),
+            Some(75),
+        )
+        .await
+        .unwrap();
+        assert!(third_partial);
+        assert!(
+            !Arc::ptr_eq(&first_tail, &third_tail),
+            "appending to file must invalidate parsed_tail_cache() entry"
+        );
+        assert_eq!(third_tail.last().unwrap().id, "claude-msg-200");
+        assert_eq!(third_tail.last().unwrap().text, "turn-200 appended");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod messaging_hardening_tests {
+    use super::*;
+    use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus};
+
+    fn test_state_and_spec(tag: &str, status: EntityStatus) -> (AppState, AgentSessionSpec) {
+        let tmp = std::env::temp_dir().join(format!("ae-hardening-{tag}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let spec = AgentSessionSpec {
+            entity_id: format!("agent-hardening-{tag}-{}", uuid::Uuid::now_v7()),
+            name: "Hardening Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status,
+            conversation_id: None,
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            lockai_session_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            created_at: None,
+            updated_at: Utc::now(),
+        };
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        (state, spec)
+    }
+
+    fn mk_msg(id: &str, role: &str, text: &str, created_at: Option<String>) -> TranscriptMessage {
+        TranscriptMessage {
+            id: id.into(),
+            role: role.into(),
+            text: text.into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at,
+            queued: false,
+            images: vec![],
+            command_id: None,
+        }
+    }
+
+    fn ts_iso(ts: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(ts)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn drop_echoed_prompts_retires_all_earlier_unmatched_events_up_to_max_echoed_seq() {
+        let now = Utc::now();
+        let mut prompted = vec![
+            PromptEventEntry { seq: 10, text: "ancient unmatched".into(), created_at: now },
+            PromptEventEntry { seq: 20, text: "newer echoed".into(), created_at: now },
+            PromptEventEntry { seq: 30, text: "genuinely pending".into(), created_at: now },
+        ];
+        drop_echoed_prompts(&mut prompted, &HashSet::from([20]));
+        let remaining: Vec<i64> = prompted.iter().map(|p| p.seq).collect();
+        assert_eq!(
+            remaining,
+            vec![30],
+            "earlier unmatched seq 10 must be retired once seq 20 is echoed"
+        );
+    }
+
+    #[test]
+    fn overlay_skips_local_slash_commands_retracted_and_older_unmatched_even_behind_noise() {
+        let (state, spec) = test_state_and_spec("watermark-noise", EntityStatus::Working);
+
+        let _compact_seq = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "/compact" }),
+            )
+            .unwrap()
+            .seq;
+        let _goal_seq = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "/GOAL finish audit" }),
+            )
+            .unwrap()
+            .seq;
+        let _older_unmatched_seq = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "old never echoed prompt" }),
+            )
+            .unwrap()
+            .seq;
+        let echoed_seq = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "latest echoed prompt" }),
+            )
+            .unwrap()
+            .seq;
+        record_prompt_receipt(
+            &state.store,
+            &spec.entity_id,
+            "cmd-latest",
+            "latest echoed prompt",
+            Some(echoed_seq),
+        );
+        let retracted_seq = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "retracted prompt" }),
+            )
+            .unwrap()
+            .seq;
+        state
+            .store
+            .append_event(
+                "agent.prompt_retracted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "retracted_seq": retracted_seq }),
+            )
+            .unwrap();
+
+        // Flood with 600 noisy transcript update events so unfiltered 500-event reads would miss
+        // the earlier lifecycle events.
+        for i in 0..600 {
+            state
+                .store
+                .append_event(
+                    "agent.transcript_updated",
+                    Some(spec.entity_id.clone()),
+                    None,
+                    json!({ "tick": i }),
+                )
+                .unwrap();
+        }
+
+        let mut messages = vec![mk_msg(
+            "m-latest",
+            "user",
+            "latest echoed prompt",
+            Some(Utc::now().to_rfc3339()),
+        )];
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        assert_eq!(
+            messages.len(),
+            1,
+            "no stale, slash-command, or retracted pending-ev-* should resurrect: {messages:#?}"
+        );
+        assert_eq!(messages[0].command_id.as_deref(), Some("cmd-latest"));
+    }
+
+    #[test]
+    fn paginate_arc_with_overlay_does_not_resurrect_prompt_scrolled_past_tail_window() {
+        let (state, spec) = test_state_and_spec("tail-floor", EntityStatus::Working);
+        let base = Utc::now();
+
+        // Prompted event stamped at `base`.
+        state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "scrolled off prompt" }),
+            )
+            .unwrap();
+
+        // Build an 80-message transcript where message 0 is the scrolled-off prompt and the
+        // tail window (`limit=10` -> `window_start = 80 - 74 = 6`) starts strictly after `base`.
+        let mut all = Vec::new();
+        all.push(mk_msg(
+            "u-0",
+            "user",
+            "scrolled off prompt",
+            Some((base + chrono::Duration::seconds(1)).to_rfc3339()),
+        ));
+        for i in 1..80 {
+            let role = if i % 2 == 1 { "assistant" } else { "user" };
+            all.push(mk_msg(
+                &format!("m-{i}"),
+                role,
+                &format!("turn {i}"),
+                Some((base + chrono::Duration::seconds(10 + i as i64)).to_rfc3339()),
+            ));
+        }
+
+        let (page, total_count, _start, has_more) =
+            paginate_arc_with_overlay(&state, &spec, Arc::new(all), Some(10), None, None);
+        assert!(has_more);
+        assert_eq!(total_count, 80);
+        assert!(
+            page.iter().all(|m| !m.id.starts_with("pending-ev-")),
+            "scrolled-off prompt must not resurrect at the bottom: {page:#?}"
+        );
+    }
+
+    #[test]
+    fn compute_unconsumed_enforces_max_age_assistant_cutoff_and_repeated_yes_timestamps() {
+        let now = Utc::now();
+
+        // 1. Prompt older than MAX_PENDING_OVERLAY_AGE_SECS (180s) must never resurrect even when active.
+        let ancient = vec![PromptEventEntry {
+            seq: 1,
+            text: "ancient prompt".into(),
+            created_at: now - chrono::Duration::seconds(240),
+        }];
+        let out_ancient = compute_unconsumed_queued_prompts(&[], &ancient, true, now);
+        assert!(out_ancient.is_empty(), "ancient prompt resurrected: {out_ancient:#?}");
+
+        // 2. Prompt predating a subsequent assistant reply must not stay overlaid even when active.
+        let replied_msgs = vec![mk_msg(
+            "a-1",
+            "assistant",
+            "done",
+            Some((now - chrono::Duration::seconds(5)).to_rfc3339()),
+        )];
+        let older_than_reply = vec![PromptEventEntry {
+            seq: 2,
+            text: "already answered".into(),
+            created_at: now - chrono::Duration::seconds(20),
+        }];
+        let out_replied =
+            compute_unconsumed_queued_prompts(&replied_msgs, &older_than_reply, true, now);
+        assert!(
+            out_replied.is_empty(),
+            "prompt predating assistant reply resurrected: {out_replied:#?}"
+        );
+
+        // 3. Repeated "yes": an older "yes" from 20 minutes ago must not greedily steal the
+        //    echo of a newer "yes" and leave the newer one stranded as pending.
+        let repeated_prompted = vec![
+            PromptEventEntry {
+                seq: 10,
+                text: "yes".into(),
+                created_at: now - chrono::Duration::seconds(1200),
+            },
+            PromptEventEntry {
+                seq: 20,
+                text: "yes".into(),
+                created_at: now - chrono::Duration::seconds(5),
+            },
+        ];
+        let recent_echo = vec![mk_msg(
+            "u-new",
+            "user",
+            "yes",
+            Some((now - chrono::Duration::seconds(4)).to_rfc3339()),
+        )];
+        let out_repeated =
+            compute_unconsumed_queued_prompts(&recent_echo, &repeated_prompted, true, now);
+        assert!(
+            out_repeated.is_empty(),
+            "older 'yes' stole newer 'yes' echo and stranded pending-ev-20: {out_repeated:#?}"
+        );
+
+        // 4. Reverse: a brand-new "yes" must NOT falsely match a 20-minute-old "yes" echo.
+        let old_echo = vec![mk_msg(
+            "u-old",
+            "user",
+            "yes",
+            Some((now - chrono::Duration::seconds(1200)).to_rfc3339()),
+        )];
+        let fresh_prompted = vec![PromptEventEntry {
+            seq: 30,
+            text: "yes".into(),
+            created_at: now - chrono::Duration::seconds(2),
+        }];
+        let out_fresh = compute_unconsumed_queued_prompts(&old_echo, &fresh_prompted, true, now);
+        assert_eq!(out_fresh.len(), 1);
+        assert_eq!(out_fresh[0].id, "pending-ev-30");
+    }
+
+    #[test]
+    fn overlay_suppresses_retracted_seq_while_preserving_unretracted_prompt() {
+        let (state, spec) = test_state_and_spec("retract", EntityStatus::Working);
+
+        let seq1 = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "aborted send" }),
+            )
+            .unwrap()
+            .seq;
+        let seq2 = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "live send" }),
+            )
+            .unwrap()
+            .seq;
+        state
+            .store
+            .append_event(
+                "agent.prompt_retracted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "retracted_seq": seq1 }),
+            )
+            .unwrap();
+
+        let mut messages = vec![];
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, format!("pending-ev-{seq2}"));
+        assert_eq!(messages[0].text, "live send");
+    }
+
+    #[test]
+    fn overlay_advances_reset_seq_on_idle_status_change_and_keeps_post_idle_prompts() {
+        let (state, mut spec) = test_state_and_spec("idle-reset", EntityStatus::Working);
+
+        let _seq1 = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "finished turn prompt" }),
+            )
+            .unwrap()
+            .seq;
+        state
+            .store
+            .append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "status": EntityStatus::Idle }),
+            )
+            .unwrap();
+
+        // Finished turn prompt before `status: idle` is retired even if polled shortly after.
+        spec.status = EntityStatus::Idle;
+        let mut messages = vec![];
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+        assert!(
+            messages.is_empty(),
+            "prompt before idle transition must be retired: {messages:#?}"
+        );
+
+        // A new prompt sent AFTER the idle transition is still shown during the 10s grace window.
+        let seq_post = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                json!({ "agent_id": spec.entity_id, "prompt": "fresh post-idle prompt" }),
+            )
+            .unwrap()
+            .seq;
+        let mut after_msgs = vec![];
+        overlay_unconsumed_prompted_events(&state, &spec, &mut after_msgs);
+        assert_eq!(after_msgs.len(), 1);
+        assert_eq!(after_msgs[0].id, format!("pending-ev-{seq_post}"));
+        assert_eq!(after_msgs[0].text, "fresh post-idle prompt");
+    }
+
+    #[test]
+    fn claude_live_queue_handles_attachments_xml_removals_completion_interrupt_and_idle() {
+        // 1. `attachment` `queued_command` without a preceding `remove` clears `live_queue`.
+        let jsonl_att = r#"
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:01Z","content":"alpha"}
+{"type":"attachment","timestamp":"2026-12-16T10:00:02Z","attachment":{"type":"queued_command","prompt":"alpha","timestamp":"2026-12-16T10:00:01Z"}}
+"#;
+        let msgs_att = parse_claude_transcript_str(jsonl_att).unwrap();
+        assert_eq!(msgs_att.len(), 1, "expected single absorbed message: {msgs_att:#?}");
+        assert!(!msgs_att[0].queued);
+        assert_eq!(msgs_att[0].text, "alpha");
+
+        // 2. `<task-notification>` `remove`/`dequeue` must NOT fall through to FIFO and steal a real prompt.
+        let jsonl_xml = r#"
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:01Z","content":"real user prompt"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:02Z","content":"<task-notification>bg done</task-notification>"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-12-16T10:00:03Z","content":"<task-notification>bg done</task-notification>"}
+"#;
+        let msgs_xml = parse_claude_transcript_str(jsonl_xml).unwrap();
+        assert_eq!(msgs_xml.len(), 1, "xml remove stole real queued prompt: {msgs_xml:#?}");
+        assert!(msgs_xml[0].queued);
+        assert_eq!(msgs_xml[0].text, "real user prompt");
+
+        // 3. Stale `enqueue` followed by a completed assistant turn (`end_turn`) is evicted.
+        let jsonl_done = r#"
+{"type":"user","timestamp":"2026-12-16T10:00:00Z","message":{"role":"user","content":"start"}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:01Z","content":"stale queued"}
+{"type":"assistant","timestamp":"2026-12-16T10:00:02Z","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"assistant","timestamp":"2026-12-16T10:00:05Z","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"All done."}]}}
+"#;
+        let msgs_done = parse_claude_transcript_str(jsonl_done).unwrap();
+        assert!(
+            msgs_done.iter().all(|m| !m.queued),
+            "stale queue entry survived completed assistant turn: {msgs_done:#?}"
+        );
+
+        // 4. Mid-turn `tool_use` keeps genuinely in-flight queued prompt intact.
+        let jsonl_mid = r#"
+{"type":"user","timestamp":"2026-12-16T10:00:00Z","message":{"role":"user","content":"start"}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:01Z","content":"in flight"}
+{"type":"assistant","timestamp":"2026-12-16T10:00:02Z","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}
+"#;
+        let msgs_mid = parse_claude_transcript_str(jsonl_mid).unwrap();
+        assert_eq!(msgs_mid.iter().filter(|m| m.queued).count(), 1);
+        assert_eq!(msgs_mid.last().unwrap().text, "in flight");
+
+        // 5. `[Request interrupted by user]` evicts prior `live_queue` entries.
+        let jsonl_int = r#"
+{"type":"user","timestamp":"2026-12-16T10:00:00Z","message":{"role":"user","content":"start"}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-16T10:00:01Z","content":"aborted queued"}
+{"type":"user","timestamp":"2026-12-16T10:00:03Z","message":{"role":"user","content":"[Request interrupted by user]"}}
+"#;
+        let msgs_int = parse_claude_transcript_str(jsonl_int).unwrap();
+        assert!(
+            msgs_int.iter().all(|m| !m.queued),
+            "queued prompt survived user interrupt: {msgs_int:#?}"
+        );
+
+        // 6. Overlay strips cached `claude-q-*` entries when session status is Idle.
+        let (state, spec_idle) = test_state_and_spec("claude-idle-q", EntityStatus::Idle);
+        let mut cached_with_q = msgs_mid;
+        overlay_unconsumed_prompted_events(&state, &spec_idle, &mut cached_with_q);
+        assert!(
+            cached_with_q.iter().all(|m| !(m.queued && m.id.starts_with("claude-q-"))),
+            "cached claude-q-* entry must not render while agent is Idle: {cached_with_q:#?}"
+        );
+    }
+
+    #[test]
+    fn normalize_strips_system_notices_image_only_receipts_work_and_timeless_messages_are_bounded() {
+        assert_eq!(
+            normalize_prompt_text(
+                "[MetroDeck System Notice: Project Git Pipeline was switched to DIRECT mode.]\n\nship it"
+            ),
+            "ship it"
+        );
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = format!("agent-img-rcpt-{}", uuid::Uuid::now_v7());
+
+        // Image-only prompt must still record a receipt and match an image-only echo.
+        record_prompt_receipt(
+            &store,
+            &agent,
+            "cmd-img-only",
+            "[Attached image: /tmp/uploads/only.png]",
+            Some(101),
+        );
+        // System-notice-prefixed prompt must match its stripped echo.
+        record_prompt_receipt(
+            &store,
+            &agent,
+            "cmd-notice",
+            "[MetroDeck System Notice: switched to DIRECT.]\n\nrun build",
+            Some(102),
+        );
+
+        let receipts = receipts_for_agent(&store, &agent);
+        assert_eq!(receipts.len(), 2, "image-only prompt receipt must not be dropped");
+
+        let now_str = Utc::now().to_rfc3339();
+        let mut msgs = vec![
+            TranscriptMessage {
+                images: vec!["data:image/png;base64,AAAA".into()],
+                ..mk_msg("u-img", "user", "", Some(now_str.clone()))
+            },
+            mk_msg("u-txt", "user", "run build", Some(now_str)),
+        ];
+        annotate_prompt_receipts(&mut msgs, &receipts);
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-img-only"));
+        assert_eq!(msgs[1].command_id.as_deref(), Some("cmd-notice"));
+
+        // `created_at: None` user message followed by an earlier assistant reply must NOT be
+        // hijacked by a brand-new receipt from 30 minutes later.
+        let mut old_timeless = vec![
+            mk_msg("u-old-none", "user", "yes", None),
+            mk_msg("a-old", "assistant", "done", Some("2026-12-16T10:00:05Z".into())),
+        ];
+        let new_rcpt = PromptReceipt {
+            command_id: "cmd-new-yes".into(),
+            prompt_norm: "yes".into(),
+            delivered_at: ts_iso("2026-12-16T10:30:00Z"),
+            event_seq: Some(200),
+        };
+        annotate_prompt_receipts(&mut old_timeless, &[new_rcpt.clone()]);
+        assert_eq!(
+            old_timeless[0].command_id, None,
+            "new receipt hijacked an old created_at: None message followed by an earlier reply"
+        );
+
+        // When the subsequent message is at or after `delivered_at - slack`, claiming still works.
+        let mut recent_timeless = vec![
+            mk_msg("u-recent-none", "user", "yes", None),
+            mk_msg(
+                "a-recent",
+                "assistant",
+                "working",
+                Some("2026-12-16T10:30:02Z".into()),
+            ),
+        ];
+        annotate_prompt_receipts(&mut recent_timeless, &[new_rcpt]);
+        assert_eq!(recent_timeless[0].command_id.as_deref(), Some("cmd-new-yes"));
+    }
+
+    #[test]
+    fn acp_merge_deduplicates_multi_step_turn_leading_assistant_system_notice_and_tail_slice() {
+        // 1. Multi-step turn where disk stamped prompt earlier than live AND split assistant blocks.
+        let disk_multi = vec![
+            mk_msg("d-0", "user", "old", Some("2026-12-16T09:00:00Z".into())),
+            mk_msg("d-1", "assistant", "old reply", Some("2026-12-16T09:00:05Z".into())),
+            mk_msg("d-2", "user", "Q", Some("2026-12-16T10:00:00Z".into())),
+            mk_msg("d-3", "assistant", "step 1", Some("2026-12-16T10:00:01Z".into())),
+            mk_msg("d-4", "assistant", "step 2", Some("2026-12-16T10:00:05Z".into())),
+        ];
+        let live_multi = vec![
+            mk_msg("l-0", "user", "Q", Some("2026-12-16T10:00:02Z".into())),
+            mk_msg("l-1", "assistant", "step 1\n\nstep 2", Some("2026-12-16T10:00:02Z".into())),
+        ];
+        let merged_multi = merge_acp_disk_and_live_messages(disk_multi, live_multi);
+        assert_eq!(merged_multi.len(), 4, "multi-step turn duplicated: {merged_multi:#?}");
+        assert_eq!(merged_multi.iter().filter(|m| m.text == "Q").count(), 1);
+        assert_eq!(merged_multi[3].text, "step 1\n\nstep 2");
+
+        // 2. Leading assistant message in `live` does not duplicate disk's assistant message.
+        let disk_lead = vec![
+            mk_msg("d-0", "user", "Q1", Some("2026-12-16T10:00:00Z".into())),
+            mk_msg("d-1", "assistant", "A1", Some("2026-12-16T10:00:05Z".into())),
+            mk_msg("d-2", "user", "Q2", Some("2026-12-16T10:01:00Z".into())),
+            mk_msg("d-3", "assistant", "A2", Some("2026-12-16T10:01:05Z".into())),
+        ];
+        let live_lead = vec![
+            mk_msg("l-0", "assistant", "A1", Some("2026-12-16T10:00:06Z".into())),
+            mk_msg("l-1", "user", "Q2", Some("2026-12-16T10:01:01Z".into())),
+            mk_msg("l-2", "assistant", "A2", Some("2026-12-16T10:01:05Z".into())),
+        ];
+        let merged_lead = merge_acp_disk_and_live_messages(disk_lead, live_lead);
+        assert_eq!(merged_lead.len(), 4, "leading live assistant duplicated: {merged_lead:#?}");
+        assert_eq!(merged_lead.iter().filter(|m| m.text == "A1").count(), 1);
+
+        // 3. System-notice normalization across disk/live seam prevents duplicate user bubbles.
+        let disk_notice = vec![
+            mk_msg(
+                "d-n0",
+                "user",
+                "[MetroDeck System Notice: Project Git Pipeline was switched to DIRECT mode.]\n\nship it",
+                Some("2026-12-16T10:00:00Z".into()),
+            ),
+            mk_msg("d-n1", "assistant", "shipped", Some("2026-12-16T10:00:05Z".into())),
+        ];
+        let live_notice = vec![
+            mk_msg("l-n0", "user", "ship it", Some("2026-12-16T10:00:01Z".into())),
+            mk_msg("l-n1", "assistant", "shipped", Some("2026-12-16T10:00:05Z".into())),
+        ];
+        let merged_notice = merge_acp_disk_and_live_messages(disk_notice, live_notice);
+        assert_eq!(merged_notice.len(), 2, "system-notice seam duplicated: {merged_notice:#?}");
+
+        // 4. ACP tail-slice never slices past `live_first_ts` and preserves exact `total_count`.
+        let base_old = ts_iso("2026-12-16T09:00:00Z");
+        let base_live = ts_iso("2026-12-16T10:00:00Z");
+        let mut big_disk = Vec::new();
+        for i in 0..40 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            big_disk.push(mk_msg(
+                &format!("old-{i}"),
+                role,
+                &format!("old msg {i}"),
+                Some((base_old + chrono::Duration::seconds(i as i64)).to_rfc3339()),
+            ));
+        }
+        big_disk.push(mk_msg(
+            "live-u",
+            "user",
+            "big turn",
+            Some(base_live.to_rfc3339()),
+        ));
+        for i in 0..109 {
+            big_disk.push(mk_msg(
+                &format!("split-{i}"),
+                "assistant",
+                &format!("tool block {i}"),
+                Some((base_live + chrono::Duration::seconds(1 + i as i64)).to_rfc3339()),
+            ));
+        }
+        let live_tail = vec![
+            mk_msg(
+                "l-u",
+                "user",
+                "big turn",
+                Some((base_live + chrono::Duration::seconds(2)).to_rfc3339()),
+            ),
+            mk_msg(
+                "l-a",
+                "assistant",
+                "final aggregated answer",
+                Some((base_live + chrono::Duration::seconds(120)).to_rfc3339()),
+            ),
+        ];
+
+        let ws = acp_tail_window_start(&big_disk, &live_tail, 25);
+        assert!(
+            ws <= 40,
+            "window_start ({ws}) sliced past live turn start (index 40)"
+        );
+        let tail_merged = merge_acp_disk_and_live_messages(big_disk[ws..].to_vec(), live_tail.clone());
+        let full_merged = merge_acp_disk_and_live_messages(big_disk, live_tail);
+        assert_eq!(
+            ws + tail_merged.len(),
+            full_merged.len(),
+            "ACP tail-slice corrupted total_count"
+        );
+        assert_eq!(tail_merged.last().unwrap().text, "final aggregated answer");
+    }
+
+    #[test]
+    fn paginate_before_id_resolves_canonical_index_and_returns_preceding_page() {
+        let (state, spec) = test_state_and_spec("before-id", EntityStatus::Idle);
+        let base = ts_iso("2026-12-16T10:00:00Z");
+        let mut all = Vec::new();
+        for i in 0..120 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            all.push(mk_msg(
+                &format!("agy-{i}"),
+                role,
+                &format!("message {i}"),
+                Some((base + chrono::Duration::seconds(i as i64)).to_rfc3339()),
+            ));
+        }
+        let all_arc = Arc::new(all);
+
+        // Anchor at message index 85 (`agy-85`), limit 30 -> indices 55..85
+        let (page, total_count, start_index, has_more) = paginate_arc_with_overlay(
+            &state,
+            &spec,
+            Arc::clone(&all_arc),
+            Some(30),
+            None,
+            Some("agy-85"),
+        );
+        assert_eq!(total_count, 120);
+        assert_eq!(start_index, 55);
+        assert!(has_more);
+        assert_eq!(page.len(), 30);
+        assert_eq!(page.first().unwrap().id, "agy-55");
+        assert_eq!(page.last().unwrap().id, "agy-84");
+
+        // Anchor near beginning (`agy-12`), limit 30 -> indices 0..12, has_more = false
+        let (head_page, head_total, head_start, head_more) = paginate_arc_with_overlay(
+            &state,
+            &spec,
+            Arc::clone(&all_arc),
+            Some(30),
+            None,
+            Some("agy-12"),
+        );
+        assert_eq!(head_total, 120);
+        assert_eq!(head_start, 0);
+        assert!(!head_more);
+        assert_eq!(head_page.len(), 12);
+        assert_eq!(head_page.first().unwrap().id, "agy-0");
+        assert_eq!(head_page.last().unwrap().id, "agy-11");
+
+        // Missing anchor falls back gracefully to `len - limit` (120 - 30 = 90) -> indices 60..90
+        let (fb_page, fb_total, fb_start, fb_more) = paginate_arc_with_overlay(
+            &state,
+            &spec,
+            Arc::clone(&all_arc),
+            Some(30),
+            None,
+            Some("nonexistent-tail-id"),
+        );
+        assert_eq!(fb_total, 120);
+        assert_eq!(fb_start, 60);
+        assert!(fb_more);
+        assert_eq!(fb_page.len(), 30);
+        assert_eq!(fb_page.first().unwrap().id, "agy-60");
+        assert_eq!(fb_page.last().unwrap().id, "agy-89");
+    }
+
+    #[test]
+    fn unwrap_claude_pasted_content_tags_handles_id_closing_standard_and_mixed_text() {
+        // Exact Claude Code tmux bracketed-paste format with id repeated on closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="c103">fix the login bug</pasted_content id="c103">"#
+            ),
+            "fix the login bug"
+        );
+        // Standard XML closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="a1b2">multi\nline\npaste</pasted_content>"#
+            ),
+            r#"multi\nline\npaste"#
+        );
+        // Mixed prose + multiple pasted blocks
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"Check this: <pasted_content id="c103">first block</pasted_content id="c103"> and <pasted_content id="d404">second block</pasted_content id="d404">!"#
+            ),
+            "Check this: first block and second block!"
+        );
+        // Unclosed tag at EOF
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(r#"<pasted_content id="f900">unclosed text"#),
+            "unclosed text"
+        );
+        // Plain text untouched
+        assert_eq!(
+            unwrap_claude_pasted_content_tags("normal user message"),
+            "normal user message"
+        );
+        // Full Claude JSONL transcript parsing + prompt_match_key dedup
+        let jsonl = concat!(
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-26T10:00:00Z","message":{"role":"user","content":"<pasted_content id=\"c103\">hello from tmux paste</pasted_content id=\"c103\">"}}"#,
+            "\n",
+            r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-26T10:00:05Z","content":"<pasted_content id=\"b202\">queued follow up</pasted_content id=\"b202\">"}"#,
+            "\n"
+        );
+        let msgs = parse_claude_transcript_str(jsonl).expect("parse claude jsonl");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "hello from tmux paste");
+        assert!(!msgs[0].queued);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].text, "queued follow up");
+        assert!(msgs[1].queued);
+        assert_eq!(
+            prompt_match_key(r#"<pasted_content id="c103">hello from tmux paste</pasted_content id="c103">"#),
+            prompt_match_key("hello from tmux paste")
+        );
+    }
+
+    #[test]
+    fn transcript_discovery_rejects_traversal_conversation_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-transcript-cid-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let brain = tmp.join(".gemini").join("antigravity-cli").join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        let claude_projs = tmp.join("projects").join("p1");
+        std::fs::create_dir_all(&claude_projs).unwrap();
+        // Plant an out-of-tree target file that traversal `../secret` would hit if unvalidated
+        std::fs::write(tmp.join("projects").join("secret.jsonl"), "{}\n").unwrap();
+
+        let empty_claimed = HashSet::new();
+        for bad in ["../secret", "..", "a/b", r"a\b", "bad\0id"] {
+            assert!(
+                find_claude_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "claude discovery must reject traversal cid '{bad}'"
+            );
+            assert!(
+                find_agy_transcript(&tmp, Some(bad), &empty_claimed, None).is_none(),
+                "agy discovery must reject traversal cid '{bad}'"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -97,29 +97,131 @@ export function remapMovedRecordKeys<V>(
   return { next, changed };
 }
 
+export type FolderOrderMap = Record<string, string[]>;
+
+export type TreeDropPosition = 'before' | 'inside' | 'after' | 'root-end';
+
+export interface TreeDropTarget {
+  position: TreeDropPosition;
+  /** Hovered row's `rel_path` (or `''` for `root-end`). */
+  targetPath: string;
+  /** Destination parent folder where the dragged item will live after drop (`''` for vault root). */
+  destFolder: string;
+}
+
+/**
+ * Compute whether dragging `source` over `target` at vertical ratio `yRatio` (`0..1`)
+ * is a valid reorder (`before` / `after`) or folder-move (`inside`) target.
+ */
+export function computeTreeDropTarget(opts: {
+  sourcePath: string;
+  sourceKind: 'file' | 'folder';
+  targetPath: string;
+  targetKind: 'file' | 'folder';
+  targetParentFolder: string;
+  yRatio: number;
+}): TreeDropTarget | null {
+  const src = normalizeVaultRelPath(opts.sourcePath);
+  const dst = normalizeVaultRelPath(opts.targetPath);
+  const dstParent = normalizeVaultRelPath(opts.targetParentFolder);
+  if (!src || !dst || src === dst) return null;
+
+  // Never allow dropping a folder anywhere inside its own subtree
+  if (opts.sourceKind === 'folder') {
+    if (
+      dst === src ||
+      dst.startsWith(`${src}/`) ||
+      dstParent === src ||
+      dstParent.startsWith(`${src}/`)
+    ) {
+      return null;
+    }
+  }
+
+  const ratio = Number.isFinite(opts.yRatio) ? Math.max(0, Math.min(1, opts.yRatio)) : 0.5;
+  if (opts.targetKind === 'folder') {
+    if (ratio < 0.25) {
+      return { position: 'before', targetPath: dst, destFolder: dstParent };
+    }
+    if (ratio > 0.75) {
+      return { position: 'after', targetPath: dst, destFolder: dstParent };
+    }
+    return { position: 'inside', targetPath: dst, destFolder: dst };
+  }
+
+  if (ratio < 0.5) {
+    return { position: 'before', targetPath: dst, destFolder: dstParent };
+  }
+  return { position: 'after', targetPath: dst, destFolder: dstParent };
+}
+
+/**
+ * Reorder a single folder's visible sibling names by placing `movedName` relative to `anchorName`
+ * (or at the end for `inside` / `root-end`).
+ */
+export function reorderSiblingNames(
+  currentOrder: readonly string[],
+  movedName: string,
+  position: TreeDropPosition,
+  anchorName?: string | null
+): string[] {
+  const cleanMoved = movedName.trim();
+  if (!cleanMoved) return [...currentOrder];
+  const filtered = currentOrder.filter((n) => n !== cleanMoved);
+
+  if (position === 'inside' || position === 'root-end' || !anchorName) {
+    filtered.push(cleanMoved);
+    return filtered;
+  }
+
+  const anchorIdx = filtered.indexOf(anchorName);
+  if (anchorIdx === -1) {
+    filtered.push(cleanMoved);
+    return filtered;
+  }
+  const insertAt = position === 'before' ? anchorIdx : anchorIdx + 1;
+  filtered.splice(insertAt, 0, cleanMoved);
+  return filtered;
+}
+
 function compareTreeNodes<T extends FolderTreeEntryLike>(
   a: FolderTreeNode<T>,
-  b: FolderTreeNode<T>
+  b: FolderTreeNode<T>,
+  customOrder?: readonly string[]
 ): number {
+  if (customOrder && customOrder.length > 0) {
+    const idxA = customOrder.indexOf(a.entry.name);
+    const idxB = customOrder.indexOf(b.entry.name);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+  }
   if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
   return a.entry.name.localeCompare(b.entry.name, undefined, { sensitivity: 'base' });
 }
 
-function sortTreeRecursive<T extends FolderTreeEntryLike>(nodes: FolderTreeNode<T>[]) {
-  nodes.sort(compareTreeNodes);
+function sortTreeRecursive<T extends FolderTreeEntryLike>(
+  nodes: FolderTreeNode<T>[],
+  parentFolder: string,
+  orderMap?: Readonly<Record<string, readonly string[]>>
+) {
+  const customOrder = orderMap?.[parentFolder];
+  nodes.sort((a, b) => compareTreeNodes(a, b, customOrder));
   for (const n of nodes) {
     if (n.children.length > 0) {
-      sortTreeRecursive(n.children);
+      sortTreeRecursive(n.children, normalizeVaultRelPath(n.entry.rel_path), orderMap);
     }
   }
 }
 
 /**
  * Build a recursively sorted multi-layered folder tree from a flat vault listing.
- * Folders appear before files (A–Z case-insensitive) at every nesting depth.
+ * Honors optional per-folder manual drag-drop ordering (`orderMap`), falling back
+ * to folders-before-files (A–Z case-insensitive) for unordered siblings.
  */
 export function buildNestedFolderTree<T extends FolderTreeEntryLike>(
-  entries: readonly T[]
+  entries: readonly T[],
+  orderMap?: Readonly<Record<string, readonly string[]>>
 ): FolderTreeNode<T>[] {
   const byPath = new Map<string, FolderTreeNode<T>>();
   for (const entry of entries) {
@@ -147,7 +249,7 @@ export function buildNestedFolderTree<T extends FolderTreeEntryLike>(
     roots.push(node);
   }
 
-  sortTreeRecursive(roots);
+  sortTreeRecursive(roots, '', orderMap);
   return roots;
 }
 

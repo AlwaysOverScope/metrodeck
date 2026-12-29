@@ -57,11 +57,14 @@ export interface WhatsNewResolvedContent {
 /**
  * Resolve which version + notes the "What's New" modal should consider.
  *
- * Prefer the connected daemon's version & notes when available, but fall back to the
- * bundled app's own compiled-in changelog notes when:
- * - the daemon is on the same version but omitted `changelog_excerpt`, OR
- * - the desktop/web app itself is newer than the connected daemon (e.g., Windows Desktop
- *   just upgraded to v0.2.26 before its local daemon restarted or while pointing at an older peer).
+ * Always anchor the version to THIS client build (`appVersion`) when available so connecting to
+ * a newer remote daemon never triggers a false "What's New" popup on an un-updated app (or burns
+ * `lastSeenWhatsNewVersion` before the user actually updates this client):
+ * - When `appVersion === daemonVersion`, prefer the daemon's `changelog_excerpt` if present and
+ *   fall back to the app's compiled-in `appNotes`.
+ * - When `appVersion !== daemonVersion` (either this client updated ahead of the daemon, or a
+ *   remote daemon updated while this client has not), keep `appVersion` + `appNotes`.
+ * - Only fall back to `daemonVersion` when `appVersion` is absent.
  */
 export function resolveWhatsNewContent({
   daemonVersion,
@@ -76,20 +79,17 @@ export function resolveWhatsNewContent({
 
   if (dVer && aVer) {
     const cmp = compareSemVer(aVer, dVer);
-    if (cmp > 0 && aNotes) {
-      return { version: aVer, notes: aNotes };
-    }
     if (cmp === 0) {
-      return { version: dVer, notes: dNotes ?? aNotes };
+      return { version: aVer, notes: dNotes ?? aNotes };
     }
-    return { version: dVer, notes: dNotes };
+    return { version: aVer, notes: aNotes };
   }
 
+  if (aVer) {
+    return { version: aVer, notes: aNotes };
+  }
   if (dVer) {
     return { version: dVer, notes: dNotes };
-  }
-  if (aVer && aNotes) {
-    return { version: aVer, notes: aNotes };
   }
   return { version: null, notes: null };
 }

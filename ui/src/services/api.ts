@@ -130,7 +130,8 @@ import type {
   SpecFlowTaskActionRequest,
   SpecFlowTasksResponse,
 } from '@/types/specflow';
-import { isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
+import { APP_VERSION } from './version';
 
 export class ApiHttpError extends Error {
   constructor(
@@ -146,6 +147,8 @@ export class ApiHttpError extends Error {
 export interface ApiClientConfig {
   baseUrl: string;
   authToken?: string;
+  /** Optional per-process loopback token for Android embedded core (`X-MetroDeck-Loopback-Token`). */
+  loopbackToken?: string | null;
   /** Called once on HTTP 401 to refresh an expired OIDC JWT and retry the request seamlessly. */
   onUnauthorized?: () => Promise<string | null>;
   /** Called when an authenticated request still returns HTTP 401 after refresh failed. */
@@ -163,10 +166,17 @@ export class AeApiClient {
     const h: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'X-MetroDeck-Client-Version': APP_VERSION,
     };
-    const token = (tokenOverride ?? this.getConfig().authToken)?.trim();
-    if (token && isSafeBearerEndpoint(this.base())) {
+    const cfg = this.getConfig();
+    const base = this.base();
+    const token = (tokenOverride ?? cfg.authToken)?.trim();
+    if (token && isSafeBearerEndpoint(base)) {
       h.Authorization = `Bearer ${token}`;
+    }
+    const loopbackToken = cfg.loopbackToken?.trim();
+    if (loopbackToken && isLocalhostUrl(base)) {
+      h['X-MetroDeck-Loopback-Token'] = loopbackToken;
     }
     return h;
   }
@@ -207,16 +217,19 @@ export class AeApiClient {
       timeoutMs
     );
     if (resp.status === 401) {
+      const prevLoopback = this.getConfig().loopbackToken?.trim() || null;
       const refresher = this.getConfig().onUnauthorized;
       if (refresher) {
         const freshToken = await refresher().catch(() => null);
-        if (freshToken && freshToken.trim()) {
+        const nextLoopback = this.getConfig().loopbackToken?.trim() || null;
+        const loopbackRefreshed = Boolean(nextLoopback && nextLoopback !== prevLoopback);
+        if ((freshToken && freshToken.trim()) || loopbackRefreshed) {
           resp = await this.fetchWithTimeout(
             url,
             {
               ...init,
               headers: {
-                ...this.headers(freshToken),
+                ...this.headers(freshToken || undefined),
                 ...(init?.headers ?? {}),
               },
             },
@@ -246,15 +259,19 @@ export class AeApiClient {
   }
 
   async health(): Promise<HealthResponse> {
-    return this.request<HealthResponse>('/health', undefined, 8_000);
+    return this.request<HealthResponse>('/health', undefined, 6_000);
   }
 
-  async overview(): Promise<DashboardOverview> {
-    return this.request<DashboardOverview>('/api/v1/dashboard/overview');
+  async overview(signal?: AbortSignal): Promise<DashboardOverview> {
+    return this.request<DashboardOverview>(
+      '/api/v1/dashboard/overview',
+      signal ? { signal } : undefined,
+      10_000
+    );
   }
 
   async sync(req: SyncRequest, signal?: AbortSignal): Promise<SyncResponse> {
-    // Tight 10s timeout so subway tunnel blackholes fail fast into durable ambiguous_retry
+    // 15s timeout: survives brief remote SSD/SQLite spikes while still failing fast on blackholes
     return this.request<SyncResponse>(
       '/api/v1/sync',
       {
@@ -262,7 +279,7 @@ export class AeApiClient {
         body: JSON.stringify(req),
         signal,
       },
-      10_000
+      15_000
     );
   }
 
@@ -272,8 +289,12 @@ export class AeApiClient {
     return data.entities ?? [];
   }
 
-  async listProjects(): Promise<Project[]> {
-    const data = await this.request<{ projects: Project[] }>('/api/v1/projects');
+  async listProjects(signal?: AbortSignal): Promise<Project[]> {
+    const data = await this.request<{ projects: Project[] }>(
+      '/api/v1/projects',
+      signal ? { signal } : undefined,
+      10_000
+    );
     return data.projects ?? [];
   }
 
@@ -321,18 +342,26 @@ export class AeApiClient {
 
   async listTasks(projectId?: string): Promise<TaskItem[]> {
     const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
-    const data = await this.request<{ tasks: TaskItem[] }>(`/api/v1/tasks${q}`);
+    const data = await this.request<{ tasks: TaskItem[] }>(`/api/v1/tasks${q}`, undefined, 10_000);
     return data.tasks ?? [];
   }
 
-  async listAgents(): Promise<AgentSessionSpec[]> {
-    const data = await this.request<{ agents: AgentSessionSpec[] }>('/api/v1/agents');
+  async listAgents(signal?: AbortSignal): Promise<AgentSessionSpec[]> {
+    const data = await this.request<{ agents: AgentSessionSpec[] }>(
+      '/api/v1/agents',
+      signal ? { signal } : undefined,
+      10_000
+    );
     return data.agents ?? [];
   }
 
-  async listApprovals(pendingOnly = false): Promise<ApprovalItem[]> {
+  async listApprovals(pendingOnly = false, signal?: AbortSignal): Promise<ApprovalItem[]> {
     const q = pendingOnly ? '?pending_only=true' : '';
-    const data = await this.request<{ approvals: ApprovalItem[] }>(`/api/v1/approvals${q}`);
+    const data = await this.request<{ approvals: ApprovalItem[] }>(
+      `/api/v1/approvals${q}`,
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.approvals ?? [];
   }
 
@@ -428,6 +457,37 @@ export class AeApiClient {
     });
   }
 
+  /**
+   * Update a session's model version and/or reasoning effort.
+   * For ACP sessions, AGY applies live via `session/set_model` and Claude/Codex apply on the next
+   * turn (preserving conversation history). For tmux sessions, pass `restart_tmux: true` to
+   * relaunch immediately with the updated `--model`/`--effort` flags.
+   */
+  async setAgentModel(
+    id: string,
+    opts: {
+      model: string | null;
+      effort: string | null;
+      restart_tmux?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    agent: AgentSessionSpec;
+    model_applies_now?: boolean;
+    model_applied_live?: boolean;
+    tmux_restarted?: boolean;
+    seq?: number;
+  }> {
+    return this.request(`/api/v1/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        model: opts.model ?? '',
+        effort: opts.effort ?? '',
+        restart_tmux: Boolean(opts.restart_tmux),
+      }),
+    });
+  }
+
   async setAgentMcps(
     id: string,
     mcpIds: string[]
@@ -487,7 +547,7 @@ export class AeApiClient {
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
   }> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/queue`);
+    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/queue`, undefined, 6_000);
   }
 
   async sendQueuedPromptNow(
@@ -502,7 +562,10 @@ export class AeApiClient {
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}/send_now`,
-      { method: 'POST' }
+      { method: 'POST' },
+      // Sending interrupts the agent's running turn first; on a busy host (and through a peer
+      // daemon, which waits up to 90 s) that can take far longer than the usual 20 s.
+      100_000
     );
   }
 
@@ -576,7 +639,7 @@ export class AeApiClient {
   async getAgentBackground(
     agentId: string
   ): Promise<{ ok?: boolean } & AgentBackgroundActivity> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(agentId)}/background`);
+    return this.request(`/api/v1/agents/${encodeURIComponent(agentId)}/background`, undefined, 10_000);
   }
 
   async respondAgentApproval(
@@ -622,15 +685,19 @@ export class AeApiClient {
     mime_type: string;
     size_bytes: number;
   }> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/attachments`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(id)}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      45_000
+    );
   }
 
   async getAgentTranscript(
     id: string,
-    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+    opts?: { limit?: number; beforeIndex?: number; beforeId?: string; signal?: AbortSignal }
   ): Promise<AgentTranscriptResponse> {
     const params = new URLSearchParams();
     if (typeof opts?.limit === 'number' && opts.limit > 0) {
@@ -639,11 +706,15 @@ export class AeApiClient {
     if (typeof opts?.beforeIndex === 'number' && opts.beforeIndex >= 0) {
       params.set('before_index', String(Math.floor(opts.beforeIndex)));
     }
+    if (typeof opts?.beforeId === 'string' && opts.beforeId.trim().length > 0) {
+      params.set('before_id', opts.beforeId.trim());
+    }
     const qs = params.toString();
     const suffix = qs ? `?${qs}` : '';
     return this.request<AgentTranscriptResponse>(
       `/api/v1/agents/${encodeURIComponent(id)}/transcript${suffix}`,
-      opts?.signal ? { signal: opts.signal } : undefined
+      opts?.signal ? { signal: opts.signal } : undefined,
+      10_000
     );
   }
 
@@ -702,8 +773,12 @@ export class AeApiClient {
     });
   }
 
-  async listClawtreeSessions(): Promise<ClawtreeSession[]> {
-    const data = await this.request<{ sessions: ClawtreeSession[] }>('/api/v1/clawtree/sessions');
+  async listClawtreeSessions(signal?: AbortSignal): Promise<ClawtreeSession[]> {
+    const data = await this.request<{ sessions: ClawtreeSession[] }>(
+      '/api/v1/clawtree/sessions',
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.sessions ?? [];
   }
 
@@ -737,7 +812,7 @@ export class AeApiClient {
         infra_name: string;
         integrations: ProviderIntegration[];
       }>;
-    }>('/api/v1/integrations');
+    }>('/api/v1/integrations', undefined, 10_000);
   }
 
   async upsertIntegration(
@@ -901,15 +976,19 @@ export class AeApiClient {
     );
   }
 
+  /** `infraId`: the peer machine the account lives on (omit for this daemon). */
   async syncIntegrationSessions(
     integrationId: string,
     setAsDefault = true,
-    restartTmux = true
+    restartTmux = true,
+    infraId: string | null = null
   ): Promise<{
     ok: boolean;
     integration: ProviderIntegration;
     updated_count: number;
     updated_agent_ids: string[];
+    /** Sessions already on this account, left untouched (absent from older daemons). */
+    already_on_count?: number;
     seq: number;
   }> {
     return this.request<{
@@ -917,14 +996,19 @@ export class AeApiClient {
       integration: ProviderIntegration;
       updated_count: number;
       updated_agent_ids: string[];
+      already_on_count?: number;
       seq: number;
-    }>(`/api/v1/integrations/${encodeURIComponent(integrationId)}/apply-sessions`, {
-      method: 'POST',
-      body: JSON.stringify({
-        set_as_default: setAsDefault,
-        restart_tmux: restartTmux,
-      }),
-    });
+    }>(
+      `/api/v1/integrations/${encodeURIComponent(integrationId)}/apply-sessions` +
+        (infraId ? `?infra_id=${encodeURIComponent(infraId)}` : ''),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          set_as_default: setAsDefault,
+          restart_tmux: restartTmux,
+        }),
+      }
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -1358,13 +1442,17 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getUsageSummary(): Promise<UsageSummaryResponse> {
-    return this.request<UsageSummaryResponse>('/api/v1/usage/summary');
+    return this.request<UsageSummaryResponse>('/api/v1/usage/summary', undefined, 10_000);
   }
 
   async refreshUsageSummary(): Promise<UsageSummaryResponse> {
-    return this.request<UsageSummaryResponse>('/api/v1/usage/refresh', {
-      method: 'POST',
-    });
+    return this.request<UsageSummaryResponse>(
+      '/api/v1/usage/refresh',
+      {
+        method: 'POST',
+      },
+      10_000
+    );
   }
 
   async recordUsage(
@@ -1615,7 +1703,7 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getLocalInfra(): Promise<LocalInfraStatusResponse> {
-    return this.request<LocalInfraStatusResponse>('/api/v1/local-infra');
+    return this.request<LocalInfraStatusResponse>('/api/v1/local-infra', undefined, 6_000);
   }
 
   async updateLocalInfra(req: UpdateLocalInfraRequest): Promise<LocalInfraStatusResponse> {
@@ -1665,7 +1753,7 @@ export class AeApiClient {
     );
   }
 
-  async listManagedInfrasDetailed(): Promise<{
+  async listManagedInfrasDetailed(signal?: AbortSignal): Promise<{
     infras: ManagedInfraSpec[];
     resolved_endpoints: Record<
       string,
@@ -1678,7 +1766,7 @@ export class AeApiClient {
         string,
         { url: string; kind: 'tailscale' | 'netbird' | 'lan' | 'public' | 'localhost'; online: boolean }
       >;
-    }>('/api/v1/infras');
+    }>('/api/v1/infras', signal ? { signal } : undefined, 6_000);
     return {
       infras: data.infras ?? [],
       resolved_endpoints: data.resolved_endpoints ?? {},
@@ -1928,7 +2016,7 @@ export class AeApiClient {
   }
 
   async getStorageStatus(): Promise<StorageStatusResponse> {
-    return this.request<StorageStatusResponse>('/api/v1/storage/status');
+    return this.request<StorageStatusResponse>('/api/v1/storage/status', undefined, 10_000);
   }
 
   async migrateStorage(req: MigrateStorageRequest): Promise<{
@@ -2123,7 +2211,7 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getAccountProfile(): Promise<AccountProfileResponse> {
-    return this.request<AccountProfileResponse>('/api/v1/account/profile');
+    return this.request<AccountProfileResponse>('/api/v1/account/profile', undefined, 10_000);
   }
 
   async completeOnboarding(
@@ -2794,6 +2882,266 @@ export class AeApiClient {
         body: JSON.stringify(req),
       },
       10_000
+    );
+  }
+
+  // ==========================================================================
+  // Transferable Agent Capsules & Long-Lived Subagent Pool
+  // ==========================================================================
+
+  async createAgentCapsule(
+    agentId: string,
+    req: import('@/types/protocol').CreateAgentCapsuleRequest = {}
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/capsules`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async listCapsules(params?: {
+    project_id?: string;
+    source_agent_id?: string;
+    pool_id?: string;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    capsules: import('@/types/protocol').AgentCapsuleSummary[];
+    active_replication_backend: string;
+    replication_config: import('@/types/protocol').CapsuleReplicationConfig;
+    harness_version: string;
+    capsule_schema_version: number;
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set('project_id', params.project_id);
+    if (params?.source_agent_id) qs.set('source_agent_id', params.source_agent_id);
+    if (params?.pool_id) qs.set('pool_id', params.pool_id);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/capsules${suffix}`);
+  }
+
+  async deleteCapsule(capsuleId: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.request(`/api/v1/capsules/${encodeURIComponent(capsuleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async exportCapsuleJson(capsuleId: string): Promise<{
+    ok: boolean;
+    capsule_id: string;
+    filename: string;
+    size_bytes: number;
+    mdk_agent_base64: string;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/export?format=json`,
+      undefined,
+      60_000
+    );
+  }
+
+  async importCapsule(
+    mdkAgentBase64: string,
+    replicate = false
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      '/api/v1/capsules/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mdk_agent_base64: mdkAgentBase64, replicate }),
+      },
+      90_000
+    );
+  }
+
+  async restoreCapsule(
+    capsuleId: string,
+    req: import('@/types/protocol').RestoreAgentCapsuleRequest = {}
+  ): Promise<{
+    ok: boolean;
+    agent: import('@/types/protocol').AgentSessionSpec;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async transferAgent(
+    agentId: string,
+    req: import('@/types/protocol').TransferAgentRequest
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    agent: import('@/types/protocol').AgentSessionSpec;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+    target_infra_id: string;
+    paused_source: boolean;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/transfer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      90_000
+    );
+  }
+
+  async replicateCapsule(capsuleId: string): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    replication: import('@/types/protocol').CapsuleReplicationState;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/replicate`,
+      { method: 'POST' },
+      60_000
+    );
+  }
+
+  async syncCapsules(): Promise<{
+    ok: boolean;
+    backend: string;
+    pushed: number;
+    pulled: number;
+    errors: string[];
+  }> {
+    return this.request('/api/v1/capsules/sync', { method: 'POST' }, 60_000);
+  }
+
+  async getCapsuleConfig(): Promise<{
+    ok: boolean;
+    config: import('@/types/protocol').CapsuleReplicationConfig;
+    has_external_token: boolean;
+    active_backend: string;
+  }> {
+    return this.request('/api/v1/capsules/config');
+  }
+
+  async updateCapsuleConfig(
+    req: import('@/types/protocol').CapsuleReplicationConfig & {
+      external_bearer_token?: string;
+    }
+  ): Promise<{
+    ok: boolean;
+    config: import('@/types/protocol').CapsuleReplicationConfig;
+    active_backend: string;
+  }> {
+    return this.request('/api/v1/capsules/config', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async listSubagentPool(projectId?: string): Promise<{
+    ok: boolean;
+    members: import('@/types/protocol').SubagentPoolMember[];
+  }> {
+    const suffix = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return this.request(`/api/v1/subagent-pool${suffix}`);
+  }
+
+  async registerSubagentPool(
+    req: import('@/types/protocol').RegisterSubagentPoolRequest
+  ): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+  }> {
+    return this.request('/api/v1/subagent-pool', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteSubagentPool(poolId: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.request(`/api/v1/subagent-pool/${encodeURIComponent(poolId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async dispatchSubagentPool(
+    poolId: string,
+    req: import('@/types/protocol').DispatchSubagentPoolRequest
+  ): Promise<{
+    ok: boolean;
+    pool_id: string;
+    dispatch_id: string;
+    agent_id: string;
+    reused_warm: boolean;
+    wake_mode_used: string;
+    cleared_scratch_entries: number;
+    member: import('@/types/protocol').SubagentPoolMember;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/dispatch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async saveSubagentPoolNotes(
+    poolId: string,
+    req: import('@/types/protocol').SaveSubagentPoolNotesRequest
+  ): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+    capsule_id?: string | null;
+    hibernated: boolean;
+    cleared_scratch_entries: number;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async hibernateSubagentPool(poolId: string): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+    capsule_id?: string | null;
+    hibernated: boolean;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/hibernate`,
+      { method: 'POST' },
+      60_000
+    );
+  }
+
+  async clearSubagentPoolScratch(poolId: string): Promise<{
+    ok: boolean;
+    pool_id: string;
+    removed_entries: number;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/clear-scratch`,
+      { method: 'POST' }
     );
   }
 }

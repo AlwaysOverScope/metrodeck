@@ -1106,7 +1106,9 @@ async fn per_session_and_bulk_account_sync_across_multiple_accounts() {
     )
     .await;
     assert_eq!(st_sync, StatusCode::OK);
-    assert_eq!(sync_v["updated_count"], 2);
+    // `claude_a` was moved to `acc2_id` above, so only `claude_b` needs switching.
+    assert_eq!(sync_v["updated_count"], 1);
+    assert_eq!(sync_v["already_on_count"], 1);
     assert_eq!(sync_v["integration"]["is_default"], true);
 
     let (_, agents_v) = json_req(&app, "GET", "/api/v1/agents", None).await;
@@ -1123,6 +1125,30 @@ async fn per_session_and_bulk_account_sync_across_multiple_accounts() {
     assert_eq!(find_int(&claude_a), acc2_id);
     assert_eq!(find_int(&claude_b), acc2_id);
     assert_eq!(find_int(&agy_a), "int_gemini");
+
+    // 5. Syncing again leaves sessions already on the account alone (no conversation reset).
+    let (st_again, again_v) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v1/integrations/{acc2_id}/apply-sessions"),
+        Some(json!({ "set_as_default": true, "restart_tmux": false })),
+    )
+    .await;
+    assert_eq!(st_again, StatusCode::OK);
+    assert_eq!(again_v["updated_count"], 0);
+    assert_eq!(again_v["already_on_count"], 2);
+
+    // 6. A peer machine's account is never applied here, even if the id exists locally:
+    // with the peer unreachable the request fails instead of switching local sessions.
+    let (st_peer, _) = json_req(
+        &app,
+        "POST",
+        "/api/v1/integrations/int_anthropic/apply-sessions?infra_id=labhost-daemon",
+        Some(json!({ "set_as_default": true, "restart_tmux": false })),
+    )
+    .await;
+    assert_eq!(st_peer, StatusCode::BAD_GATEWAY);
+    assert_eq!(find_int(&claude_a), acc2_id);
 
     let _ = std::fs::remove_dir_all(&tmp_creds);
 }
@@ -3084,7 +3110,10 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
     assert_eq!(find_vm("infra_res_id").unwrap()["relation"], "linked_resource");
     assert_eq!(find_vm("infra_res_name").unwrap()["relation"], "linked_resource");
     assert_eq!(find_vm("infra_other").unwrap()["relation"], "registered_host");
-    assert_eq!(find_vm("infra_other").unwrap()["ssh_target"], "10.0.0.14");
+    assert!(
+        find_vm("infra_other").unwrap()["ssh_target"].is_null(),
+        "managed infra without explicit metadata.ssh_target should not fabricate a bare username-less SSH target from its daemon endpoint"
+    );
     assert_eq!(find_vm("infra_def").unwrap()["ssh_target"], "ops@10.0.0.10");
     assert!(
         find_vm("local-pc").is_none(),

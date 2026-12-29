@@ -96,6 +96,8 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
 
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        // Let startup daemon auto-ensure launch first so the tray never competes with cold boot.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         loop {
             refresh(&handle).await;
             tokio::time::sleep(Duration::from_secs(3)).await;

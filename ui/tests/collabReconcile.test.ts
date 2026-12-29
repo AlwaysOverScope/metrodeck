@@ -13,6 +13,7 @@ import {
   reconcileIncomingDraftClear,
   reconcileIncomingNote,
   resolvePersistedCollabEndpointMode,
+  shouldAutoPublishLocalDraftOnSnapshot,
   type CollabActorLike,
   type CollabDraftLike,
   type CollabNoteLiveLike,
@@ -380,4 +381,142 @@ test('applyRoomSnapshotToMaps routes project snapshots into per-session rooms an
   // Other projects' cached drafts & peers remain untouched
   assert.equal(nextDrafts['draft:proj_2:sess_x']?.[selfLaptop.user_id]?.text, 'Other project draft');
   assert.equal(nextPeers['draft:proj_2:sess_x']?.length, 1);
+});
+
+test('shouldAutoPublishLocalDraftOnSnapshot prevents sleeping/waking laptop from resurrecting stale drafts', () => {
+  // Sleeping Mac wakes briefly on Power Nap (document hidden) with old pre-sleep draft -> NEVER publish
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'old draft from before sleep',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: false,
+      isDocumentHidden: true,
+    }),
+    false
+  );
+
+  // Even when visible, an old pre-sleep draft that was NOT edited offline while disconnected -> NEVER publish
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'old draft already cleared on desktop',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: false,
+      isDocumentHidden: false,
+    }),
+    false
+  );
+
+  // Offline-authored edit on a background/hidden window waits until window is active/visible
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: true,
+    }),
+    false
+  );
+
+  // Genuine offline-authored edit on an active visible window with empty hub -> publishes cleanly!
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline on subway',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: false,
+    }),
+    true
+  );
+
+  // Hub already has a live draft -> do not overwrite
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline',
+      hubHasOwnUserDraft: true,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: false,
+    }),
+    false
+  );
+});
+
+test('UI-R7-H1: buildCollabWsUrl treats auto-mode daemon_relay (isRelayTarget: true) identically to relay mode', () => {
+  // Never attaches authToken or wsTicket to daemon_relay
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'auto',
+      serverUrl: 'http://127.0.0.1:8420',
+      resolvedAutoUrl: 'https://relay.metrodeck.app',
+      authToken: 'secret-bearer',
+      wsTicket: 'tkt_secret',
+      attachToken: true,
+      isRelayTarget: true,
+    }),
+    'wss://relay.metrodeck.app/api/v1/collab/ws'
+  );
+  // Strips pre-existing ?token= or ?ticket= from daemon_relay URL
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'auto',
+      serverUrl: 'http://127.0.0.1:8420',
+      resolvedAutoUrl: 'wss://relay.metrodeck.app/api/v1/collab/ws?token=leaked&ticket=old',
+      isRelayTarget: true,
+    }),
+    'wss://relay.metrodeck.app/api/v1/collab/ws'
+  );
+  // Requires wss:// for non-loopback/non-Tailscale daemon_relay
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'auto',
+      serverUrl: 'http://127.0.0.1:8420',
+      resolvedAutoUrl: 'http://relay.evil.example:8420',
+      isRelayTarget: true,
+    }),
+    null
+  );
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'auto',
+      serverUrl: 'http://127.0.0.1:8420',
+      resolvedAutoUrl: 'ws://192.168.1.99:8420',
+      isRelayTarget: true,
+    }),
+    null
+  );
+});
+
+test('UI-R7-M3: applyRoomSnapshotToMaps blocks prototype pollution keys and cross-room state injection', () => {
+  const crossRoomDraft: CollabDraftLike = {
+    room_id: 'draft:other_proj:sess_secret',
+    project_id: 'other_proj',
+    session_key: 'sess_secret',
+    text: 'Injected into another project!',
+    version: 9,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-29T00:00:00Z',
+  };
+  const protoPeer: CollabPresenceEntryLike = {
+    actor: selfLaptop,
+    room_id: 'constructor',
+    activity: 'typing',
+  };
+  const crossRoomPeer: CollabPresenceEntryLike = {
+    actor: teammateBob,
+    room_id: 'draft:other_proj:sess_secret',
+    activity: 'typing',
+  };
+
+  const { nextPeers, nextDrafts } = applyRoomSnapshotToMaps({
+    roomId: 'project:proj_1',
+    peers: [protoPeer, crossRoomPeer],
+    drafts: [crossRoomDraft],
+    currentPeers: {},
+    currentDrafts: {},
+  });
+
+  assert.equal(Object.getPrototypeOf(nextPeers), null);
+  assert.equal(Object.getPrototypeOf(nextDrafts), null);
+  assert.equal(nextDrafts['draft:other_proj:sess_secret'], undefined);
+  assert.equal(nextPeers['draft:other_proj:sess_secret'], undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(nextPeers, 'constructor'), false);
 });

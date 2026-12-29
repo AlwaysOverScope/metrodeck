@@ -4,10 +4,17 @@
  */
 
 import { getShapeMeta, type CanvasShapeVariant } from './canvasShapes.ts';
+import { findMarkdownTables } from './markdownTables.ts';
+import {
+  computeRecommendedApiFlowSize,
+  isApiFlowJsonText,
+  parseApiFlowDiagram,
+  serializeApiFlowDiagram,
+} from './apiFlowDiagram.ts';
 
 export const METRODECK_ENTRY_MIME = 'application/x-metrodeck-entry';
 
-export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
 export type DropNodeColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type DropShapeVariant = CanvasShapeVariant;
 
@@ -16,6 +23,7 @@ export interface DroppedMetroDeckEntry {
   name: string;
   kind: 'file' | 'folder';
   isBoard?: boolean;
+  isDeck?: boolean;
 }
 
 export interface DroppedNodeSpec {
@@ -47,6 +55,10 @@ export function getDefaultNodeDimensions(
       return { w: 420, h: 280 };
     case 'mermaid':
       return { w: 380, h: 240 };
+    case 'table':
+      return { w: 460, h: 220 };
+    case 'api_flow':
+      return { w: 760, h: 460 };
   }
 }
 
@@ -72,6 +84,7 @@ export function parseDroppedMetroDeckEntry(raw: string | null | undefined): Drop
       name,
       kind,
       isBoard: Boolean(parsed.isBoard ?? parsed.rel_path.toLowerCase().endsWith('.board.json')),
+      isDeck: Boolean(parsed.isDeck ?? parsed.rel_path.toLowerCase().endsWith('.deck.json')),
     };
   } catch {
     return null;
@@ -113,7 +126,7 @@ export function extractMermaidFromDropText(raw: string | null | undefined): stri
 }
 
 function stripNoteExtension(name: string): string {
-  return name.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
+  return name.replace(/\.board\.json$/i, '').replace(/\.deck\.json$/i, '').replace(/\.md$/i, '');
 }
 
 /**
@@ -143,6 +156,16 @@ export function classifyDroppedPayload(payload: {
         shape: 'rect',
         color: 'violet',
         text: `[[${display}]]\nCanvas Board`,
+        w: 220,
+        h: 96,
+      };
+    }
+    if (entry.isDeck) {
+      return {
+        type: 'shape',
+        shape: 'rect',
+        color: 'emerald',
+        text: `[[${display}]]\nPresentation`,
         w: 220,
         h: 96,
       };
@@ -194,6 +217,31 @@ export function classifyDroppedPayload(payload: {
       type: 'mermaid',
       text: mermaid,
       color: 'sky',
+    };
+  }
+
+  // Dropped API Flow JSON -> first-class API Flow Sequence node
+  if (isApiFlowJsonText(rawText)) {
+    const parsed = parseApiFlowDiagram(rawText);
+    const dims = computeRecommendedApiFlowSize(parsed);
+    return {
+      type: 'api_flow',
+      text: serializeApiFlowDiagram(parsed),
+      color: 'sky',
+      w: dims.w,
+      h: dims.h,
+    };
+  }
+
+  // Dropped Markdown GFM table -> first-class Table node
+  const droppedTables = findMarkdownTables(rawText);
+  if (droppedTables.length === 1 && droppedTables[0].raw.trim() === rawText) {
+    return {
+      type: 'table',
+      text: droppedTables[0].raw,
+      color: 'slate',
+      w: 460,
+      h: Math.max(200, Math.min(440, 110 + droppedTables[0].rows.length * 34)),
     };
   }
 

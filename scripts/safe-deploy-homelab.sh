@@ -23,20 +23,27 @@ cd "$ROOT_DIR"
 
 if [[ "$SKIP_TESTS" != "1" ]]; then
   echo "==> [1/5] Running Rust workspace unit tests..."
+  cargo test -p metrodeck-pty -- --test-threads=1
   cargo test -p metrodeck-server --lib
 fi
 
-echo "==> [2/5] Building daemon binary ($PROFILE)..."
+echo "==> [2/5] Building daemon & metrodeck-pty binaries ($PROFILE)..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --release --bin metrodeck-daemon
+  cargo build --release --bin metrodeck-daemon --bin metrodeck-pty
   NEW_BIN="$ROOT_DIR/target/release/metrodeck-daemon"
+  NEW_PTY_BIN="$ROOT_DIR/target/release/metrodeck-pty"
 else
-  cargo build --bin metrodeck-daemon
+  cargo build --bin metrodeck-daemon --bin metrodeck-pty
   NEW_BIN="$ROOT_DIR/target/debug/metrodeck-daemon"
+  NEW_PTY_BIN="$ROOT_DIR/target/debug/metrodeck-pty"
 fi
 
 if [[ ! -x "$NEW_BIN" ]]; then
   echo "ERROR: Built binary not found at $NEW_BIN" >&2
+  exit 1
+fi
+if [[ ! -x "$NEW_PTY_BIN" ]]; then
+  echo "ERROR: Built PTY sidecar binary not found at $NEW_PTY_BIN" >&2
   exit 1
 fi
 
@@ -113,6 +120,24 @@ if [[ -f "$LIVE_BIN" ]]; then
   mv -f "$STAGED_PREV" "${LIVE_BIN}.prev"
 fi
 mv -f "$STAGED_NEW" "$LIVE_BIN"
+
+# Atomically install sibling `metrodeck-pty` binary WITHOUT killing any running sidecar
+# so live persistent PTY sessions survive daemon deploys untouched.
+LIVE_PTY_BIN="${LIVE_DIR}/metrodeck-pty"
+if [[ ! -L "$LIVE_PTY_BIN" && ! -L "${LIVE_PTY_BIN}.prev" ]]; then
+  STAGED_PTY_NEW="$(mktemp "${LIVE_DIR}/.metrodeck-pty.new.XXXXXX")"
+  chmod 755 "$STAGED_PTY_NEW"
+  cp -f "$NEW_PTY_BIN" "$STAGED_PTY_NEW"
+  chmod +x "$STAGED_PTY_NEW"
+  if [[ -f "$LIVE_PTY_BIN" ]]; then
+    STAGED_PTY_PREV="$(mktemp "${LIVE_DIR}/.metrodeck-pty.prev.XXXXXX")"
+    cp -f "$LIVE_PTY_BIN" "$STAGED_PTY_PREV"
+    chmod +x "$STAGED_PTY_PREV"
+    mv -f "$STAGED_PTY_PREV" "${LIVE_PTY_BIN}.prev"
+  fi
+  mv -f "$STAGED_PTY_NEW" "$LIVE_PTY_BIN"
+  echo "    Installed sibling PTY sidecar: $LIVE_PTY_BIN (running sidecar preserved)"
+fi
 
 # Ensure systemd does not stall daemon restarts for 90s waiting on detached tmux/docker/agent
 # child processes in the service cgroup (KillMode=process + TimeoutStopSec=10s).

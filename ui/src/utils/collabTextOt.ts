@@ -105,13 +105,20 @@ export function applyTextOps(text: string, ops: ReadonlyArray<CollabTextOp>): st
   return cur;
 }
 
+export const MAX_OT_TRANSFORMED_OPS = 1024;
+const MAX_OT_TRANSFORM_STEPS = 32_768;
+const MAX_REMOTE_OPS_FOR_OT = 256;
+
 function opToElems(op: CollabTextOp): ElemOp[] {
   const out: ElemOp[] = [];
-  if (op.delete_count > 0) {
-    out.push({ kind: 'delete', index: op.index, len: op.delete_count });
+  const idx = Number.isFinite(op.index) ? Math.max(0, Math.floor(op.index)) : 0;
+  const del = Number.isFinite(op.delete_count) ? Math.max(0, Math.floor(op.delete_count)) : 0;
+  const ins = typeof op.insert === 'string' ? op.insert : '';
+  if (del > 0) {
+    out.push({ kind: 'delete', index: idx, len: del });
   }
-  if (op.insert.length > 0) {
-    out.push({ kind: 'insert', index: op.index, text: op.insert });
+  if (ins.length > 0) {
+    out.push({ kind: 'insert', index: idx, text: ins });
   }
   return out;
 }
@@ -232,32 +239,62 @@ function transformElemPair(
   };
 }
 
+interface TransformBudget {
+  steps: number;
+  overflow: boolean;
+}
+
 function transformElemLists(
   asList: ReadonlyArray<ElemOp>,
   bsList: ReadonlyArray<ElemOp>,
-  aWinsTie: boolean
+  aWinsTie: boolean,
+  budget: TransformBudget = { steps: 0, overflow: false },
+  depth = 0
 ): { aPrime: ElemOp[]; bPrime: ElemOp[] } {
+  if (budget.overflow || depth > 64) {
+    budget.overflow = true;
+    return { aPrime: [], bPrime: [] };
+  }
+  if (asList.length > MAX_OT_TRANSFORMED_OPS || bsList.length > MAX_OT_TRANSFORMED_OPS) {
+    budget.overflow = true;
+    return { aPrime: [], bPrime: [] };
+  }
   if (asList.length === 0) return { aPrime: [], bPrime: [...bsList] };
   if (bsList.length === 0) return { aPrime: [...asList], bPrime: [] };
   if (asList.length === 1 && bsList.length === 1) {
+    budget.steps += 1;
+    if (budget.steps > MAX_OT_TRANSFORM_STEPS) {
+      budget.overflow = true;
+      return { aPrime: [], bPrime: [] };
+    }
     return transformElemPair(asList[0], bsList[0], aWinsTie);
   }
   if (bsList.length > 1) {
     let curAs: ElemOp[] = [...asList];
     const outBs: ElemOp[] = [];
     for (const b of bsList) {
-      const res = transformElemLists(curAs, [b], aWinsTie);
+      const res = transformElemLists(curAs, [b], aWinsTie, budget, depth + 1);
+      if (budget.overflow) return { aPrime: [], bPrime: [] };
       curAs = res.aPrime;
       outBs.push(...res.bPrime);
+      if (curAs.length > MAX_OT_TRANSFORMED_OPS || outBs.length > MAX_OT_TRANSFORMED_OPS) {
+        budget.overflow = true;
+        return { aPrime: [], bPrime: [] };
+      }
     }
     return { aPrime: curAs, bPrime: outBs };
   }
   let curBs: ElemOp[] = [...bsList];
   const outAs: ElemOp[] = [];
   for (const a of asList) {
-    const res = transformElemLists([a], curBs, aWinsTie);
+    const res = transformElemLists([a], curBs, aWinsTie, budget, depth + 1);
+    if (budget.overflow) return { aPrime: [], bPrime: [] };
     outAs.push(...res.aPrime);
     curBs = res.bPrime;
+    if (outAs.length > MAX_OT_TRANSFORMED_OPS || curBs.length > MAX_OT_TRANSFORMED_OPS) {
+      budget.overflow = true;
+      return { aPrime: [], bPrime: [] };
+    }
   }
   return { aPrime: outAs, bPrime: curBs };
 }
@@ -265,6 +302,10 @@ function transformElemLists(
 /**
  * Transforms two concurrent op lists `asOps` and `bsOps` authored against the same base state,
  * satisfying TP1: `applyTextOps(applyTextOps(s, asOps), bPrime) === applyTextOps(applyTextOps(s, bsOps), aPrime)`.
+ *
+ * Enforces strict op-count and step budgets (`MAX_OT_TRANSFORMED_OPS = 1024`) to prevent
+ * adversarial $O(K^2)$ renderer freeze DoS; sets `overflow: true` when budgets are exceeded so
+ * callers can fall back cleanly to snapshot convergence.
  */
 export function transformOpLists(
   asOps: ReadonlyArray<CollabTextOp>,
@@ -272,11 +313,21 @@ export function transformOpLists(
   aWinsTie: boolean,
   nextBaseVersion = 0,
   aClientOpId?: number | null
-): { aPrime: CollabTextOp[]; bPrime: CollabTextOp[] } {
-  const { aPrime, bPrime } = transformElemLists(opsToElems(asOps), opsToElems(bsOps), aWinsTie);
+): { aPrime: CollabTextOp[]; bPrime: CollabTextOp[]; overflow?: boolean } {
+  const budget: TransformBudget = { steps: 0, overflow: false };
+  const { aPrime, bPrime } = transformElemLists(
+    opsToElems(asOps),
+    opsToElems(bsOps),
+    aWinsTie,
+    budget
+  );
+  if (budget.overflow) {
+    return { aPrime: [], bPrime: [], overflow: true };
+  }
   return {
     aPrime: elemsToOps(aPrime, nextBaseVersion, aClientOpId),
     bPrime: elemsToOps(bPrime, nextBaseVersion),
+    overflow: false,
   };
 }
 
@@ -291,17 +342,20 @@ export function transformCursorPos(
   biasAfterInsertAtPos = false
 ): number {
   let p = Math.max(0, Math.floor(pos));
-  if (op.delete_count > 0) {
-    const delStart = op.index;
-    const delEnd = op.index + op.delete_count;
+  const opIndex = Number.isFinite(op.index) ? Math.max(0, Math.floor(op.index)) : 0;
+  const opDel = Number.isFinite(op.delete_count) ? Math.max(0, Math.floor(op.delete_count)) : 0;
+  const opInsLen = typeof op.insert === 'string' ? op.insert.length : 0;
+  if (opDel > 0) {
+    const delStart = opIndex;
+    const delEnd = opIndex + opDel;
     if (p >= delEnd) {
-      p -= op.delete_count;
+      p -= opDel;
     } else if (p > delStart) {
       p = delStart;
     }
   }
-  if (op.insert.length > 0 && (op.index < p || (biasAfterInsertAtPos && op.index === p))) {
-    p += op.insert.length;
+  if (opInsLen > 0 && (opIndex < p || (biasAfterInsertAtPos && opIndex === p))) {
+    p += opInsLen;
   }
   return Math.max(0, p);
 }
@@ -327,6 +381,28 @@ export function transformCursorRange(
 
 const LEGACY_ACK_TIMEOUT_MS = 350;
 
+export type PeerCursorIdlePhase = 'active' | 'fading' | 'hidden';
+
+export const DEFAULT_PEER_CURSOR_FADE_MS = 6_000;
+export const DEFAULT_PEER_CURSOR_HIDE_MS = 12_000;
+
+/**
+ * Computes the visibility phase of a remote collaborator's cursor based on how long they have
+ * been idle since their last cursor move, selection change, or keystroke.
+ */
+export function computePeerCursorIdlePhase(
+  lastActiveMs: number,
+  nowMs: number,
+  opts?: { fadeAfterMs?: number; hideAfterMs?: number }
+): PeerCursorIdlePhase {
+  const fadeAfterMs = opts?.fadeAfterMs ?? DEFAULT_PEER_CURSOR_FADE_MS;
+  const hideAfterMs = opts?.hideAfterMs ?? DEFAULT_PEER_CURSOR_HIDE_MS;
+  const idleMs = Math.max(0, nowMs - lastActiveMs);
+  if (idleMs >= hideAfterMs) return 'hidden';
+  if (idleMs >= fadeAfterMs) return 'fading';
+  return 'active';
+}
+
 /**
  * Client-side Google Docs (Jupiter) OT state machine for a single session prompt draft.
  * Ensures concurrent typing across Mac, Windows, and Android converges cleanly without
@@ -341,6 +417,7 @@ export class CollabDraftOtSession {
   pendingOps: CollabTextOp[] = [];
   private nextClientOpId = 1;
   private selfClientId: string;
+  private hasReceivedServerAck = false;
 
   constructor(selfClientId: string, initialText = '') {
     this.selfClientId = selfClientId;
@@ -350,6 +427,14 @@ export class CollabDraftOtSession {
 
   setSelfClientId(clientId: string): void {
     this.selfClientId = clientId;
+  }
+
+  /**
+   * Mark that the connected collab hub supports authoritative `draft_ack` frames so we never
+   * trigger the legacy pre-OT 350ms fallback timeout while a real op is simply in flight on TCP.
+   */
+  markServerSupportsAck(supported = true): void {
+    this.hasReceivedServerAck = supported;
   }
 
   resetTransportState(localText: string): void {
@@ -363,24 +448,22 @@ export class CollabDraftOtSession {
 
   /**
    * Align local text when switching sessions or loading from local cache while disconnected.
+   * Never assumes the server already holds `text` when `serverVersion === 0` (`syncedText` only
+   * advances from authoritative `hydrateFromSnapshot`, `handleAck`, or `handleRemoteBroadcast`).
    */
   syncLocalOnly(text: string): void {
     this.localText = text;
-    if (!this.inFlight && this.pendingOps.length === 0 && this.serverVersion === 0) {
-      this.syncedText = text;
-    }
   }
 
   /**
-   * Hydrate from a `RoomSnapshot` draft when joining a room.
+   * Hydrate from an authoritative `RoomSnapshot` draft when joining a room.
+   * Accepts lower snapshot versions too when idle (e.g. after room eviction or hub restart)
+   * so a stale higher client version can never block future edits from peer devices.
    */
   hydrateFromSnapshot(draft: { text: string; version: number }): {
     nextLocalText: string;
     changed: boolean;
   } {
-    if (draft.version < this.serverVersion) {
-      return { nextLocalText: this.localText, changed: false };
-    }
     if (this.inFlight || this.pendingOps.length > 0) {
       return { nextLocalText: this.localText, changed: false };
     }
@@ -405,14 +488,10 @@ export class CollabDraftOtSession {
     }
     this.localText = nextLocalText;
 
-    // Graceful fallback when talking to an older daemon that does not emit `draft_ack`
-    if (this.inFlight && nowMs - this.inFlightSentAt > LEGACY_ACK_TIMEOUT_MS) {
-      this.syncedText = applyTextOp(this.syncedText, this.inFlight);
-      this.serverVersion += 1;
-      this.inFlight = null;
-      this.inFlightSentAt = 0;
-    }
-
+    // Never fabricate a local version bump inside `applyLocalEdit`: if a connection's very first
+    // `draft_ack` takes >350ms, sending a second op at a fabricated version while op 1 is still
+    // in flight causes the server to OT-merge both copies and jumble words. Legacy pre-OT daemons
+    // are handled exclusively by the explicit `flushUnackedTimeout` fallback timer.
     if (!this.inFlight) {
       // Compute clean op from syncedText -> localText so any buffered pending ops coalesce
       const opToSend = computeTextOp(
@@ -434,13 +513,15 @@ export class CollabDraftOtSession {
   }
 
   /**
-   * Flush buffered `pendingOps` if the server has not emitted a `DraftAck` within
-   * `LEGACY_ACK_TIMEOUT_MS` (e.g. talking to an older pre-OT daemon, or a dropped/errored frame).
-   * Prevents typing from ever stalling in `pendingOps`.
+   * Flush buffered `pendingOps` ONLY when talking to an older pre-OT daemon that does not emit
+   * `draft_ack`. On modern OT hubs (`hasReceivedServerAck === true`), TCP WebSocket guarantees
+   * ordered delivery of the in-flight op and its `draft_ack`, so retransmitting on a short timer
+   * would double characters when RTT exceeds the timer.
    */
   flushUnackedTimeout(nowMs = Date.now()): CollabTextOp | null {
-    if (!this.inFlight) return null;
+    if (!this.inFlight || this.hasReceivedServerAck) return null;
     if (nowMs - this.inFlightSentAt < LEGACY_ACK_TIMEOUT_MS) return null;
+
     this.syncedText = applyTextOp(this.syncedText, this.inFlight);
     this.serverVersion += 1;
     this.inFlight = null;
@@ -470,19 +551,30 @@ export class CollabDraftOtSession {
   handleAck(
     ack: Pick<CollabDraftAck, 'version' | 'client_op_id' | 'text' | 'ops'>,
     nowMs = Date.now()
-  ): { nextOpToSend: CollabTextOp | null; reconciledText: string | null } {
+  ): {
+    nextOpToSend: CollabTextOp | null;
+    reconciledText: string | null;
+    reconciledOps: CollabTextOp[];
+  } {
+    this.hasReceivedServerAck = true;
     if (
       this.inFlight &&
       (ack.client_op_id == null || this.inFlight.client_op_id === ack.client_op_id)
     ) {
-      this.serverVersion = Math.max(this.serverVersion, ack.version);
+      // Adopt exact authoritative server version (never Math.max, so optimistic/stale client
+      // versions always self-heal downward to match the hub).
+      const prevLocal = this.localText;
+      this.serverVersion = ack.version;
       this.syncedText = ack.text;
       this.inFlight = null;
       this.inFlightSentAt = 0;
 
       if (this.pendingOps.length > 0) {
         const expectedLocal = applyTextOps(this.syncedText, this.pendingOps);
-        const reconciled = expectedLocal !== this.localText ? expectedLocal : null;
+        const reconciled = expectedLocal !== prevLocal ? expectedLocal : null;
+        const reconciledOp = reconciled
+          ? computeTextOp(prevLocal, reconciled, this.serverVersion)
+          : null;
         this.localText = expectedLocal;
         const nextOp = computeTextOp(
           this.syncedText,
@@ -495,18 +587,27 @@ export class CollabDraftOtSession {
           this.inFlight = nextOp;
           this.inFlightSentAt = nowMs;
         }
-        return { nextOpToSend: nextOp, reconciledText: reconciled };
+        return {
+          nextOpToSend: nextOp,
+          reconciledText: reconciled,
+          reconciledOps: reconciledOp ? [reconciledOp] : [],
+        };
       }
 
-      if (this.localText !== ack.text) {
+      if (prevLocal !== ack.text) {
+        const reconciledOp = computeTextOp(prevLocal, ack.text, this.serverVersion);
         this.localText = ack.text;
-        return { nextOpToSend: null, reconciledText: ack.text };
+        return {
+          nextOpToSend: null,
+          reconciledText: ack.text,
+          reconciledOps: reconciledOp ? [reconciledOp] : [],
+        };
       }
-      return { nextOpToSend: null, reconciledText: null };
+      return { nextOpToSend: null, reconciledText: null, reconciledOps: [] };
     }
 
-    this.serverVersion = Math.max(this.serverVersion, ack.version);
-    return { nextOpToSend: null, reconciledText: null };
+    this.serverVersion = ack.version;
+    return { nextOpToSend: null, reconciledText: null, reconciledOps: [] };
   }
 
   /**
@@ -527,9 +628,8 @@ export class CollabDraftOtSession {
     remoteCursorEnd: number | null;
   } {
     if (
-      incoming.version < this.serverVersion ||
-      (incoming.version === this.serverVersion &&
-        (this.inFlight !== null || this.pendingOps.length > 0 || incoming.text === this.localText))
+      incoming.version === this.serverVersion &&
+      (this.inFlight !== null || this.pendingOps.length > 0 || incoming.text === this.localText)
     ) {
       return {
         nextLocalText: this.localText,
@@ -540,8 +640,46 @@ export class CollabDraftOtSession {
       };
     }
 
+    // WebSocket over TCP is strictly ordered, so a broadcast with `version < this.serverVersion`
+    // means the server room was recreated/evicted or our client optimistically bumped ahead of
+    // the hub. Resync cleanly to the hub's authoritative version instead of permanently dropping
+    // edits from the peer device!
+    if (incoming.version < this.serverVersion) {
+      const prevLocal = this.localText;
+      this.syncedText = incoming.text;
+      this.serverVersion = incoming.version;
+
+      let nextLocalText = incoming.text;
+      if (this.inFlight || this.pendingOps.length > 0) {
+        const localUnsentOps: CollabTextOp[] = [];
+        if (this.inFlight) localUnsentOps.push(this.inFlight);
+        if (this.pendingOps.length > 0) localUnsentOps.push(...this.pendingOps);
+        nextLocalText = applyTextOps(incoming.text, localUnsentOps);
+      }
+      const resyncOp = computeTextOp(prevLocal, nextLocalText, incoming.version);
+      const changed = nextLocalText !== prevLocal;
+      this.localText = nextLocalText;
+
+      const maxLen = this.localText.length;
+      const remoteCs =
+        typeof incoming.cursor_start === 'number'
+          ? Math.max(0, Math.min(maxLen, incoming.cursor_start))
+          : null;
+      const remoteCe =
+        typeof incoming.cursor_end === 'number'
+          ? Math.max(0, Math.min(maxLen, incoming.cursor_end))
+          : remoteCs;
+      return {
+        nextLocalText,
+        remoteOpsAppliedToLocal: resyncOp ? [resyncOp] : [],
+        changed,
+        remoteCursorStart: remoteCs,
+        remoteCursorEnd: remoteCe,
+      };
+    }
+
     const remoteOps: CollabTextOp[] =
-      incoming.ops && incoming.ops.length > 0
+      incoming.ops && incoming.ops.length > 0 && incoming.ops.length <= MAX_REMOTE_OPS_FOR_OT
         ? incoming.ops
         : (() => {
             const diff = computeTextOp(this.syncedText, incoming.text, this.serverVersion);
@@ -558,65 +696,96 @@ export class CollabDraftOtSession {
       typeof incoming.cursor_end === 'number'
         ? incoming.cursor_end
         : remoteCs;
+    let otOverflow = false;
 
     if (this.inFlight) {
       const clientOpId = this.inFlight.client_op_id;
-      const { aPrime, bPrime } = transformOpLists(
+      const { aPrime, bPrime, overflow } = transformOpLists(
         [this.inFlight],
         curRemote,
         aWinsTie,
         this.serverVersion,
         clientOpId
       );
-      if (remoteCs !== null) {
-        const transformed = transformCursorRange(
-          remoteCs,
-          remoteCe ?? remoteCs,
-          aPrime,
-          Number.MAX_SAFE_INTEGER,
-          false
-        );
-        remoteCs = transformed.start;
-        remoteCe = transformed.end;
-      }
-      if (aPrime.length === 1) {
-        this.inFlight = aPrime[0];
-      } else if (aPrime.length === 0) {
-        // Keep tracking the client_op_id as a no-op until the server ack arrives
-        this.inFlight = {
-          base_version: this.serverVersion,
-          index: 0,
-          delete_count: 0,
-          insert: '',
-          client_op_id: clientOpId,
-        };
+      if (overflow) {
+        otOverflow = true;
       } else {
-        this.inFlight = aPrime[0];
-        this.pendingOps = [...aPrime.slice(1), ...this.pendingOps];
+        if (remoteCs !== null) {
+          const transformed = transformCursorRange(
+            remoteCs,
+            remoteCe ?? remoteCs,
+            aPrime,
+            Number.MAX_SAFE_INTEGER,
+            false
+          );
+          remoteCs = transformed.start;
+          remoteCe = transformed.end;
+        }
+        if (aPrime.length === 1) {
+          this.inFlight = aPrime[0];
+        } else if (aPrime.length === 0) {
+          // Keep tracking the client_op_id as a no-op until the server ack arrives
+          this.inFlight = {
+            base_version: this.serverVersion,
+            index: 0,
+            delete_count: 0,
+            insert: '',
+            client_op_id: clientOpId,
+          };
+        } else {
+          this.inFlight = aPrime[0];
+          this.pendingOps = [...aPrime.slice(1), ...this.pendingOps];
+        }
+        curRemote = bPrime;
       }
-      curRemote = bPrime;
     }
 
-    if (this.pendingOps.length > 0) {
-      const { aPrime, bPrime } = transformOpLists(
+    if (!otOverflow && this.pendingOps.length > 0) {
+      const { aPrime, bPrime, overflow } = transformOpLists(
         this.pendingOps,
         curRemote,
         aWinsTie,
         this.serverVersion
       );
-      if (remoteCs !== null) {
-        const transformed = transformCursorRange(
-          remoteCs,
-          remoteCe ?? remoteCs,
-          aPrime,
-          Number.MAX_SAFE_INTEGER,
-          false
-        );
-        remoteCs = transformed.start;
-        remoteCe = transformed.end;
+      if (overflow) {
+        otOverflow = true;
+      } else {
+        if (remoteCs !== null) {
+          const transformed = transformCursorRange(
+            remoteCs,
+            remoteCe ?? remoteCs,
+            aPrime,
+            Number.MAX_SAFE_INTEGER,
+            false
+          );
+          remoteCs = transformed.start;
+          remoteCe = transformed.end;
+        }
+        this.pendingOps = aPrime;
+        curRemote = bPrime;
       }
-      this.pendingOps = aPrime;
-      curRemote = bPrime;
+    }
+
+    if (otOverflow) {
+      // Defensive snapshot convergence fallback when transformed op count exceeds safety cap.
+      const prevLocal = this.localText;
+      this.inFlight = null;
+      this.inFlightSentAt = 0;
+      this.pendingOps = [];
+      this.localText = incoming.text;
+      const snapOp = computeTextOp(prevLocal, incoming.text, this.serverVersion);
+      const maxLen = this.localText.length;
+      if (remoteCs !== null) {
+        remoteCs = Math.max(0, Math.min(maxLen, remoteCs));
+        remoteCe = Math.max(0, Math.min(maxLen, remoteCe ?? remoteCs));
+      }
+      return {
+        nextLocalText: incoming.text,
+        remoteOpsAppliedToLocal: snapOp ? [snapOp] : [],
+        changed: incoming.text !== prevLocal,
+        remoteCursorStart: remoteCs,
+        remoteCursorEnd: remoteCe,
+      };
     }
 
     let nextLocalText = applyTextOps(this.localText, curRemote);
@@ -665,37 +834,37 @@ const COLLABORATOR_PALETTE: ReadonlyArray<CollaboratorColorToken> = [
     caret: '#38bdf8',
     tagBg: '#0284c7',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(56, 189, 248, 0.22)',
+    selectionBg: 'rgba(56, 189, 248, 0.11)',
   },
   {
     caret: '#a78bfa',
     tagBg: '#7c3aed',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(167, 139, 250, 0.22)',
+    selectionBg: 'rgba(167, 139, 250, 0.11)',
   },
   {
     caret: '#34d399',
     tagBg: '#059669',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(52, 211, 153, 0.22)',
+    selectionBg: 'rgba(52, 211, 153, 0.11)',
   },
   {
     caret: '#fbbf24',
     tagBg: '#d97706',
     tagText: '#ffffff',
-    selectionBg: 'rgba(251, 191, 36, 0.22)',
+    selectionBg: 'rgba(251, 191, 36, 0.11)',
   },
   {
     caret: '#fb7185',
     tagBg: '#e11d48',
     tagText: '#fff1f2',
-    selectionBg: 'rgba(251, 113, 133, 0.22)',
+    selectionBg: 'rgba(251, 113, 133, 0.11)',
   },
   {
     caret: '#60a5fa',
     tagBg: '#2563eb',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(96, 165, 250, 0.22)',
+    selectionBg: 'rgba(96, 165, 250, 0.11)',
   },
 ];
 

@@ -1,5 +1,8 @@
 import { interruptTagLabel, parseUserInterruptMarker, type InterruptKind } from './chatInterrupted.ts';
-import { isDuplicateQueuedTranscriptMessage } from './chatQueueDedup.ts';
+import {
+  isDuplicateQueuedTranscriptMessage,
+  normalizeQueuedPromptText,
+} from './chatQueueDedup.ts';
 import { parsePromptMessageSegments, type SpecialChatMessage } from './specialChatMessages.ts';
 
 /**
@@ -66,22 +69,17 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
 export const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
 
 /**
- * Normalise a prompt for queue-duplicate matching: drop attachment markers, collapse CRLF, and
- * strip per-line padding. Must stay identical to the rule the queue tray uses, or a queued
- * prompt shows up twice — once in the tray and once in the feed.
+ * Unwraps Claude Code's `<pasted_content id="c103">...</pasted_content id="c103">` (and standard
+ * `<pasted_content ...>...</pasted_content>`) tags defensively on the client too so already-cached
+ * IndexedDB transcripts or older remote daemons never show raw paste wrapper tags in chat bubbles.
  */
-function normalizePromptText(s: string): string {
-  return s
-    .split('\n')
-    .filter((line) => !ATTACH_IMAGE_LINE_RE.test(line.trim()))
-    .join('\n')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .join('\n');
+export function unwrapClaudePastedContentTags(raw: string): string {
+  if (!raw || !raw.includes('<pasted_content')) return raw;
+  return raw.replace(
+    /<(pasted_content(?:\s+[^<>\n]*)?)>([\s\S]*?)(?:<\/\1>|<\/pasted_content>|$)/g,
+    '$2'
+  );
 }
-
 
 export interface ParsedUserMessage {
   text: string;
@@ -99,6 +97,7 @@ export function parseUserMessageParts(
   extraImages: string[] | undefined,
   baseUrl: string
 ): ParsedUserMessage {
+  const cleanedRaw = unwrapClaudePastedContentTags(raw);
   const base = baseUrl.replace(/\/+$/, '');
   const images: ParsedUserMessage['images'] = [];
   const seenKeys = new Set<string>();
@@ -124,7 +123,7 @@ export function parseUserMessageParts(
     }
   }
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of cleanedRaw.split(/\r?\n/)) {
     const m = line.trim().match(ATTACH_IMAGE_LINE_RE);
     if (m) {
       const p = m[1].trim();
@@ -167,6 +166,13 @@ export function summarizeActivityCalls(calls: ChatToolCall[], hasThoughts = fals
   return top ? `${label} · ${top}` : label;
 }
 
+const CHAT_TIME_FORMATTER =
+  typeof Intl !== 'undefined' && typeof Intl.DateTimeFormat === 'function'
+    ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+    : null;
+const CHAT_TIME_CACHE_LIMIT = 512;
+const chatTimeCache = new Map<string, string>();
+
 /**
  * Local wall-clock time for a turn, or '' if the timestamp is unusable.
  *
@@ -176,13 +182,25 @@ export function summarizeActivityCalls(calls: ChatToolCall[], hasThoughts = fals
  * "Invalid Date" into the timestamp slot instead of leaving it blank.
  */
 export function formatChatTime(iso: string): string {
+  const cached = chatTimeCache.get(iso);
+  if (cached !== undefined) return cached;
+  let formatted = '';
   try {
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (!Number.isNaN(d.getTime())) {
+      formatted = CHAT_TIME_FORMATTER
+        ? CHAT_TIME_FORMATTER.format(d)
+        : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
   } catch {
-    return '';
+    formatted = '';
   }
+  if (chatTimeCache.size >= CHAT_TIME_CACHE_LIMIT) {
+    const oldest = chatTimeCache.keys().next().value;
+    if (oldest !== undefined) chatTimeCache.delete(oldest);
+  }
+  chatTimeCache.set(iso, formatted);
+  return formatted;
 }
 
 /** Transcript message as the correlator consumes it. Mirrors `AgentTranscriptMessage`. */
@@ -231,6 +249,16 @@ export interface CorrelateResult {
   trailingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null;
 }
 
+function isHarnessPlumbingUserText(text: string): boolean {
+  const trimmed = text.trimStart();
+  return (
+    trimmed.startsWith('<task-notification>') ||
+    trimmed.startsWith('<system-reminder>') ||
+    trimmed.startsWith('<local-command') ||
+    trimmed.startsWith('<command-name>')
+  );
+}
+
 export function correlateTranscript(
   messages: ChatTranscriptMessage[],
   opts: CorrelateOptions = {}
@@ -239,6 +267,27 @@ export function correlateTranscript(
   const items: ChatFeedItem<InterruptKind, SpecialChatMessage>[] = [];
   let pending: ChatFeedItem<InterruptKind, SpecialChatMessage> | null = null;
   let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
+
+  // Locate the newest real (non-pending, non-queued, non-plumbing) user message by both
+  // position and timestamp so stale synthetic `pending-ev-*` daemon overlays never linger
+  // above or below a newer delivered user message.
+  let newestRealUserIdx = -1;
+  let newestRealUserMs = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role !== 'user' || m.queued || m.id.startsWith('pending-ev-')) continue;
+    const raw = m.text || '';
+    if (isHarnessPlumbingUserText(raw)) continue;
+    const parsedInt = parseUserInterruptMarker(raw);
+    if (parsedInt.isStandalone && parsedInt.kind) continue;
+    newestRealUserIdx = i;
+    if (m.created_at) {
+      const ms = Date.parse(m.created_at);
+      if (Number.isFinite(ms) && ms > newestRealUserMs) {
+        newestRealUserMs = ms;
+      }
+    }
+  }
 
   const flushPending = () => {
     if (pending) {
@@ -266,22 +315,31 @@ export function correlateTranscript(
 for (let i = 0; i < messages.length; i++) {
   const msg = messages[i];
   if (msg.role !== 'assistant') {
-    const trimmedUser = (msg.text || '').trimStart();
-    if (
-      msg.role === 'user' &&
-      (trimmedUser.startsWith('<task-notification>') ||
-        trimmedUser.startsWith('<system-reminder>') ||
-        trimmedUser.startsWith('<local-command') ||
-        trimmedUser.startsWith('<command-name>'))
-    ) {
+    if (msg.role === 'user' && isHarnessPlumbingUserText(msg.text || '')) {
       continue;
+    }
+    // Drop any synthetic `pending-ev-*` daemon overlay whose position or timestamp is older
+    // than the newest non-pending delivered user message in the transcript.
+    if (msg.role === 'user' && msg.id.startsWith('pending-ev-') && newestRealUserIdx !== -1) {
+      if (i < newestRealUserIdx) {
+        continue;
+      }
+      if (msg.created_at && Number.isFinite(newestRealUserMs)) {
+        const evMs = Date.parse(msg.created_at);
+        if (Number.isFinite(evMs) && evMs < newestRealUserMs) {
+          continue;
+        }
+      }
     }
     // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
     if (
-      isDuplicateQueuedTranscriptMessage({ role: msg.role, text: msg.text ?? '', queued: msg.queued }, queuedNorms) ||
+      isDuplicateQueuedTranscriptMessage(
+        { id: msg.id, role: msg.role, text: msg.text ?? '', queued: msg.queued, images: msg.images },
+        queuedNorms
+      ) ||
       (msg.role === 'user' &&
         msg.id.startsWith('pending-ev-') &&
-        queuedNorms.has(normalizePromptText(msg.text || '')))
+        queuedNorms.has(normalizeQueuedPromptText(msg.text || '', msg.images)))
     ) {
       continue;
     }

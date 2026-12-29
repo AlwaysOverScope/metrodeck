@@ -20,7 +20,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Deserialize;
@@ -29,6 +29,15 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::state::AppState;
+
+/// The `--model` value for a Claude CLI launch: the session's explicit model, else `default`.
+///
+/// Always passing one matters on resume: `claude --resume <id>` without `--model` keeps the model
+/// the conversation started on, so a session would never move to a newer default after a CLI
+/// update or settings change. `default` follows the user's configured default instead.
+pub(crate) fn claude_model_arg(model: Option<&str>) -> &str {
+    model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or("default")
+}
 
 /// Derive a safe deterministic `tmux` session name for an agent entity.
 /// Always keys off the unique `agent_id` (`<slug(name)>-<randomhash>`) so agents
@@ -53,14 +62,115 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
+/// Returns `true` when `path` looks like a Cargo unit/integration test harness binary
+/// (classic `.../deps/<name>-<16hex>[.exe]` OR newer Cargo `.../build/<pkg>/<16hex>/out/<name>-<16hex>[.exe]`),
+/// and `false` for real `metrodeck-*` / `ae-*` production binaries (even when launched via `cargo run`).
+pub(crate) fn is_cargo_test_binary_path(path: &std::path::Path) -> bool {
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let parent_is_cargo_test_dir = parent_name.eq_ignore_ascii_case("deps")
+        || parent_name.eq_ignore_ascii_case("out");
+    if !parent_is_cargo_test_dir {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    let low = stem.to_ascii_lowercase();
+    if low == "metrodeck-daemon"
+        || low == "ae-daemon"
+        || low == "metrodeck-infra"
+        || low == "metrodeck-pty"
+        || low == "metrodeck-server"
+    {
+        return false;
+    }
+    let Some((_, suffix)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when running inside `cargo test` (either unit tests compiled with `#[cfg(test)]`
+/// OR integration tests in `tests/*.rs` that link `metrodeck_server` without `#[cfg(test)]`).
+///
+/// Unless `METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS=1` is explicitly set, Cargo test processes are
+/// automatically isolated from the host's live `tmux` server and `metrodeck-pty` sidecar so
+/// tests can never inject messages or spawn/kill sessions in the operator's live sessions.
+pub(crate) fn is_cargo_test_binary() -> bool {
+    if std::env::var("METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if cfg!(test) {
+        return true;
+    }
+    static IS_TEST_BIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TEST_BIN.get_or_init(|| {
+        if std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+            return true;
+        }
+        std::env::current_exe()
+            .map(|p| is_cargo_test_binary_path(&p))
+            .unwrap_or(false)
+    })
+}
+
+fn default_isolated_test_tmux_socket() -> String {
+    static TEST_SOCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEST_SOCK
+        .get_or_init(|| {
+            let sock = format!("metrodeck-test-{}", std::process::id());
+            #[cfg(unix)]
+            {
+                extern "C" fn cleanup_test_tmux_server() {
+                    let sock = format!("metrodeck-test-{}", std::process::id());
+                    let _ = std::process::Command::new("tmux")
+                        .args(["-L", &sock, "kill-server"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                unsafe {
+                    libc::atexit(cleanup_test_tmux_server);
+                }
+            }
+            sock
+        })
+        .clone()
+}
+
 /// Optional private tmux server socket (`AE_TMUX_SOCKET`, matching Clawtree's
 /// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
 /// isolated from user tmux sessions.
+///
+/// Under `cargo test` (both `#[cfg(test)]` unit tests AND integration tests in `tests/*.rs`),
+/// defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with automatic
+/// `kill-server` cleanup on exit so `cargo test` can never leak sessions or send keystrokes
+/// into the host's default live tmux server.
 pub fn tmux_socket_name() -> Option<String> {
-    std::env::var("AE_TMUX_SOCKET")
+    if let Some(explicit) = std::env::var("AE_TMUX_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    if is_cargo_test_binary() {
+        return Some(default_isolated_test_tmux_socket());
+    }
+    None
 }
 
 /// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
@@ -91,6 +201,104 @@ pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) ->
         c.args(["-L", &sock]);
     }
     c
+}
+
+pub(crate) const TMUX_READ_TIMEOUT: Duration = Duration::from_millis(2000);
+pub(crate) const TMUX_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Run a `tmux` (or `wsl.exe --exec tmux`) subprocess with a hard upper-bound timeout.
+/// Sets `kill_on_drop(true)` so a wedged `tmux` or Windows `wsl.exe` child is terminated
+/// immediately on timeout instead of hanging HTTP request handlers.
+pub(crate) async fn run_tmux_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out",
+        )),
+    }
+}
+
+/// Check if a native session currently lives in `metrodeck-pty`.
+pub async fn is_session_in_pty(raw_target: &str, target: SessionExecutionTarget) -> bool {
+    if target != SessionExecutionTarget::Native || !crate::pty_backend::is_pty_enabled_or_running()
+    {
+        return false;
+    }
+    crate::pty_backend::PtyPool::global()
+        .has_session(raw_target)
+        .await
+}
+
+/// Check ONLY legacy `tmux` (ignoring `metrodeck-pty`) — used by the migration engine.
+pub async fn has_legacy_tmux_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    let exact = format!("={bare}");
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["has-session", "-t", &exact]);
+    run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Kill ONLY a legacy `tmux` session (never touching `metrodeck-pty`) — used by the migration
+/// engine after atomically spawning and verifying the replacement session inside `metrodeck-pty`.
+pub async fn kill_legacy_tmux_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    mark_tmux_session_unconfigured(bare);
+    let exact = format!("={bare}");
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["kill-session", "-t", &exact]);
+    run_tmux_output_with_timeout(&mut cmd, TMUX_SETUP_TIMEOUT)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Kill a persistent terminal session across BOTH `metrodeck-pty` (if running) and legacy `tmux`.
+/// Returns `true` if a live session existed and was terminated on either backend.
+pub async fn kill_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let bare = crate::pty_backend::bare_session_name(session_name);
+    let mut killed = false;
+    if target == SessionExecutionTarget::Native && crate::pty_backend::is_pty_enabled_or_running() {
+        let existed = crate::pty_backend::PtyPool::global().has_session(bare).await;
+        if crate::pty_backend::PtyPool::global().kill(bare).await.is_ok() && existed {
+            killed = true;
+        }
+    }
+    if kill_legacy_tmux_session_for(bare, target, distro).await {
+        killed = true;
+    }
+    killed
+}
+
+/// Check whether a session exists (in `metrodeck-pty` OR legacy `tmux`) for a specific target.
+pub async fn has_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    if is_session_in_pty(session_name, target).await {
+        return true;
+    }
+    has_legacy_tmux_session_for(session_name, target, distro).await
 }
 
 fn tmux_pty_attach_command(
@@ -138,11 +346,17 @@ fn format_attach_command(
     format!("tmux attach -t {session_name}")
 }
 
-/// Check whether `tmux` is installed and executable on this host (or inside the target WSL distro).
+/// Check whether a persistent terminal backend (`metrodeck-pty` or `tmux`) is available on this
+/// host (or inside the target WSL distro).
 pub async fn tmux_available_for(target: SessionExecutionTarget, distro: Option<&str>) -> bool {
-    tmux_command_for(target, distro)
-        .arg("-V")
-        .output()
+    if target == SessionExecutionTarget::Native
+        && crate::pty_backend::is_pty_preferred_for_new_native_sessions()
+    {
+        return true;
+    }
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.arg("-V");
+    run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -184,7 +398,7 @@ fn tmux_session_age(session_name: &str) -> Option<std::time::Duration> {
         .and_then(|guard| guard.get(session_name).map(|ts| ts.elapsed()))
 }
 
-fn mark_tmux_session_unconfigured(session_name: &str) {
+pub(crate) fn mark_tmux_session_unconfigured(session_name: &str) {
     if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
         guard.remove(session_name);
     }
@@ -194,7 +408,7 @@ fn mark_tmux_session_unconfigured(session_name: &str) {
 }
 
 /// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
-/// `aggressive-resize on`, `history-limit 10000`) to a session in a **single** batched `tmux`
+/// `aggressive-resize on`, `history-limit 2500`) to a session in a **single** batched `tmux`
 /// invocation (instead of 7 sequential subprocess spawns!). Uses the `=session:` target form so
 /// tmux 3.2a (Ubuntu 22.04) and newer accept it reliably, and caches already-configured live
 /// sessions in memory so subsequent WebSocket attaches skip the subprocess completely.
@@ -212,54 +426,68 @@ async fn configure_tmux_session_options(
         }
     }
     let opt_target = exact_tmux_pane_target(session_name);
-    let batched = tmux_command_for(exec_target, exec_distro)
-        .args([
-            "set-option", "-t", opt_target.as_str(), "status", "off", ";",
-            "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
-            "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
-            "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
-            "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
-            "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
-            "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
-        ])
-        .output()
-        .await;
-    if batched.map(|o| o.status.success()).unwrap_or(false) {
+    let mut batch_cmd = tmux_command_for(exec_target, exec_distro);
+    batch_cmd.args([
+        "set-option", "-t", opt_target.as_str(), "status", "off", ";",
+        "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
+        "set-option", "-t", opt_target.as_str(), "history-limit", "2500", ";",
+        "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
+        "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
+        "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
+        "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
+    ]);
+    let batched = run_tmux_output_with_timeout(&mut batch_cmd, TMUX_SETUP_TIMEOUT).await;
+    if batched.as_ref().map(|o| o.status.success()).unwrap_or(false) {
         if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
             guard.insert(session_name.to_string());
         }
+        return;
+    }
+    if batched
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
         return;
     }
     // Fallback for older/unusual tmux builds where one option fails the batch
     for opt in [
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
-        ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
+        ["set-option", "-t", opt_target.as_str(), "history-limit", "2500"],
         ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
         ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
         ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
     ] {
-        let _ = tmux_command_for(exec_target, exec_distro)
-            .args(opt)
-            .output()
-            .await;
+        let mut opt_cmd = tmux_command_for(exec_target, exec_distro);
+        opt_cmd.args(opt);
+        if run_tmux_output_with_timeout(&mut opt_cmd, TMUX_READ_TIMEOUT)
+            .await
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return;
+        }
     }
     if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
         guard.insert(session_name.to_string());
     }
 }
 
-/// Capture the current plain-text contents of a tmux pane for a specific execution target.
+/// Capture the current plain-text contents of a session pane (`metrodeck-pty` or legacy `tmux`).
 pub async fn capture_pane_plain_for(
     session_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<String, String> {
+    if is_session_in_pty(session_name, target).await {
+        return crate::pty_backend::PtyPool::global()
+            .capture_plain(session_name)
+            .await;
+    }
     let pane_target = exact_tmux_pane_target(session_name);
-    let out = tmux_command_for(target, distro)
-        .args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux capture-pane failed: {e}"))?;
     if !out.status.success() {
@@ -282,16 +510,36 @@ pub async fn capture_pane_plain(session_name: &str) -> Result<String, String> {
     capture_pane_plain_for(session_name, SessionExecutionTarget::Native, None).await
 }
 
-/// Query tmux's active foreground command name (`#{pane_current_command}`) for a session pane.
+/// Query the active foreground command name for a session pane (`metrodeck-pty` or legacy `tmux`).
 pub async fn pane_current_command_for(
     session_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Option<String> {
+    if is_session_in_pty(session_name, target).await {
+        let info = crate::pty_backend::PtyPool::global()
+            .session_info(session_name)
+            .await?;
+        let raw_cmd = info
+            .argv
+            .iter()
+            .find(|a| {
+                let b = Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or(a);
+                !matches!(b, "env" | "nice" | "ionice" | "systemd-run")
+                    && !a.starts_with('-')
+                    && !a.contains('=')
+            })
+            .or_else(|| info.argv.first())?;
+        let base = Path::new(raw_cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_cmd);
+        return Some(base.to_string());
+    }
     let pane_target = exact_tmux_pane_target(session_name);
-    let out = tmux_command_for(target, distro)
-        .args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .ok()?;
     if !out.status.success() {
@@ -483,10 +731,13 @@ async fn exit_tmux_copy_mode_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) {
-    let _ = tmux_command_for(target, distro)
-        .args(["copy-mode", "-q", "-t", exact_target])
-        .output()
-        .await;
+    // `metrodeck-pty` has no copy-mode state to exit.
+    if is_session_in_pty(exact_target, target).await {
+        return;
+    }
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["copy-mode", "-q", "-t", exact_target]);
+    let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT).await;
 }
 
 /// Parsed fields from `tmux list-panes -t =<session>: -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}"`.
@@ -519,15 +770,29 @@ async fn probe_pane_state(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Option<TmuxPaneProbe> {
-    let out = tmux_command_for(target, distro)
-        .args([
-            "list-panes",
-            "-t",
-            &exact_tmux_pane_target(sess_name),
-            "-F",
-            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}",
-        ])
-        .output()
+    if is_session_in_pty(sess_name, target).await {
+        let info = crate::pty_backend::PtyPool::global()
+            .session_info(sess_name)
+            .await?;
+        let cmd = pane_current_command_for(sess_name, target, distro)
+            .await
+            .unwrap_or_default();
+        return Some(TmuxPaneProbe {
+            is_dead: !info.alive,
+            pid: info.pid.unwrap_or(0),
+            cmd,
+            in_mode: false,
+        });
+    }
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args([
+        "list-panes",
+        "-t",
+        &exact_tmux_pane_target(sess_name),
+        "-F",
+        "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}",
+    ]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .ok()
         .filter(|o| o.status.success())?;
@@ -560,6 +825,87 @@ pub(crate) fn pane_can_accept_agent_prompt(
     has_agent_descendant
 }
 
+/// Prefix on `send_prompt_to_tmux` errors when an interactive CLI (notably AGY) cannot accept a
+/// prompt yet because its executor is still finishing the previous input. Callers use this to
+/// wait for the executor to settle and retry (or re-queue at the front) instead of dropping the
+/// prompt or flipping the session into a false `NeedsInput` failure.
+pub(crate) const TMUX_EXECUTOR_BUSY_PREFIX: &str = "tmux_executor_busy:";
+
+pub(crate) fn is_tmux_executor_busy_error(err: &str) -> bool {
+    err.starts_with(TMUX_EXECUTOR_BUSY_PREFIX)
+}
+
+/// Normalize pane text for error-string scanning so narrow-pane line wraps and box-drawing borders
+/// (e.g. `│ Failed to send message: executor has not\n│ processed the previous input yet`) still
+/// match reliably.
+fn normalize_pane_for_error_scan(pane: &str) -> String {
+    let mut out = String::with_capacity(pane.len());
+    let mut prev_space = true;
+    for ch in pane.chars() {
+        if matches!(
+            ch,
+            '│' | '┃' | '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+        ) || ch.is_whitespace()
+        {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Count occurrences of AGY's executor-busy rejection notice in a pane snapshot.
+pub(crate) fn count_executor_busy_rejections(pane: &str) -> usize {
+    let norm = normalize_pane_for_error_scan(pane);
+    if norm.is_empty() {
+        return 0;
+    }
+    // Canonicalize the full error first so a single AGY line containing both
+    // `failed to send message: executor` and `executor has not processed the previous input yet`
+    // is counted once rather than twice.
+    const MARKER: &str = "\u{1e}";
+    let collapsed = norm
+        .replace(
+            "failed to send message: executor has not processed the previous input yet",
+            MARKER,
+        )
+        .replace("executor has not processed the previous input yet", MARKER)
+        .replace("failed to send message: executor", MARKER)
+        .replace("previous input has not been processed", MARKER);
+    collapsed.matches(MARKER).count()
+}
+
+fn pane_tail_lines(pane: &str, max_lines: usize) -> String {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(max_lines);
+    non_empty[start..].join("\n")
+}
+
+/// True when `after` contains a newly printed AGY executor-busy rejection compared to `before`.
+///
+/// Comparing both the full pane count AND the bottom 14-line tail catches both standard appends
+/// and scroll-off cases where an old rejection scrolled off the top while a new one printed at
+/// the bottom, while never false-triggering on an unchanged historical error in scrollback.
+pub(crate) fn pane_shows_new_executor_busy_rejection(before: &str, after: &str) -> bool {
+    if count_executor_busy_rejections(after) > count_executor_busy_rejections(before) {
+        return true;
+    }
+    let before_tail = pane_tail_lines(before, 14);
+    let after_tail = pane_tail_lines(after, 14);
+    count_executor_busy_rejections(&after_tail) > count_executor_busy_rejections(&before_tail)
+}
+
 /// What became of a prompt after it was pasted and Enter was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptDelivery {
@@ -567,6 +913,8 @@ pub(crate) enum PromptDelivery {
     Submitted,
     /// Pasted but still sitting unsubmitted. Press Enter again.
     DraftUnsent,
+    /// The CLI rejected the submission because its executor has not finished the previous input.
+    RejectedBusy,
     /// Nothing took it. Must never be reported as sent.
     NeverArrived,
 }
@@ -615,6 +963,330 @@ pub(crate) fn classify_prompt_delivery(
     // here matters: reporting a delivered prompt as lost would strand it in the queue and invite a
     // duplicate send, which is the opposite failure and just as bad.
     PromptDelivery::Submitted
+}
+
+/// True when `line` starts with an input-box prompt sigil (`❯`, `›`, or optionally `>`)
+/// after optional box-drawing border (`│`) and leading whitespace.
+fn line_has_input_box_prompt_sigil(line: &str, include_ascii_gt: bool) -> bool {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('│') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_suffix('│') {
+        s = rest.trim_end();
+    }
+    let sigils: &[&str] = if include_ascii_gt {
+        &["❯", "›", ">"]
+    } else {
+        &["❯", "›"]
+    };
+    for sigil in sigils {
+        if let Some(rest) = s.strip_prefix(sigil) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the bottom of the pane contains a bordered TUI input box enclosed between two
+/// horizontal divider rules (`────` above and below the active prompt).
+fn pane_has_bordered_input_box(pane: &str) -> bool {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    let tail = &non_empty[tail_start..];
+    let rule_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| if is_tui_rule_line(l) { Some(i) } else { None })
+        .collect();
+    if rule_indices.len() >= 2 {
+        let top = rule_indices[rule_indices.len() - 2];
+        let bottom = rule_indices[rule_indices.len() - 1];
+        return bottom > top + 1;
+    }
+    false
+}
+
+/// Strip leading box-drawing borders and prompt sigils (`❯`, `>`, `›`) from an input-box line.
+fn strip_input_box_prompt_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('│') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_suffix('│') {
+        s = rest.trim_end();
+    }
+    for sigil in ["❯", "›", ">"] {
+        if let Some(rest) = s.strip_prefix(sigil) {
+            // Only strip the sigil if followed by whitespace or end-of-line so `>>` or `>foo` isn't misread.
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                s = rest.trim_start();
+                break;
+            }
+        }
+    }
+    s.trim()
+}
+
+/// True when `content` (already stripped of `❯`/`>`/`›`) is a known dim TUI placeholder hint
+/// rather than real user-typed or Escape-restored draft text.
+fn is_tui_input_placeholder_line(content: &str) -> bool {
+    if content.is_empty() {
+        return true;
+    }
+    let lower = content.to_ascii_lowercase();
+    lower.starts_with("try \"")
+        || lower.starts_with("try '")
+        || lower.starts_with("try “")
+        || lower.starts_with("ask anything")
+        || lower.starts_with("ask claude")
+        || lower.starts_with("message claude")
+        || lower.starts_with("type your message")
+        || lower.starts_with("type a message")
+        || lower.starts_with("send a message")
+        || lower.starts_with("enter a prompt")
+        || lower.starts_with("what would you like")
+        || lower.starts_with("/help")
+        || lower.starts_with("? for shortcuts")
+        || lower.starts_with("press enter")
+        || lower.starts_with("press tab")
+        || is_tui_footer_chrome(content)
+}
+
+/// Extract non-empty, non-placeholder draft lines currently sitting inside the active TUI input box.
+///
+/// Anchors on an explicit prompt-sigil line (`❯`/`›`/`>`) so normal assistant output or spinners
+/// above the input box are never misclassified as user draft text, and ignores interactive
+/// permission dialogs (`❯ 1. Yes`).
+pub(crate) fn extract_non_empty_input_box_draft_lines(pane: &str) -> Vec<String> {
+    if !pane_has_agent_tui(pane) || detect_interactive_prompt_in_pane(pane).is_some() {
+        return Vec::new();
+    }
+    if pane_shows_active_turn(pane) && !pane_has_bordered_input_box(pane) {
+        return Vec::new();
+    }
+    let box_lines = extract_active_input_box_lines(pane);
+    let Some(prompt_start) = box_lines
+        .iter()
+        .rposition(|l| line_has_input_box_prompt_sigil(l, false))
+        .or_else(|| {
+            box_lines
+                .iter()
+                .rposition(|l| line_has_input_box_prompt_sigil(l, true))
+        })
+    else {
+        return Vec::new();
+    };
+    box_lines[prompt_start..]
+        .iter()
+        .copied()
+        .map(strip_input_box_prompt_prefix)
+        .filter(|c| !is_tui_input_placeholder_line(c))
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when the extracted input-box draft contains an opaque collapsed paste/image token whose
+/// underlying contents cannot be verified against a specific target prompt.
+fn draft_lines_contain_opaque_paste_token(draft_lines: &[String]) -> bool {
+    draft_lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("[pasted text #")
+            || lower.contains("[pasted content")
+            || lower.contains("[image #")
+    })
+}
+
+/// True when the literal text sitting in the TUI input box already matches `target_prompt`
+/// (e.g. from a `DraftUnsent` retry), so we should press Enter without pasting a second copy.
+///
+/// Returns `false` for opaque `[Pasted text #...]` / `[Image #...]` tokens because we cannot tell
+/// whether an opaque token belongs to an interrupted Prompt 1 or to `target_prompt`; treating
+/// opaque tokens as `StaleOtherDraft` clears them and pastes `target_prompt` cleanly.
+fn draft_matches_target_prompt(draft_lines: &[String], target_prompt: &str) -> bool {
+    if draft_lines.is_empty() || draft_lines_contain_opaque_paste_token(draft_lines) {
+        return false;
+    }
+    let target_norm = target_prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if target_norm.is_empty() {
+        return false;
+    }
+    let draft_norm = draft_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if draft_norm == target_norm {
+        return true;
+    }
+    if target_norm.len() > 64 && draft_norm.len() <= target_norm.len() + 24 {
+        let first_needle: String = target_prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(36)
+            .collect();
+        let last_needle: String = target_prompt
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(36)
+            .collect();
+        if !first_needle.is_empty()
+            && !last_needle.is_empty()
+            && draft_norm.starts_with(&first_needle)
+            && draft_norm.contains(&last_needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// State of the active TUI input box immediately before pasting a new prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrePasteInputState {
+    /// Input box is empty (or only shows a dim placeholder), or no agent TUI is expected.
+    Clean,
+    /// This exact prompt is already sitting in the input box (e.g. from a `DraftUnsent` retry):
+    /// skip pasting and press Enter only so the prompt is never duplicated (`<p><p>`).
+    TargetPromptAlreadyDrafted,
+    /// A different stale or Escape-restored draft (e.g. Prompt 1 restored when Claude Code was
+    /// interrupted by Force Send) is sitting in the input box: clear it before pasting Prompt 2
+    /// so the two prompts never concatenate (`<p1><p2>`).
+    StaleOtherDraft,
+}
+
+/// Classify what (if anything) is already sitting in the TUI input box right before pasting.
+pub(crate) fn classify_pre_paste_input_box(
+    pane: &str,
+    target_prompt: &str,
+    agent_tui_expected: bool,
+) -> PrePasteInputState {
+    if !agent_tui_expected
+        || !pane_has_agent_tui(pane)
+        || detect_interactive_prompt_in_pane(pane).is_some()
+    {
+        return PrePasteInputState::Clean;
+    }
+    let draft_lines = extract_non_empty_input_box_draft_lines(pane);
+    if draft_lines.is_empty() {
+        return PrePasteInputState::Clean;
+    }
+    if !pane_shows_active_turn(pane) && draft_matches_target_prompt(&draft_lines, target_prompt) {
+        return PrePasteInputState::TargetPromptAlreadyDrafted;
+    }
+    PrePasteInputState::StaleOtherDraft
+}
+
+/// True when the remaining input-box draft clearly contains multi-line content or pasted-block
+/// tokens (`[Pasted text #`, `[Image #`) where a single `Ctrl+U` cannot clear the whole buffer.
+fn draft_needs_multiline_clear(draft_lines: &[String]) -> bool {
+    draft_lines.len() >= 2 || draft_lines_contain_opaque_paste_token(draft_lines)
+}
+
+/// Safely clear any non-empty draft sitting in a Claude/AGY TUI input box so a force-sent or
+/// retried prompt never appends onto a previously restored prompt (`<p1><p2>`).
+///
+/// Uses `C-e` + `C-u` first (a harmless no-op if the prompt happens to be empty or only holds a
+/// dim ghost suggestion). Only if confirmed multi-line/pasted draft text STILL remains on an idle
+/// Claude Code prompt does it send a single `C-c` (which clears a non-empty multi-line draft in
+/// Claude Code without exiting; never sent on an empty prompt or while a turn is active).
+async fn clear_non_empty_tui_draft_for(
+    exact_target: &str,
+    runtime: &AgentRuntime,
+    exec_target: SessionExecutionTarget,
+    exec_distro: Option<&str>,
+) {
+    if !matches!(runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
+        return;
+    }
+    let in_pty = is_session_in_pty(exact_target, exec_target).await;
+    // 1. Move to end of line and kill to start of line (`C-e`, `C-u`). Harmless on empty prompt.
+    if in_pty {
+        let _ = crate::pty_backend::PtyPool::global()
+            .send_raw(exact_target, b"\x05\x15")
+            .await;
+    } else {
+        let mut clear_cmd = tmux_command_for(exec_target, exec_distro);
+        clear_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u"]);
+        let _ = run_tmux_output_with_timeout(&mut clear_cmd, TMUX_READ_TIMEOUT).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+
+    let Ok(after_cu) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
+        return;
+    };
+    let mut remaining = extract_non_empty_input_box_draft_lines(&after_cu);
+    if remaining.is_empty() {
+        return;
+    }
+
+    if matches!(runtime, AgentRuntime::Claude)
+        && !pane_shows_active_turn(&after_cu)
+        && draft_needs_multiline_clear(&remaining)
+    {
+        // Claude Code clears a non-empty multi-line/pasted draft on a single Ctrl+C (it only
+        // prompts/exits on repeated Ctrl+C when the input box is already empty).
+        if in_pty {
+            let _ = crate::pty_backend::PtyPool::global()
+                .send_raw(exact_target, b"\x03")
+                .await;
+        } else {
+            let mut cc_cmd = tmux_command_for(exec_target, exec_distro);
+            cc_cmd.args(["send-keys", "-t", exact_target, "C-c"]);
+            let _ = run_tmux_output_with_timeout(&mut cc_cmd, TMUX_READ_TIMEOUT).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        return;
+    }
+
+    // For AGY (or remaining multi-line lines), step back across lines with `C-e`, `C-u`, `BSpace`
+    // while the draft shrinks, bounded to at most 4 iterations so we never hang.
+    for _ in 0..4 {
+        let prev_len = remaining.iter().map(|s| s.len()).sum::<usize>();
+        if in_pty {
+            let _ = crate::pty_backend::PtyPool::global()
+                .send_raw(exact_target, b"\x05\x15\x7f")
+                .await;
+        } else {
+            let mut step_cmd = tmux_command_for(exec_target, exec_distro);
+            step_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u", "BSpace"]);
+            let _ = run_tmux_output_with_timeout(&mut step_cmd, TMUX_READ_TIMEOUT).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        let Ok(fresh) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
+            break;
+        };
+        remaining = extract_non_empty_input_box_draft_lines(&fresh);
+        let next_len = remaining.iter().map(|s| s.len()).sum::<usize>();
+        if remaining.is_empty() || next_len >= prev_len {
+            break;
+        }
+    }
 }
 
 /// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
@@ -747,6 +1419,17 @@ async fn deliver_text_to_tmux_opts_for(
 ) -> Result<bool, String> {
     let use_bracketed_paste =
         force_bracketed || text.contains('\n') || text.contains('\r') || text.len() > 160;
+    if is_session_in_pty(exact_target, target).await {
+        let payload = if use_bracketed_paste {
+            sanitize_paste_payload(text)
+        } else {
+            text.to_string()
+        };
+        crate::pty_backend::PtyPool::global()
+            .send_input(exact_target, payload.as_bytes(), use_bracketed_paste, false)
+            .await?;
+        return Ok(use_bracketed_paste);
+    }
     if use_bracketed_paste {
         let sanitized = sanitize_paste_payload(text);
         let mut last_err = String::new();
@@ -755,29 +1438,47 @@ async fn deliver_text_to_tmux_opts_for(
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
             let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
-            let mut load = tmux_command_for(target, distro)
+            let mut load_cmd = tmux_command_for(target, distro);
+            load_cmd
                 .args(["load-buffer", "-b", &buf_name, "-"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut load = load_cmd
                 .spawn()
                 .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
 
             if let Some(mut stdin) = load.stdin.take() {
                 use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(sanitized.as_bytes()).await;
-                let _ = stdin.shutdown().await;
+                let _ = tokio::time::timeout(
+                    TMUX_SETUP_TIMEOUT,
+                    async {
+                        let _ = stdin.write_all(sanitized.as_bytes()).await;
+                        let _ = stdin.shutdown().await;
+                    },
+                )
+                .await;
             }
 
-            let load_out = load
-                .wait_with_output()
+            let load_out = tokio::time::timeout(TMUX_SETUP_TIMEOUT, load.wait_with_output())
                 .await
+                .map_err(|_| "tmux load-buffer timed out".to_string())?
                 .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
 
             if load_out.status.success() {
-                let paste_out = tmux_command_for(target, distro)
-                    .args(["paste-buffer", "-p", "-r", "-d", "-b", &buf_name, "-t", exact_target])
-                    .output()
+                let mut paste_cmd = tmux_command_for(target, distro);
+                paste_cmd.args([
+                    "paste-buffer",
+                    "-p",
+                    "-r",
+                    "-d",
+                    "-b",
+                    &buf_name,
+                    "-t",
+                    exact_target,
+                ]);
+                let paste_out = run_tmux_output_with_timeout(&mut paste_cmd, TMUX_SETUP_TIMEOUT)
                     .await
                     .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
                 if paste_out.status.success() {
@@ -787,10 +1488,9 @@ async fn deliver_text_to_tmux_opts_for(
                     "tmux paste-buffer error: {}",
                     String::from_utf8_lossy(&paste_out.stderr).trim()
                 );
-                let _ = tmux_command_for(target, distro)
-                    .args(["delete-buffer", "-b", &buf_name])
-                    .output()
-                    .await;
+                let mut del_cmd = tmux_command_for(target, distro);
+                del_cmd.args(["delete-buffer", "-b", &buf_name]);
+                let _ = run_tmux_output_with_timeout(&mut del_cmd, TMUX_READ_TIMEOUT).await;
             } else {
                 last_err = format!(
                     "tmux load-buffer error: {}",
@@ -807,9 +1507,9 @@ async fn deliver_text_to_tmux_opts_for(
         }
     }
 
-    let mut send_text = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "-l", "--", text])
-        .output()
+    let mut send_cmd = tmux_command_for(target, distro);
+    send_cmd.args(["send-keys", "-t", exact_target, "-l", "--", text]);
+    let mut send_text = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux send-keys failed: {e}"))?;
     if !send_text.status.success() {
@@ -817,9 +1517,9 @@ async fn deliver_text_to_tmux_opts_for(
         // Defensive recovery if a concurrent tmux client scrolled into copy-mode right before send.
         if stderr.to_ascii_lowercase().contains("not in a mode") {
             exit_tmux_copy_mode_for(exact_target, target, distro).await;
-            send_text = tmux_command_for(target, distro)
-                .args(["send-keys", "-t", exact_target, "-l", "--", text])
-                .output()
+            let mut retry_cmd = tmux_command_for(target, distro);
+            retry_cmd.args(["send-keys", "-t", exact_target, "-l", "--", text]);
+            send_text = run_tmux_output_with_timeout(&mut retry_cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map_err(|e| format!("tmux send-keys retry failed: {e}"))?;
         }
@@ -869,9 +1569,15 @@ async fn send_enter_key_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<(), String> {
-    let send_enter = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "Enter"])
-        .output()
+    if is_session_in_pty(exact_target, target).await {
+        crate::pty_backend::PtyPool::global()
+            .send_raw(exact_target, b"\r")
+            .await?;
+        return Ok(());
+    }
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["send-keys", "-t", exact_target, "Enter"]);
+    let send_enter = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux Enter failed: {e}"))?;
     if !send_enter.status.success() {
@@ -916,10 +1622,15 @@ async fn maybe_accept_claude_yolo_dialog(
     if !claim_yolo_accept_send(session_name) {
         return false;
     }
-    let _ = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "Down"])
-        .output()
-        .await;
+    if is_session_in_pty(exact_target, target).await {
+        let _ = crate::pty_backend::PtyPool::global()
+            .send_key(exact_target, "Down")
+            .await;
+    } else {
+        let mut down_cmd = tmux_command_for(target, distro);
+        down_cmd.args(["send-keys", "-t", exact_target, "Down"]);
+        let _ = run_tmux_output_with_timeout(&mut down_cmd, TMUX_READ_TIMEOUT).await;
+    }
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let _ = send_enter_key_for(exact_target, target, distro).await;
     true
@@ -1071,7 +1782,10 @@ pub async fn send_prompt_to_tmux(
                     ready = true;
                     break;
                 }
-                if !created && crate::engine::pane_looks_busy(&pane) {
+                if !created
+                    && !matches!(runtime, AgentRuntime::Agy)
+                    && crate::engine::pane_looks_busy(&pane)
+                {
                     ready = true;
                     break;
                 }
@@ -1086,13 +1800,117 @@ pub async fn send_prompt_to_tmux(
         tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
     }
 
-    let before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+    let mut before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
         .await
         .unwrap_or_default();
+
+    let recently_interrupted =
+        was_recently_interrupted(agent_id, std::time::Duration::from_secs(5));
+
+    // Unlike Claude Code, AGY's TUI cannot accept a follow-up submission while its executor is
+    // still running the previous turn — pasting + Enter while busy triggers
+    // `Failed to send message: executor has not processed the previous input yet` and drops the
+    // input. Likewise, right after a fast interrupt on Claude/Codex, the TUI can still be tearing
+    // down its previous turn and restoring the interrupted draft into `❯ `; pasting into that
+    // window swallows or corrupts the next message. Wait briefly for busy chrome to clear first.
+    if !created
+        && (matches!(runtime, AgentRuntime::Agy) || recently_interrupted)
+        && crate::engine::pane_looks_busy(&before)
+    {
+        let mut still_busy = true;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Ok(fresh) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+            {
+                before = fresh;
+                if !crate::engine::pane_looks_busy(&before) {
+                    still_busy = false;
+                    // Give the TUI a short beat to release its turn lock / render any restored
+                    // draft so `classify_pre_paste_input_box` below clears it cleanly.
+                    let post_clear_ms = if matches!(runtime, AgentRuntime::Agy) {
+                        350
+                    } else {
+                        220
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(post_clear_ms)).await;
+                    if let Ok(settled) =
+                        capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+                            .await
+                    {
+                        before = settled;
+                    }
+                    break;
+                }
+            }
+        }
+        if !still_busy {
+            clear_recent_interrupt(agent_id);
+        } else if matches!(runtime, AgentRuntime::Agy) {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "deferring AGY prompt delivery because tmux pane is still busy with previous turn"
+            );
+            return Err(format!(
+                "{TMUX_EXECUTOR_BUSY_PREFIX} AGY tmux pane `{session_name}` is still processing the previous input"
+            ));
+        }
+    } else if recently_interrupted {
+        clear_recent_interrupt(agent_id);
+    }
     let (image_paths, raw_caption) = split_attached_images(prompt);
     let caption = effective_image_caption(&runtime, &raw_caption);
+    let check_prompt = if !image_paths.is_empty() {
+        caption.as_str()
+    } else {
+        prompt
+    };
+    let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
 
-    let was_pasted = if !image_paths.is_empty()
+    // Pre-paste input-box guard:
+    // 1. If this exact prompt is ALREADY sitting unsubmitted in the input box (e.g. a retry after
+    //    `DraftUnsent`), do NOT paste a second copy onto the end of it — skip directly to Enter!
+    // 2. If a *different* stale/Escape-restored draft (e.g. Prompt 1 popped back into Claude Code's
+    //    `❯ ` box when Force Send sent `Escape`) is sitting in the input box, clear it first so
+    //    Prompt 2 can never concatenate onto Prompt 1 (`<prompt 1><prompt 2>`).
+    let pre_paste_state =
+        classify_pre_paste_input_box(&before, check_prompt, agent_tui_expected);
+    let skip_paste = match pre_paste_state {
+        PrePasteInputState::TargetPromptAlreadyDrafted => {
+            tracing::info!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt is already drafted in tmux input box; skipping duplicate paste and pressing Enter"
+            );
+            true
+        }
+        PrePasteInputState::StaleOtherDraft => {
+            tracing::info!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "clearing stale/restored draft from tmux input box before pasting new prompt"
+            );
+            clear_non_empty_tui_draft_for(
+                &exact_target,
+                &runtime,
+                exec_target,
+                exec_distro.as_deref(),
+            )
+            .await;
+            if let Ok(cleaned) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+            {
+                before = cleaned;
+            }
+            false
+        }
+        PrePasteInputState::Clean => false,
+    };
+
+    let was_pasted = if skip_paste {
+        false
+    } else if !image_paths.is_empty()
         && matches!(runtime, AgentRuntime::Agy | AgentRuntime::Claude)
     {
         // Runtime-aware native image paste:
@@ -1123,10 +1941,15 @@ pub async fn send_prompt_to_tmux(
         }
         if !caption.is_empty() {
             if matches!(runtime, AgentRuntime::Claude) {
-                let _ = tmux_command_for(exec_target, exec_distro.as_deref())
-                    .args(["send-keys", "-t", &exact_target, "-l", " "])
-                    .output()
-                    .await;
+                if is_session_in_pty(&exact_target, exec_target).await {
+                    let _ = crate::pty_backend::PtyPool::global()
+                        .send_raw(&exact_target, b" ")
+                        .await;
+                } else {
+                    let mut sp_cmd = tmux_command_for(exec_target, exec_distro.as_deref());
+                    sp_cmd.args(["send-keys", "-t", &exact_target, "-l", " "]);
+                    let _ = run_tmux_output_with_timeout(&mut sp_cmd, TMUX_READ_TIMEOUT).await;
+                }
             }
             let _ = deliver_text_to_tmux_for(
                 &exact_target,
@@ -1169,11 +1992,6 @@ pub async fn send_prompt_to_tmux(
 
     // Wait for Ink/TUI paste-debounce window & multi-chunk PTY drain to finish before pressing
     // Enter so mega prompts submit atomically as ONE message instead of splitting mid-paste!
-    let check_prompt = if !image_paths.is_empty() {
-        caption.as_str()
-    } else {
-        prompt
-    };
     if was_pasted {
         wait_for_paste_to_settle(
             &exact_target,
@@ -1182,7 +2000,7 @@ pub async fn send_prompt_to_tmux(
             exec_distro.as_deref(),
         )
         .await;
-    } else {
+    } else if !skip_paste {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
@@ -1192,9 +2010,8 @@ pub async fn send_prompt_to_tmux(
     // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
     // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
     // `Custom` is a plain shell session, where a shell prompt is the intended destination.
-    let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
     let mut delivery = PromptDelivery::DraftUnsent;
-    for delay_ms in [250u64, 350, 450] {
+    for (attempt_idx, delay_ms) in [250u64, 350, 450].into_iter().enumerate() {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         let Ok(after) =
             capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
@@ -1204,29 +2021,91 @@ pub async fn send_prompt_to_tmux(
             delivery = PromptDelivery::Submitted;
             break;
         };
+        if pane_shows_new_executor_busy_rejection(&before, &after) {
+            delivery = PromptDelivery::RejectedBusy;
+            break;
+        }
         delivery = classify_prompt_delivery(&after, check_prompt, agent_tui_expected);
         if delivery != PromptDelivery::DraftUnsent {
+            // AGY's Ink TUI clears the input box immediately on Enter, then asynchronously
+            // renders `Failed to send message: executor has not processed the previous input yet`
+            // ~150-500ms later if its backend executor rejected the message. When we haven't seen
+            // busy chrome yet on the first 250ms tick, pause one quick beat and verify no error
+            // appeared before declaring the message submitted.
+            if attempt_idx == 0
+                && delivery == PromptDelivery::Submitted
+                && matches!(runtime, AgentRuntime::Agy)
+                && !pane_shows_active_turn(&after)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                if let Ok(recheck) =
+                    capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+                {
+                    if pane_shows_new_executor_busy_rejection(&before, &recheck) {
+                        delivery = PromptDelivery::RejectedBusy;
+                    }
+                }
+            }
             break;
         }
         exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro.as_deref()).await;
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
     }
 
-    if delivery == PromptDelivery::NeverArrived {
-        // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
-        // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
-        // session and shows the failure, instead of acking a prompt that does not exist anywhere.
-        tracing::warn!(
-            agent_id = %agent_id,
-            tmux_session = %session_name,
-            "prompt left no trace in the pane; agent CLI is not running"
-        );
-        return Err(format!(
-            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
-        ));
+    match delivery {
+        PromptDelivery::RejectedBusy => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "AGY rejected prompt because executor has not processed the previous input yet"
+            );
+        }
+        PromptDelivery::NeverArrived => {
+            // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
+            // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
+            // session and shows the failure, instead of acking a prompt that does not exist anywhere.
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt left no trace in the pane; agent CLI is not running"
+            );
+        }
+        PromptDelivery::DraftUnsent => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt remained unsent in the tmux draft buffer after all Enter retries"
+            );
+        }
+        PromptDelivery::Submitted => {}
     }
 
+    finalize_prompt_delivery(delivery, &session_name)?;
+
     Ok((session_name, before, created))
+}
+
+/// Convert the final post-retry [`PromptDelivery`] verdict into an explicit `Result`.
+///
+/// Only [`PromptDelivery::Submitted`] succeeds; `DraftUnsent` after all Enter retries MUST return
+/// `Err` so the caller retracts `agent.prompted` / surfaces the failure instead of reporting a
+/// stuck draft as delivered.
+pub(crate) fn finalize_prompt_delivery(
+    delivery: PromptDelivery,
+    session_name: &str,
+) -> Result<(), String> {
+    match delivery {
+        PromptDelivery::Submitted => Ok(()),
+        PromptDelivery::RejectedBusy => Err(format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
+        )),
+        PromptDelivery::NeverArrived => Err(format!(
+            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
+        )),
+        PromptDelivery::DraftUnsent => Err(format!(
+            "prompt was not delivered: text remained unsent in the tmux draft buffer after Enter retries in tmux session `{session_name}`"
+        )),
+    }
 }
 
 fn is_tui_rule_line(line: &str) -> bool {
@@ -1337,6 +2216,16 @@ pub fn extract_pane_delta(before: &str, after: &str, prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_launches_always_pass_a_model_so_resume_follows_the_default() {
+        use super::claude_model_arg;
+        assert_eq!(claude_model_arg(None), "default");
+        assert_eq!(claude_model_arg(Some("")), "default");
+        assert_eq!(claude_model_arg(Some("   ")), "default");
+        assert_eq!(claude_model_arg(Some("opus")), "opus");
+        assert_eq!(claude_model_arg(Some(" claude-sonnet-4-6 ")), "claude-sonnet-4-6");
+    }
+
     #[test]
     fn a_session_missing_on_its_peer_is_reported_as_ended_not_a_gateway_fault() {
         let (code, body) = peer_ensure_error("not found: agent session metrodeck-1-b18ac450".into());
@@ -1625,6 +2514,82 @@ mod tests {
             detect_interactive_prompt_in_pane(agy_scroll_view).is_none(),
             "AGY scroll view must not trigger interactive permission prompt"
         );
+
+        // Regression: Claude Code session with numbered prose mentioning "approve" above `❯\u{a0}`
+        // AND an expanded `↓ to manage` background-tasks drawer (`● main` + `◯ general-purpose ...`
+        // + `↓ 15 more`) pushing `❯` and the footer > 6 lines above the bottom must NEVER trigger
+        // a false-positive permission prompt!
+        let claude_prose_plus_expanded_bg_drawer = concat!(
+            "  To get it going:\n",
+            "  1. Start Docker Desktop on WORKSTATION.\n",
+            "  2. Tell me it's running. I'll have the access request sent, and you approve it in MetroDeck.\n",
+            "  If you'd rather not do step 1 by hand, MetroDeck has its own setup for this.\n",
+            "✻ Waiting for 17 background agents to finish\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "❯\u{00a0}\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "  ⏵⏵ bypass permissions on · 60 background tasks · ↓ to manage\n",
+            "  ● main\n",
+            "  ◯ general-purpose  Checking f.out.list for panic traces                  1d 12h 26m · ↓ 364.3k tokens\n",
+            "  ◯ general-purpose  Checking ore-land-30.out progress                     1d 12h 13m · ↓ 240.5k tokens\n",
+            "  ◯ general-purpose  waiting on 1 shell · Crew: run steps in your image · since Monday 8:24 PM\n",
+            "  ◯ general-purpose  Waiting on queued run log                             12h 29m 53s · ↓ 140.5k tokens\n",
+            "  ◯ general-purpose  Waiting for counters test run                         12h 31m 22s · ↓ 225.7k tokens\n",
+            "  ↓ 15 more\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(claude_prose_plus_expanded_bg_drawer).is_none(),
+            "numbered prose containing 'approve' above ❯ + expanded bg-tasks drawer must NOT trigger permission prompt"
+        );
+
+        // Even without the footer visible (e.g. truncated drawer or scrolled snippet), numbered
+        // assistant prose containing "approve" mid-sentence is NOT an approval option menu.
+        let truncated_bg_drawer = concat!(
+            "  To get it going:\n",
+            "  1. Start Docker Desktop.\n",
+            "  2. Tell me it's running and you approve it in MetroDeck.\n",
+            "❯\u{00a0}\n",
+            "  ● main\n",
+            "  ◯ general-purpose  Checking f.out.list for panic traces\n",
+            "  ◯ general-purpose  Checking ore-land-30.out progress\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(truncated_bg_drawer).is_none(),
+            "truncated expanded bg-tasks drawer with prose above ❯ must NOT trigger permission prompt"
+        );
+
+        // Regression: AGY actively streaming assistant prose mentioning `(1. Yes, 2. Always allow,
+        // [y/n], bypass-mode dialog)` (even mid-redraw with torn characters or without a footer)
+        // must NEVER trigger a false-positive permission prompt!
+        let agy_streaming_prose_with_prompt_terms = concat!(
+            "Code's expanded ↓ to manage background-tasks drawer (● main + ◯ general-purpose ... + ↓ 15 more) never pushes ❯ and\n",
+            "the footer out of the guard window.\n",
+            "• Filtered ◯ (U+25EF), ● main, ↓ to manage, /t           asubagents, and Waiting for N background agents to finish\n",
+            "in is_tui_chrome_noise.\n",
+            "• Tightened has_approval_option so numbered assistant prose mentioning \"approve\" mid-sentence (2. Tell me it's\n",
+            "running... and you approve it in MetroDeck.) no longer triggers a fake permission dialog, while real approval menus\n",
+            "(1. Yes, 2. Always allow, [y/n], bypas                   s-modto match cleanly.e\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "esc to cancel                                              auto · Gemini Neon · high\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(agy_streaming_prose_with_prompt_terms).is_none(),
+            "streaming AGY prose mentioning (1. Yes, [y/n]) above bare > + esc to cancel must NOT trigger permission prompt"
+        );
+
+        // Even with NO footer/prompt lines captured (mid-frame scroll tear), parenthetical prose
+        // `(1. Yes, 2. Always allow, [y/n], ...)` must NOT trigger a fake permission prompt.
+        let truncated_streaming_prose = concat!(
+            "• Tightened has_approval_option so numbered assistant prose mentioning \"approve\" mid-sentence (2. Tell me it's\n",
+            "running... and you approve it in MetroDeck.) no longer triggers a fake permission dialog, while real approval menus\n",
+            "(1. Yes, 2. Always allow, [y/n], bypas                   s-modto match cleanly.e\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(truncated_streaming_prose).is_none(),
+            "mid-sentence `(1. Yes, 2. Always allow, [y/n], ...)` prose must NOT trigger permission prompt"
+        );
     }
 
     #[test]
@@ -1759,6 +2724,33 @@ mod tests {
             .contains("<!-- AE_QNA_POLICY_START -->"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn run_tmux_output_with_timeout_aborts_hung_child_cleanly() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+
+        let started = Instant::now();
+        let err = run_tmux_output_with_timeout(&mut cmd, Duration::from_millis(120))
+            .await
+            .expect_err("hung child must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must abort hung child promptly (took {:?})",
+            started.elapsed()
+        );
     }
 }
 
@@ -2456,6 +3448,62 @@ fn toml_string_array(items: &[String]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
+/// Remove per-session MCP config directory/files for an agent session upon shutdown so
+/// bearer tokens and vaulted MCP env vars never linger on disk after session termination.
+pub(crate) fn cleanup_session_mcp_config(
+    state: &AppState,
+    agent_id: &str,
+    existing_spec: Option<&metrodeck_protocol::AgentSessionSpec>,
+) {
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_id.is_empty() {
+        return;
+    }
+
+    // Current per-session private directory: `<credentials_dir>/mcp-sessions/<safe_id>/`
+    let per_session_dir = state
+        .config
+        .credentials_dir
+        .join("mcp-sessions")
+        .join(&safe_id);
+    let _ = std::fs::remove_dir_all(&per_session_dir);
+
+    // Legacy fallback file locations
+    let legacy_creds_file = state
+        .config
+        .credentials_dir
+        .join("_mcp_sessions")
+        .join(format!("{safe_id}.json"));
+    let _ = std::fs::remove_file(&legacy_creds_file);
+
+    if let Some(spec) = existing_spec {
+        if let Ok((_, env_map)) = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        {
+            if let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") {
+                let legacy_claude_file = Path::new(claude_dir)
+                    .join("mcp-sessions")
+                    .join(format!("{safe_id}.json"));
+                let _ = std::fs::remove_file(&legacy_claude_file);
+                let legacy_win_file = Path::new(claude_dir)
+                    .join("mcp-sessions")
+                    .join(format!("mcp-{safe_id}-win.json"));
+                let _ = std::fs::remove_file(&legacy_win_file);
+            }
+        }
+    }
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
@@ -2496,14 +3544,32 @@ pub(crate) fn seed_session_mcp_config(
 
     match spec.runtime {
         AgentRuntime::Claude => {
-            let sessions_dir = env_map
-                .get("CLAUDE_CONFIG_DIR")
-                .map(|dir| Path::new(dir).join("mcp-sessions"))
-                .unwrap_or_else(|| state.config.credentials_dir.join("_mcp_sessions"));
-            let _ = std::fs::create_dir_all(&sessions_dir);
+            let safe_id: String = spec
+                .entity_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            // Store per-session Claude MCP configs inside a private per-session 0700 directory
+            // under `<credentials_dir>/mcp-sessions/<safe_id>/mcp.json` (0600) instead of a shared
+            // `CLAUDE_CONFIG_DIR/mcp-sessions/` directory where sibling agents can enumerate configs.
+            let sessions_root = state.config.credentials_dir.join("mcp-sessions");
+            let per_session_dir = sessions_root.join(&safe_id);
+            let _ = std::fs::create_dir_all(&per_session_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &sessions_root,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+                let _ = std::fs::set_permissions(
+                    &per_session_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
             if crate::interop::is_cross_to_windows(spec.execution_target) {
                 if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
-                    &sessions_dir,
+                    &per_session_dir,
                     &spec.entity_id,
                     &daemon_exe,
                     &mcp_env,
@@ -2511,12 +3577,7 @@ pub(crate) fn seed_session_mcp_config(
                     return Some(win_cfg);
                 }
             }
-            let safe_id: String = spec
-                .entity_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let session_mcp_path = sessions_dir.join(format!("{safe_id}.json"));
+            let session_mcp_path = per_session_dir.join("mcp.json");
             let mut servers_map = serde_json::Map::new();
             servers_map.insert(
                 "metrodeck".into(),
@@ -2825,14 +3886,20 @@ fn apply_isolated_tmux_env_for(
     unset_keys
 }
 
-/// Prepend `-- env -u KEY1 -u KEY2 ...` to `tmux new-session`'s command argv so ambient host
-/// API keys are truly unset (not empty-string) inside OAuth sessions.
-fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str]) {
-    if !unset_keys.is_empty() {
+/// Prepend `-- [systemd-run/ionice/nice] env -u KEY1 -u KEY2 ...` to `tmux new-session`'s
+/// command argv so agent workloads stay bounded below daemon priority and ambient host API keys
+/// are truly unset (not empty-string) inside OAuth sessions.
+fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str], resource_prefix: &[String]) {
+    if !unset_keys.is_empty() || !resource_prefix.is_empty() {
         create.arg("--");
-        create.arg("env");
-        for k in unset_keys {
-            create.args(["-u", k]);
+        for arg in resource_prefix {
+            create.arg(arg);
+        }
+        if !unset_keys.is_empty() {
+            create.arg("env");
+            for k in unset_keys {
+                create.args(["-u", k]);
+            }
         }
     }
 }
@@ -2966,6 +4033,24 @@ pub async fn ensure_tmux_session_detailed(
     state: &AppState,
     agent_id: &str,
 ) -> Result<TmuxEnsureResult, String> {
+    ensure_tmux_session_inner(state, agent_id, false).await
+}
+
+/// Spawn a resumed session directly into `metrodeck-pty` even while a legacy idle `tmux` session
+/// with the same name is still alive (used by `pty_migration` so cutover is atomic: verify the
+/// new `metrodeck-pty` session is alive BEFORE terminating the old idle `tmux` session).
+pub async fn ensure_pty_session_for_migration(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<TmuxEnsureResult, String> {
+    ensure_tmux_session_inner(state, agent_id, true).await
+}
+
+async fn ensure_tmux_session_inner(
+    state: &AppState,
+    agent_id: &str,
+    force_pty_spawn: bool,
+) -> Result<TmuxEnsureResult, String> {
     let spec = state
         .store
         .get_agent_session(agent_id)
@@ -2977,7 +4062,7 @@ pub async fn ensure_tmux_session_detailed(
     let cross_to_wsl = crate::interop::is_cross_to_wsl(exec_target);
 
     let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
-    let attach_command = format_attach_command(&sess_name, exec_target, exec_distro);
+    let mut attach_command = format_attach_command(&sess_name, exec_target, exec_distro);
     let exact_target = format!("={sess_name}");
 
     // Serialize concurrent `ensure` / WebSocket attach / prompt calls for the same session so two
@@ -2999,51 +4084,82 @@ pub async fn ensure_tmux_session_detailed(
         exec_target,
     );
 
-    // Single fast `list-panes` probe replaces 3 sequential subprocesses
-    // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    // Fast path: if this session is ALREADY alive in `metrodeck-pty`, return immediately
+    // with zero `tmux` subprocesses!
+    if !force_pty_spawn && is_session_in_pty(&sess_name, exec_target).await {
+        if matches!(
+            spec.status,
+            EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
+        ) && isolated_env.is_ok()
+        {
+            let _ = state
+                .store
+                .update_agent_session_status(agent_id, EntityStatus::Idle);
+            let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id.to_string()),
+                spec.project_id.clone(),
+                json!({ "status": EntityStatus::Idle }),
+            );
+        }
+        return Ok(TmuxEnsureResult {
+            session_name: sess_name.clone(),
+            attach_command: format!("metrodeck attach {sess_name}"),
+            execution_target: exec_target,
+            created: false,
+            recovered: false,
+            conversation_id: spec.conversation_id.clone(),
+            resume_source: "live".into(),
+            mode: None,
+        });
+    }
+
+    // Legacy `tmux` probe (skipped when force-spawning into `metrodeck-pty` for atomic migration).
     // NOTE: Do NOT use `display-message -p -t =name` here — on tmux 3.2a (Ubuntu 22.04),
     // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
     // not exist as long as any other tmux session is running on the server! `list-panes` exits
     // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
-    let pane_probe = tmux_command_for(exec_target, exec_distro)
-        .args([
+    let probed = if force_pty_spawn {
+        None
+    } else {
+        let mut pane_probe_cmd = tmux_command_for(exec_target, exec_distro);
+        pane_probe_cmd.args([
             "list-panes",
             "-t",
             &exact_target,
             "-F",
             "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
-        ])
-        .output()
-        .await;
-    let probed = pane_probe
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name));
+        ]);
+        let pane_probe = run_tmux_output_with_timeout(&mut pane_probe_cmd, TMUX_READ_TIMEOUT).await;
+        pane_probe
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name))
+    };
 
     if let Some((is_dead_pane, pane_pid, pane_cmd)) = probed {
         let pane_cmd = pane_cmd.as_str();
 
         if is_dead_pane {
             mark_tmux_session_unconfigured(&sess_name);
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["kill-session", "-t", &exact_target])
-                .output()
-                .await;
+            let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+            kill_cmd.args(["kill-session", "-t", &exact_target]);
+            let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
         } else if isolated_env.is_ok() {
             // If this session was previously launched as an unauthenticated fallback shell
             // and the provider integration is now signed in, recreate it with the real agent CLI.
-            let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
-                .args(["show-environment", "-t", &exact_target, "AE_TMUX_UNAUTH"])
-                .output()
+            let mut unauth_cmd = tmux_command_for(exec_target, exec_distro);
+            unauth_cmd.args(["show-environment", "-t", &exact_target, "AE_TMUX_UNAUTH"]);
+            let is_unauth_shell = run_tmux_output_with_timeout(&mut unauth_cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
                 .unwrap_or(false);
             if is_unauth_shell {
                 mark_tmux_session_unconfigured(&sess_name);
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["kill-session", "-t", &exact_target])
-                    .output()
-                    .await;
+                let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+                kill_cmd.args(["kill-session", "-t", &exact_target]);
+                let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
             } else {
                 // Also detect internal CLI crash where the tmux pane stayed alive but dropped
                 // back to a bare shell (`bash`/`sh`/`zsh`) with no running agent descendant!
@@ -3061,16 +4177,18 @@ pub async fn ensure_tmux_session_detailed(
                         "detected agent CLI exited to bare shell inside live tmux pane; rebuilding to resume conversation"
                     );
                     mark_tmux_session_unconfigured(&sess_name);
-                    let _ = tmux_command_for(exec_target, exec_distro)
-                        .args(["kill-session", "-t", &exact_target])
-                        .output()
-                        .await;
+                    let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+                    kill_cmd.args(["kill-session", "-t", &exact_target]);
+                    let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
                 } else {
                     // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
                     configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
 
-                    // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
-                    if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
+                    // Clear stale pre-auth NeedsInput/Error/Degraded once authenticated tmux is attached
+                    if matches!(
+                        spec.status,
+                        EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
+                    ) {
                         let _ = state
                             .store
                             .update_agent_session_status(agent_id, EntityStatus::Idle);
@@ -3180,6 +4298,11 @@ pub async fn ensure_tmux_session_detailed(
     };
 
     let daemon_url = local_daemon_http_url(state);
+    let agent_resource_prefix: Vec<String> = if !cross_to_windows && !cross_to_wsl {
+        crate::resource_guard::tmux_agent_prefix_args(state)
+    } else {
+        Vec::new()
+    };
     let pipeline_mode = linked_project
         .as_ref()
         .map(crate::code_review::project_git_pipeline_mode)
@@ -3315,7 +4438,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "agy".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 let mut explicit_agy_mode_set = false;
                 if yolo_enabled {
                     create.args([
@@ -3355,6 +4478,10 @@ pub async fn ensure_tmux_session_detailed(
                         agent_mode,
                         ..
                     } => {
+                        crate::routes::api::maybe_repair_agy_conversation_db(
+                            merged_env.get("HOME").map(String::as_str),
+                            &id,
+                        );
                         create.args(["--conversation", &id]);
                         if !yolo_enabled && !explicit_agy_mode_set {
                             resolved_agent_mode = agent_mode.clone();
@@ -3412,7 +4539,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "claude".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([claude_bin.as_str(), "--add-dir", &uploads_arg]);
                 if let Some(ref mcp_path) = mcp_cfg_path {
                     let mcp_arg = translate_arg_path(mcp_path);
@@ -3431,12 +4558,7 @@ pub async fn ensure_tmux_session_detailed(
                     resolved_perm_mode = Some("plan".into());
                     explicit_claude_mode_set = true;
                 }
-                if let Some(ref model) = spec.model {
-                    let m = model.trim();
-                    if !m.is_empty() {
-                        create.args(["--model", m]);
-                    }
-                }
+                create.args(["--model", claude_model_arg(spec.model.as_deref())]);
                 if let Some(ref effort) = spec.effort {
                     let e = effort.trim();
                     if !e.is_empty() {
@@ -3494,10 +4616,22 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "codex".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(codex_bin);
                 if yolo_enabled {
                     create.arg("--dangerously-bypass-approvals-and-sandbox");
+                }
+                if let Some(ref model) = spec.model {
+                    let m = model.trim();
+                    if !m.is_empty() {
+                        create.args(["--model", m]);
+                    }
+                }
+                if let Some(ref effort) = spec.effort {
+                    let e = effort.trim();
+                    if !e.is_empty() {
+                        create.args(["-c", &format!("model_reasoning_effort={e}")]);
+                    }
                 }
             }
         }
@@ -3511,7 +4645,7 @@ pub async fn ensure_tmux_session_detailed(
                         exec_target,
                         git_helper_path,
                     );
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3527,7 +4661,7 @@ pub async fn ensure_tmux_session_detailed(
             } else {
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3540,7 +4674,7 @@ pub async fn ensure_tmux_session_detailed(
                     } else {
                         CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                     };
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3559,7 +4693,7 @@ pub async fn ensure_tmux_session_detailed(
                 } else {
                     CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                 };
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3586,7 +4720,7 @@ pub async fn ensure_tmux_session_detailed(
                 create.args(["-e", "AE_TMUX_UNAUTH=1"]);
                 create.args(["-e", &format!("AE_TMUX_NOTICE={notice}")]);
                 create.args(["-e", &format!("AE_TMUX_RT={}", rt.default_command())]);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([
                     "bash",
                     "-lc",
@@ -3596,42 +4730,65 @@ pub async fn ensure_tmux_session_detailed(
         }
     }
 
-    let out = create
-        .output()
-        .await
-        .map_err(|e| format!("failed to launch tmux: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // Idempotent fallback if an external caller created the exact same session concurrently.
-        if stderr.to_ascii_lowercase().contains("duplicate session") {
-            let now_exists = tmux_command_for(exec_target, exec_distro)
-                .args(["has-session", "-t", &exact_target])
-                .output()
-                .await
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if now_exists {
-                return Ok(TmuxEnsureResult {
-                    session_name: sess_name,
-                    attach_command,
-                    execution_target: exec_target,
-                    created: false,
-                    recovered: false,
-                    conversation_id: resolved_conv_id,
-                    resume_source: "live".into(),
-                    mode: None,
-                });
+    let spawn_in_pty = exec_target == SessionExecutionTarget::Native
+        && !cross_to_windows
+        && !cross_to_wsl
+        && (force_pty_spawn || crate::pty_backend::is_pty_preferred_for_new_native_sessions());
+
+    if spawn_in_pty {
+        let raw_args: Vec<String> = create
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let (spawn_cwd, spawn_env, spawn_argv) =
+            crate::pty_backend::extract_pty_spawn_from_tmux_args(&raw_args)
+                .ok_or_else(|| "failed to extract metrodeck-pty launch arguments".to_string())?;
+        crate::pty_backend::PtyPool::global()
+            .spawn_session(
+                &sess_name,
+                spawn_argv,
+                spawn_cwd,
+                spawn_env,
+                120,
+                36,
+                force_pty_spawn,
+            )
+            .await?;
+        attach_command = format!("metrodeck attach {sess_name}");
+        record_tmux_session_created(&sess_name);
+    } else {
+        let out = run_tmux_output_with_timeout(&mut create, TMUX_SETUP_TIMEOUT)
+            .await
+            .map_err(|e| format!("failed to launch tmux: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Idempotent fallback if an external caller created the exact same session concurrently.
+            if stderr.to_ascii_lowercase().contains("duplicate session") {
+                let now_exists = has_session_for(&exact_target, exec_target, exec_distro).await;
+                if now_exists {
+                    return Ok(TmuxEnsureResult {
+                        session_name: sess_name,
+                        attach_command,
+                        execution_target: exec_target,
+                        created: false,
+                        recovered: false,
+                        conversation_id: resolved_conv_id,
+                        resume_source: "live".into(),
+                        mode: None,
+                    });
+                }
             }
+            return Err(format!("tmux new-session failed: {stderr}"));
         }
-        return Err(format!("tmux new-session failed: {stderr}"));
+
+        // Record creation timestamp so prompts arriving seconds after a background `/tmux/ensure`
+        // pre-warm still wait for the TUI's input listener to mount cleanly.
+        record_tmux_session_created(&sess_name);
+
+        // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
+        configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
     }
-
-    // Record creation timestamp so prompts arriving seconds after a background `/tmux/ensure`
-    // pre-warm still wait for the TUI's input listener to mount cleanly.
-    record_tmux_session_created(&sess_name);
-
-    // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
-    configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
     // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
@@ -3711,9 +4868,98 @@ pub async fn ensure_tmux_session_detailed(
     })
 }
 
+fn last_tmux_interrupt_map() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_live_ws_input_map() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_session_key(session_name: &str) -> &str {
+    let trimmed = session_name.trim().trim_start_matches('=');
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
+/// Record that an operator sent live keystrokes or pasted text directly over a terminal WebSocket.
+pub(crate) fn record_live_ws_input(session_name: &str) {
+    let key = normalize_session_key(session_name);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = last_live_ws_input_map().lock() {
+        guard.insert(key.to_string(), std::time::Instant::now());
+    }
+}
+
+pub(crate) fn ws_input_arrived_since(session_name: &str, since: std::time::Instant) -> bool {
+    let key = normalize_session_key(session_name);
+    last_live_ws_input_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(key).copied())
+        .is_some_and(|at| at >= since)
+}
+
+pub(crate) fn record_tmux_interrupt(agent_id: &str) {
+    if let Ok(mut guard) = last_tmux_interrupt_map().lock() {
+        guard.insert(agent_id.to_string(), std::time::Instant::now());
+    }
+}
+
+pub(crate) fn was_recently_interrupted(agent_id: &str, window: std::time::Duration) -> bool {
+    last_tmux_interrupt_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(agent_id).copied())
+        .is_some_and(|at| at.elapsed() <= window)
+}
+
+pub(crate) fn clear_recent_interrupt(agent_id: &str) {
+    if let Ok(mut guard) = last_tmux_interrupt_map().lock() {
+        guard.remove(agent_id);
+    }
+}
+
+/// Never clear the TUI input box after an interrupt unless a follow-up Force Send specifically
+/// requested it AND no live terminal WebSocket input arrived after the interrupt started.
+pub(crate) fn should_clear_tui_draft_after_interrupt(
+    clear_restored_draft: bool,
+    ws_input_since_interrupt: bool,
+) -> bool {
+    clear_restored_draft && !ws_input_since_interrupt
+}
+
 /// Send a graceful turn-interrupt signal to an active agent tmux session without killing
 /// the session itself (`Escape` for AGY & Claude TUIs, `Ctrl+C` for Codex / custom shells).
+///
+/// Standalone interrupts (`POST /api/v1/agents/{id}/interrupt`) return immediately after sending
+/// the interrupt key without sleeping and clearing the input box, so a user who interrupts fast
+/// and immediately pastes their next message into the terminal never has that message wiped.
 pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<bool, String> {
+    interrupt_tmux_session_inner(state, agent_id, false).await
+}
+
+/// Interrupt an active agent tmux session immediately before a Force Send (`immediate: true`)
+/// paste, clearing any Escape-restored prior prompt unless live terminal input arrived in the
+/// meantime. Serialized with `tmux_send_lock(agent_id)` so it can never race `send_prompt_to_tmux`.
+pub async fn interrupt_tmux_session_for_steer(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<bool, String> {
+    interrupt_tmux_session_inner(state, agent_id, true).await
+}
+
+async fn interrupt_tmux_session_inner(
+    state: &AppState,
+    agent_id: &str,
+    clear_restored_draft: bool,
+) -> Result<bool, String> {
+    let lock = tmux_send_lock(agent_id);
+    let _guard = lock.lock().await;
+
     let spec = state
         .store
         .get_agent_session(agent_id)
@@ -3722,29 +4968,96 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
 
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &sess_name])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&sess_name, exec_target, exec_distro).await;
     if !exists {
         return Ok(false);
     }
 
+    let interrupt_started_at = std::time::Instant::now();
     let exact_target = exact_tmux_pane_target(&sess_name);
-    exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
+    let ok = if is_session_in_pty(&sess_name, exec_target).await {
+        match spec.runtime {
+            AgentRuntime::Agy | AgentRuntime::Claude => crate::pty_backend::PtyPool::global()
+                .send_key(&sess_name, "Escape")
+                .await
+                .is_ok(),
+            AgentRuntime::Codex | AgentRuntime::Custom(_) => crate::pty_backend::PtyPool::global()
+                .interrupt(&sess_name)
+                .await
+                .is_ok(),
+        }
+    } else {
+        exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
 
-    let key = match spec.runtime {
-        AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
-        AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
+        let key = match spec.runtime {
+            AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
+            AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
+        };
+        let mut send_cmd = tmux_command_for(exec_target, exec_distro);
+        send_cmd.args(["send-keys", "-t", &exact_target, key]);
+        let out = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
+            .await
+            .map_err(|e| format!("tmux interrupt failed: {e}"))?;
+        out.status.success()
     };
-    let out = tmux_command_for(exec_target, exec_distro)
-        .args(["send-keys", "-t", &exact_target, key])
-        .output()
-        .await
-        .map_err(|e| format!("tmux interrupt failed: {e}"))?;
-    Ok(out.status.success())
+
+    if ok {
+        record_tmux_interrupt(agent_id);
+    }
+
+    // For Force Send (`clear_restored_draft = true`), Claude Code & AGY abort asynchronously on
+    // `Escape` and Claude Code restores the interrupted prompt right back into the `❯ ` input box.
+    // Wait briefly for busy chrome to clear and clear any restored draft ONLY if no live terminal
+    // WebSocket input arrived after we sent Escape (so a user pasting directly into the terminal
+    // never loses their message). Standalone Stop/Esc skips this loop completely — `send_prompt_to_tmux`
+    // handles any restored draft cleanly right before a Chat paste.
+    if ok && clear_restored_draft && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy)
+    {
+        let mut settled_pane: Option<String> = None;
+        for _ in 0..10 {
+            if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                return Ok(ok);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                return Ok(ok);
+            }
+            if let Ok(pane) = capture_pane_plain_for(&exact_target, exec_target, exec_distro).await
+            {
+                if !crate::engine::pane_looks_busy(&pane) {
+                    // Brief beat so Claude Code finishes re-rendering any restored draft in `❯ `.
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                        return Ok(ok);
+                    }
+                    settled_pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
+                        .await
+                        .ok()
+                        .or(Some(pane));
+                    break;
+                }
+                settled_pane = Some(pane);
+            }
+        }
+        if should_clear_tui_draft_after_interrupt(
+            clear_restored_draft,
+            ws_input_arrived_since(&sess_name, interrupt_started_at),
+        ) {
+            if let Some(ref pane) = settled_pane {
+                if !extract_non_empty_input_box_draft_lines(pane).is_empty() {
+                    clear_non_empty_tui_draft_for(
+                        &exact_target,
+                        &spec.runtime,
+                        exec_target,
+                        exec_distro,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    Ok(ok)
 }
 
 /// Update a running tmux session's environment in-place when its integration account changes
@@ -3757,29 +5070,23 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
     let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &sess_name])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&sess_name, exec_target, exec_distro).await;
     if !exists {
         return false;
     }
 
-    let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
-        .args(["show-environment", "-t", &sess_name, "AE_TMUX_UNAUTH"])
-        .output()
+    let mut unauth_cmd = tmux_command_for(exec_target, exec_distro);
+    unauth_cmd.args(["show-environment", "-t", &sess_name, "AE_TMUX_UNAUTH"]);
+    let is_unauth_shell = run_tmux_output_with_timeout(&mut unauth_cmd, TMUX_READ_TIMEOUT)
         .await
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
         .unwrap_or(false);
 
     if is_unauth_shell {
         // Upgrade unauthenticated fallback shell into the newly authenticated CLI
-        let _ = tmux_command_for(exec_target, exec_distro)
-            .args(["kill-session", "-t", &sess_name])
-            .output()
-            .await;
+        let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+        kill_cmd.args(["kill-session", "-t", &sess_name]);
+        let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
         return ensure_tmux_session(state, agent_id).await.is_ok();
     }
 
@@ -3792,20 +5099,288 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
     {
         for &key in CONFLICTING_PROVIDER_ENV_KEYS {
             if !env_map.contains_key(key) {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["set-environment", "-t", &exact_sess, "-u", key])
-                    .output()
-                    .await;
+                let mut unset_cmd = tmux_command_for(exec_target, exec_distro);
+                unset_cmd.args(["set-environment", "-t", &exact_sess, "-u", key]);
+                if run_tmux_output_with_timeout(&mut unset_cmd, TMUX_READ_TIMEOUT)
+                    .await
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                {
+                    return false;
+                }
             }
         }
         for (k, v) in env_map {
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["set-environment", "-t", &exact_sess, &k, &v])
-                .output()
-                .await;
+            let mut set_cmd = tmux_command_for(exec_target, exec_distro);
+            set_cmd.args(["set-environment", "-t", &exact_sess, &k, &v]);
+            if run_tmux_output_with_timeout(&mut set_cmd, TMUX_READ_TIMEOUT)
+                .await
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return false;
+            }
         }
     }
     true
+}
+
+/// `ws(s)://<peer>/api/v1/agents/<id>/tmux/ws?cols=..&rows=..` for a peer daemon base URL.
+pub(crate) fn peer_tmux_ws_url(peer_base_url: &str, agent_id: &str, cols: u16, rows: u16) -> String {
+    let base = peer_base_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    let id: String = agent_id
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{ws_base}/api/v1/agents/{id}/tmux/ws?cols={cols}&rows={rows}")
+}
+
+async fn relay_remote_tmux_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    peer: crate::peer_federation::PeerDaemon,
+    agent_id: String,
+    cols: u16,
+    rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
+) {
+    use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+
+    let encoded_id = crate::net_security::percent_encode_query_value(&agent_id);
+    let ws_path_and_query = format!("/api/v1/agents/{encoded_id}/tmux/ws?cols={cols}&rows={rows}");
+
+    let upstream = match crate::net_security::connect_hardened_peer_ws(
+        &state,
+        &peer,
+        &ws_path_and_query,
+        crate::net_security::PEER_WS_MAX_MESSAGE_BYTES,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(last_err) => {
+            tracing::warn!(agent_id = %agent_id, peer = %peer.infra_id, error = %last_err, "tmux relay to peer failed");
+            let _ = socket
+                .send(Message::Text(format!("\r\n\x1b[31m[tmux relay]\x1b[0m {last_err}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut peer_tx, mut peer_rx) = upstream.split();
+
+    let mut last_activity = Instant::now();
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
+    let mut ping_interval = tokio::time::interval(crate::net_security::PEER_WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
+                }
+                if last_activity.elapsed() > crate::net_security::PEER_WS_IDLE_TIMEOUT {
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                let c_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    client_tx.send(Message::Ping(b"ae-tmux".to_vec().into())),
+                )
+                .await;
+                let p_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    peer_tx.send(PeerMsg::Ping(b"ae-tmux".to_vec().into())),
+                )
+                .await;
+                if !matches!(c_ping, Ok(Ok(()))) || !matches!(p_ping, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            maybe_peer = peer_rx.next() => {
+                let Some(Ok(msg)) = maybe_peer else {
+                    break;
+                };
+                last_activity = Instant::now();
+                let out = match msg {
+                    PeerMsg::Binary(b) => Message::Binary(b.to_vec().into()),
+                    PeerMsg::Text(t) => Message::Text(t.as_str().to_string().into()),
+                    PeerMsg::Ping(p) => Message::Ping(p.to_vec().into()),
+                    PeerMsg::Pong(p) => Message::Pong(p.to_vec().into()),
+                    PeerMsg::Close(_) => break,
+                    _ => continue,
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            maybe_client = client_rx.next() => {
+                let Some(Ok(msg)) = maybe_client else {
+                    break;
+                };
+                last_activity = Instant::now();
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
+                }
+                let out = match msg {
+                    Message::Text(t) => PeerMsg::Text(t.to_string().into()),
+                    Message::Binary(b) => PeerMsg::Binary(b.to_vec().into()),
+                    Message::Ping(p) => PeerMsg::Ping(p.to_vec().into()),
+                    Message::Pong(p) => PeerMsg::Pong(p.to_vec().into()),
+                    Message::Close(_) => {
+                        let _ = tokio::time::timeout(
+                            crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                            peer_tx.send(PeerMsg::Close(None)),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        peer_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer_tx.send(PeerMsg::Close(None)),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), peer_tx.close()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_tx.send(Message::Close(None)),
+    )
+    .await;
+}
+
+/// Kill and immediately relaunch a running tmux session so updated launch-time flags (such as
+/// `--model` and `--effort`) take effect right away. Conversation history is preserved via
+/// `ensure_tmux_session`'s resume planner (`--resume` / `--conversation`).
+///
+/// Returns `false` if no tmux session is currently running (the updated spec will be picked up
+/// automatically the next time the session starts).
+pub async fn relaunch_tmux_session_for_updated_spec(state: &AppState, agent_id: &str) -> bool {
+    let Ok(spec) = state.store.get_agent_session(agent_id) else {
+        return false;
+    };
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+    if !has_session_for(&sess_name, exec_target, exec_distro).await {
+        return false;
+    }
+
+    // Best-effort: persist the latest conversation ID before killing the tmux pane so resume
+    // picks up the exact same conversation even if `spec.conversation_id` hadn't been synced yet.
+    if spec.conversation_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Ok((_, env_map)) = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        {
+            let cwd = crate::project_fs::resolve_session_cwd(state, &spec);
+            let plan = crate::recovery::resolve_resume_plan(state, &spec, &env_map, cwd.as_deref());
+            if let Some(cid) = plan.conversation_id() {
+                let mut updated = spec.clone();
+                updated.conversation_id = Some(cid.to_string());
+                let _ = state.store.upsert_agent_session(updated);
+            }
+        }
+    }
+
+    let exact_sess = format!("={sess_name}");
+    if is_session_in_pty(&sess_name, exec_target).await {
+        let _ = crate::pty_backend::PtyPool::global().kill(&sess_name).await;
+    }
+    if has_legacy_tmux_session_for(&sess_name, exec_target, exec_distro).await {
+        let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+        kill_cmd.args(["kill-session", "-t", &exact_sess]);
+        let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
+    }
+    ensure_tmux_session(state, agent_id).await.is_ok()
+}
+
+/// Return `true` only when a line actually *ends* with an interactive `[y/n]` / `(y/n)` /
+/// `[y/n/a]` / `[y/n/q]` confirmation prompt (allowing optional trailing `:`, `?`, whitespace,
+/// or box border characters) so assistant prose mentioning `[y/n]` mid-sentence like
+/// `(1. Yes, 2. Always allow, [y/n], bypass-mode dialog)` never triggers a false prompt.
+pub(crate) fn line_ends_with_yn_prompt(line: &str) -> bool {
+    let stripped = line
+        .trim()
+        .trim_end_matches(['│', '┃', '╮', '╯', '┤', ' ', '\t', '\u{00a0}', ':', '?'])
+        .to_ascii_lowercase();
+    stripped.ends_with("[y/n]")
+        || stripped.ends_with("(y/n)")
+        || stripped.ends_with("[y/n/a]")
+        || stripped.ends_with("(y/n/a)")
+        || stripped.ends_with("[y/n/q]")
+        || stripped.ends_with("(y/n/q)")
 }
 
 /// Detect live interactive approval / permission / choice dialogs in a captured tmux pane
@@ -3821,24 +5396,19 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         return None;
     }
 
-    // Guard: if the bottom of the pane is clearly sitting at a normal idle CLI input box
-    // (empty `❯`/`>` prompt + normal bottom status bar, with no `[y/n]` in the last 6 lines),
-    // there is NO active interactive permission prompt — scrolled-up prose mentioning words
-    // like "approve/deny" must never false-positive.
-    let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
+    // Guard: if the bottom of the pane is clearly sitting at a normal CLI input box
+    // (bare `❯`/`>`/`›`/`»` prompt or `❯ Press up to edit queued messages` + normal idle/working
+    // status bar or background-tasks drawer below it, with no end-of-line `[y/n]` below the
+    // prompt), there is NO active interactive permission prompt — real CLI permission dialogs
+    // replace the bare input box with a numbered choice selector (`❯ 1. Yes` / `> 1. Yes, ...`),
+    // so prose streaming or resting above the bare prompt (even prose mentioning `1. Yes`,
+    // `[y/n]`, `allow once`, or `approve`) must NEVER false-positive.
+    let bottom_24_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(24)..]
         .iter()
         .copied()
         .filter(|l| !is_tui_rule_line(l.trim()))
         .collect();
-    let has_idle_footer_chrome = bottom_raw.iter().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.contains("shift+tab to cycle")
-            || lower.contains("? for shortcuts")
-            || lower.contains("bypass permissions on")
-            || lower.contains("type your message")
-            || lower.contains("ask anything")
-    });
-    let has_bare_idle_prompt = bottom_raw.iter().any(|l| {
+    let is_cli_input_prompt_line = |l: &str| -> bool {
         let t = l
             .trim()
             .trim_matches('\u{00a0}')
@@ -3846,14 +5416,51 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             .trim_end_matches(['│', '┃', ' '])
             .trim()
             .trim_matches('\u{00a0}');
-        matches!(t, "❯" | ">" | "›" | "»")
-    });
-    let bottom_has_inline_yn = bottom_raw.iter().any(|l| {
+        if matches!(t, "❯" | ">" | "›" | "»") {
+            return true;
+        }
+        let lower = t.to_ascii_lowercase();
+        (t.starts_with('❯') || t.starts_with('>') || t.starts_with('›'))
+            && (lower.contains("press up to edit queued messages")
+                || lower.contains("type your message")
+                || lower.contains("ask anything"))
+    };
+    let is_normal_footer_chrome = |l: &str| -> bool {
         let lower = l.to_ascii_lowercase();
-        lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[y/n/a]")
-    });
-    if has_idle_footer_chrome && has_bare_idle_prompt && !bottom_has_inline_yn {
-        return None;
+        lower.contains("shift+tab to cycle")
+            || lower.contains("? for shortcuts")
+            || lower.contains("bypass permissions on")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || lower.contains("type your message")
+            || lower.contains("ask anything")
+            || lower.contains("esc to interrupt")
+            || lower.contains("ctrl+t hide steps")
+            || lower.contains("ctrl+t show steps")
+            || (lower.trim_start().starts_with("esc to cancel")
+                && (lower.contains("subagent(s)") || lower.contains(" · ")))
+    };
+    let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_rule_line(l.trim()))
+        .collect();
+    let bottom_has_inline_yn = bottom_raw.iter().any(|l| line_ends_with_yn_prompt(l));
+    if let Some(prompt_pos) = bottom_24_raw.iter().rposition(|l| is_cli_input_prompt_line(l)) {
+        let below_prompt = &bottom_24_raw[prompt_pos..];
+        let has_cli_footer_below = below_prompt.iter().any(|l| is_normal_footer_chrome(l));
+        let has_bg_drawer_below = below_prompt.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with('\u{25ef}')
+                || t == "● main"
+                || t == "• main"
+                || t.starts_with("● Agent(")
+                || t.starts_with("• Agent(")
+        });
+        let yn_below_prompt = below_prompt.iter().any(|l| line_ends_with_yn_prompt(l));
+        if (has_cli_footer_below || has_bg_drawer_below) && !yn_below_prompt {
+            return None;
+        }
     }
 
     // Guard: full-screen AGY / Claude scroll views (`/usage`, `/artifact`, `/help`) show
@@ -3887,35 +5494,25 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || (lower.starts_with("esc to cancel")
                 && (lower.contains("subagent(s)") || lower.contains(" · ")))
     });
-    let has_bare_prompt_in_bottom_12 = bottom_12.iter().any(|l| {
-        let t = l
-            .trim()
-            .trim_matches('\u{00a0}')
-            .trim_start_matches(['│', '┃', ' '])
-            .trim_end_matches(['│', '┃', ' '])
-            .trim()
-            .trim_matches('\u{00a0}');
-        matches!(t, "❯" | ">" | "›" | "»")
-    });
-    let bottom_12_has_explicit_dialog = bottom_12.iter().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.contains("allow calling this tool")
-            || lower.contains("allow tool call")
-            || lower.contains("allow this tool")
-            || lower.contains("do you want to proceed")
-            || lower.contains("yes, allow")
-            || lower.contains("allow once")
-            || lower.contains("allow for this session")
-            || lower.contains("don't ask again")
-            || lower.contains("don\u{2019}t ask again")
-            || lower.contains("bypass permissions")
-            || lower.contains("yes, i accept")
-            || lower.contains("[y/n]")
-            || lower.contains("(y/n)")
-            || lower.contains("[y/n/a]")
-    });
-    if has_agy_working_chrome && has_bare_prompt_in_bottom_12 && !bottom_12_has_explicit_dialog {
-        return None;
+    if let Some(bare_pos) = bottom_12.iter().rposition(|l| is_cli_input_prompt_line(l)) {
+        let below_bare = &bottom_12[bare_pos..];
+        let below_has_explicit_dialog = below_bare.iter().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("allow calling this tool")
+                || lower.contains("allow tool call")
+                || lower.contains("allow this tool")
+                || lower.contains("do you want to proceed")
+                || lower.contains("yes, allow")
+                || lower.contains("allow once")
+                || lower.contains("allow for this session")
+                || lower.contains("don't ask again")
+                || lower.contains("don\u{2019}t ask again")
+                || lower.contains("yes, i accept")
+                || line_ends_with_yn_prompt(l)
+        });
+        if has_agy_working_chrome && !below_has_explicit_dialog {
+            return None;
+        }
     }
 
     let tail_start = non_empty.len().saturating_sub(14);
@@ -3935,6 +5532,9 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || lower.contains("? for shortcuts")
             || lower.contains("esc to interrupt")
             || lower.contains("bypass permissions on")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || (lower.contains("waiting for") && lower.contains("background agent"))
             || lower.contains("ctrl+o to expand")
             || lower.contains("ctrl+e to expand")
             || (lower.starts_with("esc to cancel")
@@ -3949,6 +5549,9 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
         let trimmed = line.trim_start();
         if trimmed.starts_with("○ ")
+            || trimmed.starts_with('\u{25ef}')
+            || trimmed == "● main"
+            || trimmed == "• main"
             || trimmed.starts_with("✔ ")
             || trimmed.starts_with("✓ ")
             || trimmed.starts_with("⎿ ")
@@ -4003,9 +5606,11 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || joined_lower.contains("bypass permissions mode")))
         || joined_lower.contains("yes, i accept");
 
-    let has_yn = joined_lower.contains("[y/n]")
-        || joined_lower.contains("(y/n)")
-        || joined_lower.contains("[y/n/a]");
+    let has_yn = clean_lines
+        .iter()
+        .rev()
+        .take(3)
+        .any(|l| line_ends_with_yn_prompt(l));
 
     // Extract numbered options like `❯ 1. Yes`, `2. Yes, and don't ask again`, `3. No`
     let mut options: Vec<String> = Vec::new();
@@ -4023,18 +5628,36 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
     }
 
+    let starts_with_word = |text: &str, word: &str| -> bool {
+        text.strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        })
+    };
     let has_approval_option = options.iter().any(|opt| {
-        let low = opt.to_ascii_lowercase();
-        low.contains("yes")
-            || low.contains("allow")
-            || low.contains("approve")
-            || low.contains("deny")
-            || low.contains("reject")
-            || low.contains("always")
-            || low.contains("once")
+        // Require the option body (after `N. ` / `N) `) to *start* with an approval choice word
+        // rather than matching the word "approve" buried inside a numbered prose paragraph like
+        // `2. Tell me it's running. I'll have the access request sent, and you approve it...`.
+        let body = opt.get(3..).unwrap_or("").trim_start().to_ascii_lowercase();
+        starts_with_word(&body, "yes")
+            || starts_with_word(&body, "allow")
+            || starts_with_word(&body, "approve")
+            || starts_with_word(&body, "deny")
+            || starts_with_word(&body, "reject")
+            || starts_with_word(&body, "always")
+            || starts_with_word(&body, "once")
+            || starts_with_word(&body, "accept")
     });
 
-    let has_explicit_trigger = joined_lower.contains("do you want to proceed")
+    let has_option_1_yes = options.iter().any(|opt| {
+        opt.strip_prefix("1.")
+            .or_else(|| opt.strip_prefix("1)"))
+            .is_some_and(|rest| {
+                starts_with_word(&rest.trim_start().to_ascii_lowercase(), "yes")
+            })
+    });
+
+    let has_menu_trigger_phrase = joined_lower.contains("do you want to proceed")
         || joined_lower.contains("allow calling this tool")
         || joined_lower.contains("allow tool call")
         || joined_lower.contains("allow this tool")
@@ -4042,8 +5665,10 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         || joined_lower.contains("don't ask again")
         || joined_lower.contains("don\u{2019}t ask again")
         || joined_lower.contains("allow once")
-        || joined_lower.contains("allow for this session")
-        || joined_lower.contains("1. yes")
+        || joined_lower.contains("allow for this session");
+
+    let has_explicit_trigger = (!options.is_empty() && has_menu_trigger_phrase)
+        || has_option_1_yes
         || has_yn
         || is_bypass_dialog
         || (joined_lower.contains("approve")
@@ -4252,12 +5877,7 @@ pub async fn send_approval_response_to_tmux(
     let exec_distro = spec.execution_distro.as_deref();
     let exact_sess = format!("={sess_name}");
 
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &exact_sess])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&exact_sess, exec_target, exec_distro).await;
     if !exists {
         return Ok(false);
     }
@@ -4297,15 +5917,32 @@ pub async fn send_approval_response_to_tmux(
     let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
         && !pane_lower.contains("1. ");
 
+    let in_pty = is_session_in_pty(&sess_name, exec_target).await;
+    let send_literal = |txt: &str| {
+        let target_owned = exact_target.clone();
+        let txt_owned = txt.to_string();
+        async move {
+            if in_pty {
+                crate::pty_backend::PtyPool::global()
+                    .send_raw(&target_owned, txt_owned.as_bytes())
+                    .await
+                    .map(|_| ())
+            } else {
+                let mut cmd = tmux_command_for(exec_target, exec_distro);
+                cmd.args(["send-keys", "-t", &target_owned, "-l", "--", &txt_owned]);
+                run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("tmux send-keys failed: {e}"))
+            }
+        }
+    };
+
     let normalized = choice.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "allow_once" | "yes" | "approve" => {
             let key = if is_yn_only { "y" } else { "1" };
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
-                .output()
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(key).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
@@ -4319,38 +5956,30 @@ pub async fn send_approval_response_to_tmux(
             } else {
                 "2"
             };
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
-                .output()
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(key).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
         "deny" | "no" | "cancel" | "reject" => {
             if is_yn_only {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["send-keys", "-t", &exact_target, "-l", "--", "n"])
-                    .output()
-                    .await
-                    .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+                send_literal("n").await?;
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+            } else if in_pty {
+                crate::pty_backend::PtyPool::global()
+                    .send_key(&exact_target, "Escape")
+                    .await?;
             } else {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["send-keys", "-t", &exact_target, "Escape"])
-                    .output()
+                let mut cmd = tmux_command_for(exec_target, exec_distro);
+                cmd.args(["send-keys", "-t", &exact_target, "Escape"]);
+                let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                     .await
                     .map_err(|e| format!("tmux Escape failed: {e}"))?;
             }
         }
         "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
             let digit = &normalized["option_".len()..];
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", digit])
-                .output()
-                .await
-                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            send_literal(digit).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
@@ -4891,6 +6520,10 @@ pub fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
 /// Subagents write as they go, so silence is the only evidence available that one has stopped
 /// without saying so. Generous because a subagent can legitimately sit inside one slow tool call.
 const SUBAGENT_SILENCE_LIMIT_SECS: i64 = 180;
+/// Extended silence bound while the parent ACP child process is actively alive,
+/// so long-running tool calls or quiet background tasks do not prematurely vanish
+/// after 3 minutes while still expiring abandoned work.
+const LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS: i64 = 900;
 
 /// The one subagent kind whose liveness is inferred from a file rather than observed.
 const KIND_CLAUDE_SUBAGENT: &str = "claude_subagent";
@@ -4977,7 +6610,7 @@ pub fn count_outstanding_background_work(
 /// bare input prompt (`>` / `❯`) and summarized in the footer (`N subagent(s)`, `N task(s)`,
 /// `N background task(s)`, `N local shell(s)`).
 /// How far up from the bottom of the pane the CLI's status bar / agent dock can reach.
-const BOTTOM_SCAN_LINES: usize = 12;
+const BOTTOM_SCAN_LINES: usize = 18;
 
 /// `❯ ` / `› ` / `> ` — the CLI's interactive input prompt.
 fn starts_with_tui_prompt(line: &str) -> bool {
@@ -5087,28 +6720,10 @@ pub fn parse_tui_background_dock(
         0
     };
 
-    // 1. Check bottom 4 non-rule lines for AGY/Claude footer counts (`N subagent(s)`, `N task(s)`,
-    //    `N background task(s)`, `N local shell(s)`).
-    let mut footer_subagents: usize = 0;
-    let mut footer_tasks: usize = 0;
-    for line in non_empty
-        .iter()
-        .rev()
-        .filter(|l| !is_tui_rule_line(l.trim()))
-        .take(4)
-    {
-        let lower = line.to_ascii_lowercase();
-        footer_subagents = footer_subagents.max(parse_count_before(&lower, "subagent(s)"));
-        footer_tasks = footer_tasks
-            .max(parse_count_before(&lower, "background task(s)"))
-            .max(parse_count_before(&lower, "background task"))
-            .max(parse_count_before(&lower, "local shell(s)"))
-            .max(parse_count_before(&lower, "task(s)"));
-    }
-
-    // 2. Only inspect dock rows BELOW the last bare TUI input prompt (`>` / `❯`) so scrolled-up
-    //    chat history never false-positives as live background shells or subagents.
-    let tail_window = &non_empty[non_empty.len().saturating_sub(24)..];
+    // 1. Locate the last bare TUI input prompt (`>` / `❯` / `›` / `»`) in the bottom tail first
+    //    so footer counts and dock rows are scanned below it even when Claude Code's expanded
+    //    `↓ to manage` background-tasks drawer pushes the footer bar > 4 lines above the bottom.
+    let tail_window = &non_empty[non_empty.len().saturating_sub(28)..];
     let prompt_pos = tail_window.iter().rposition(|l| {
         let t = l
             .trim()
@@ -5119,6 +6734,62 @@ pub fn parse_tui_background_dock(
             .trim_matches('\u{00a0}');
         matches!(t, ">" | "❯" | "›" | "»")
     });
+
+    // 2. Scan footer chrome lines for AGY/Claude background counts (`N subagent(s)`, `N subagent`,
+    //    `N task(s)`, `N background task(s)`, `N background tasks`, `N local shell(s)`,
+    //    `N shells` / `1 shell` on Claude's `bypass permissions on · ... · ↓ to manage` bar).
+    let mut footer_subagents: usize = 0;
+    let mut footer_tasks: usize = 0;
+    let footer_candidates: Vec<&str> = if let Some(pidx) = prompt_pos {
+        tail_window[(pidx + 1)..]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l.trim()))
+            .collect()
+    } else {
+        non_empty
+            .iter()
+            .rev()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l.trim()))
+            .take(6)
+            .collect()
+    };
+    for line in footer_candidates {
+        let trimmed = line.trim();
+        // Skip individual dock rows (`◯ ...`, `● Agent(...)`, `● [HH:MM:SS] ...`, `● main`) so
+        // phrases like `waiting on 7 shells, 2 subagents` or `Waiting for 1 background task`
+        // inside a single agent's description are never double-counted as footer totals.
+        if trimmed.starts_with('\u{25ef}')
+            || trimmed.starts_with("● ")
+            || trimmed.starts_with("• ")
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_footer_bar = lower.contains("bypass permissions")
+            || lower.contains("↓ to manage")
+            || lower.contains("? for shortcuts")
+            || lower.contains("shift+tab")
+            || lower.contains("/agents")
+            || lower.contains("/tasks");
+        footer_subagents = footer_subagents.max(parse_count_before(&lower, "subagent(s)"));
+        if is_footer_bar {
+            footer_subagents = footer_subagents
+                .max(parse_count_before(&lower, "subagents"))
+                .max(parse_count_before(&lower, "subagent"));
+        }
+        footer_tasks = footer_tasks
+            .max(parse_count_before(&lower, "background task(s)"))
+            .max(parse_count_before(&lower, "background task"))
+            .max(parse_count_before(&lower, "local shell(s)"))
+            .max(parse_count_before(&lower, "task(s)"));
+        if is_footer_bar {
+            footer_tasks = footer_tasks
+                .max(parse_count_before(&lower, "shells"))
+                .max(parse_count_before(&lower, "shell"));
+        }
+    }
 
     let mut shells = Vec::new();
     let mut subagents = Vec::new();
@@ -5131,6 +6802,38 @@ pub fn parse_tui_background_dock(
             if is_tui_rule_line(trimmed) {
                 continue;
             }
+            if let Some(claude_row) = trimmed.strip_prefix('\u{25ef}').map(str::trim) {
+                if claude_row.is_empty() {
+                    continue;
+                }
+                let mut parts = claude_row.splitn(2, char::is_whitespace);
+                let agent_kind = parts.next().unwrap_or("subagent").trim();
+                let desc = parts.next().unwrap_or("").trim();
+                let name = if desc.is_empty() {
+                    agent_kind.to_string()
+                } else {
+                    desc.chars().take(80).collect()
+                };
+                if !seen_sub_names.insert(name.clone()) {
+                    continue;
+                }
+                let idx = subagents.len() + 1;
+                subagents.push(AgentSubagentInfo {
+                    id: format!("claude-subagent-{idx}"),
+                    name,
+                    kind: format!("claude:{agent_kind}"),
+                    status: "running".to_string(),
+                    summary: if desc.is_empty() {
+                        None
+                    } else {
+                        Some(desc.to_string())
+                    },
+                    updated_at: None,
+                    last_stop_reason: None,
+                    outstanding: false,
+                });
+                continue;
+            }
             let after_bullet = trimmed
                 .strip_prefix("● ")
                 .or_else(|| trimmed.strip_prefix("• "))
@@ -5138,6 +6841,10 @@ pub fn parse_tui_background_dock(
             let Some(rest) = after_bullet else {
                 continue;
             };
+            if rest.eq_ignore_ascii_case("main") {
+                // Claude Code's expanded `↓ to manage` drawer labels the main thread `● main`.
+                continue;
+            }
             if let Some(after_agent) = rest.strip_prefix("Agent(") {
                 let Some(close_idx) = after_agent.find(')') else {
                     continue;
@@ -5244,6 +6951,486 @@ pub fn parse_agy_subagents_from_pane(pane_text: &str) -> (Vec<AgentSubagentInfo>
     (subagents, count)
 }
 
+/// Cached AGY `transcript.jsonl` background-work scan keyed by `(path, len, mtime)`.
+#[derive(Clone)]
+struct CachedAgyTranscriptBg {
+    len: u64,
+    mtime: SystemTime,
+    shells: Vec<(AgentBackgroundShell, Option<String>)>,
+    subagents: Vec<AgentSubagentInfo>,
+}
+
+fn agy_transcript_bg_cache() -> &'static Mutex<HashMap<PathBuf, CachedAgyTranscriptBg>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAgyTranscriptBg>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn strip_outer_quotes(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Strip leading `Created At:` / `Completed At:` metadata lines emitted on AGY `GENERIC` tool
+/// result entries so pattern matching checks the actual tool output body rather than arbitrary
+/// text inside a `read_file` or `run_command` output.
+fn strip_agy_generic_headers(content: &str) -> &str {
+    let mut rest = content;
+    loop {
+        let trimmed = rest.trim_start_matches(['\r', '\n']);
+        if trimmed.starts_with("Created At:") || trimmed.starts_with("Completed At:") {
+            match trimmed.find('\n') {
+                Some(pos) => rest = &trimmed[pos + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn extract_send_message_recipient(body: &str) -> Option<String> {
+    let rest = body
+        .strip_prefix("Message sent to \"")
+        .or_else(|| body.strip_prefix("Message sent to '"))?;
+    let end = rest.find(['"', '\''])?;
+    let id = rest[..end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_task_description(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(after) = line.trim_start().strip_prefix("Task Description:") {
+            let desc = after.trim();
+            if !desc.is_empty() {
+                let mut out = String::new();
+                for (i, ch) in desc.chars().enumerate() {
+                    if i >= 120 {
+                        out.push_str("...");
+                        break;
+                    }
+                    out.push(ch);
+                }
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn extract_string_list_arg(val: &Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(strip_outer_quotes)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(arr) = parsed.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(strip_outer_quotes)
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
+            if let Some(inner) = parsed.as_str() {
+                let cleaned = inner.trim();
+                if !cleaned.is_empty() {
+                    return vec![cleaned.to_string()];
+                }
+            }
+        }
+        let cleaned = strip_outer_quotes(trimmed);
+        if !cleaned.is_empty() {
+            return vec![cleaned];
+        }
+    }
+    Vec::new()
+}
+
+fn extract_json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after_quote = after.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    let val = after_quote[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_sender_ids(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(pos) = rest.find("sender=") {
+        let after = &rest[pos + "sender=".len()..];
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ']' | ',' | ';' | '"'))
+            .unwrap_or(after.len());
+        let id = after[..token_end].trim();
+        if !id.is_empty() {
+            out.push(id.to_string());
+        }
+        rest = &after[token_end..];
+    }
+    out
+}
+
+/// Inspect an AGY (`antigravity-cli`) `transcript.jsonl` to find active subagents launched via
+/// `invoke_subagent` (or revived via `send_message`) and background tasks launched via
+/// `run_command`/`run_workflow`/`schedule` that have not yet reported back via `<SYSTEM_MESSAGE>`
+/// or been stopped by a kill/server restart.
+pub fn inspect_agy_transcript_background_work(
+    path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>) {
+    inspect_agy_transcript_background_work_with_liveness(path, now, false)
+}
+
+/// Same as [`inspect_agy_transcript_background_work`], with an optional flag indicating whether
+/// the parent ACP process is actively running (which extends the silence bound for long tool calls
+/// and quiet background tasks).
+pub fn inspect_agy_transcript_background_work_with_liveness(
+    path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    live_process_active: bool,
+) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let sys_gen_dir = path
+        .parent() // logs
+        .and_then(|p| p.parent()); // .system_generated
+    let parent_cid_dir = sys_gen_dir.and_then(|p| p.parent()); // <cid>
+    let parent_cid = parent_cid_dir
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str());
+    let brain_dir = parent_cid_dir.and_then(|p| p.parent()); // brain
+
+    let (raw_shells, raw_subs) = if let Some(hit) = agy_transcript_bg_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(path).filter(|e| e.len == len && e.mtime == mtime).cloned())
+    {
+        (hit.shells, hit.subagents)
+    } else {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return (Vec::new(), Vec::new());
+        };
+        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+        let tail_text = if len > TAIL_BYTES {
+            let _ = f.seek(SeekFrom::Start(len - TAIL_BYTES));
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            let s = String::from_utf8_lossy(&buf);
+            match s.find('\n') {
+                Some(pos) => s[pos + 1..].to_string(),
+                None => s.into_owned(),
+            }
+        } else {
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let mut pending_roles: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut known_roles: HashMap<String, String> = HashMap::new();
+        let mut active_subs: Vec<AgentSubagentInfo> = Vec::new();
+        let mut active_tasks: Vec<(AgentBackgroundShell, Option<String>)> = Vec::new();
+
+        for line in tail_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let entry_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            let created_at = v
+                .get("created_at")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+
+            if entry_type == "PLANNER_RESPONSE" {
+                if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in calls {
+                        let name = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if name == "invoke_subagent" {
+                            let role = tc
+                                .get("args")
+                                .and_then(|a| {
+                                    a.get("Role")
+                                        .or_else(|| a.get("role"))
+                                        .or_else(|| a.get("TypeName"))
+                                })
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Subagent".to_string());
+                            pending_roles.push_back(role);
+                        } else if name == "manage_subagents" {
+                            let action = tc
+                                .get("args")
+                                .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .unwrap_or_default();
+                            if action == "kill_all" {
+                                active_subs.clear();
+                            } else if action == "kill" {
+                                if let Some(ids_val) = tc.get("args").and_then(|a| {
+                                    a.get("ConversationIds")
+                                        .or_else(|| a.get("conversation_ids"))
+                                }) {
+                                    let killed = extract_string_list_arg(ids_val);
+                                    if !killed.is_empty() {
+                                        active_subs.retain(|s| !killed.contains(&s.id));
+                                    }
+                                }
+                            }
+                        } else if name == "manage_task" {
+                            let action = tc
+                                .get("args")
+                                .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .unwrap_or_default();
+                            if action == "kill" {
+                                if let Some(tid) = tc
+                                    .get("args")
+                                    .and_then(|a| a.get("TaskId").or_else(|| a.get("task_id")))
+                                    .and_then(|x| x.as_str())
+                                    .map(strip_outer_quotes)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let tid_short = tid.rsplit('/').next().unwrap_or(&tid);
+                                    active_tasks.retain(|(t, _)| {
+                                        t.id != tid && t.id.rsplit('/').next() != Some(tid_short)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            if content.is_empty() {
+                continue;
+            }
+
+            if entry_type == "GENERIC" {
+                let body = strip_agy_generic_headers(content);
+                if body.starts_with("Created the following subagent:") {
+                    if let Some(sub_cid) = extract_json_string_field(body, "conversationId") {
+                        let role = pending_roles
+                            .pop_front()
+                            .or_else(|| known_roles.get(&sub_cid).cloned())
+                            .unwrap_or_else(|| "Subagent".to_string());
+                        known_roles.insert(sub_cid.clone(), role.clone());
+                        if let Some(existing) = active_subs.iter_mut().find(|s| s.id == sub_cid) {
+                            existing.name = role;
+                            existing.updated_at = created_at.clone();
+                        } else {
+                            active_subs.push(AgentSubagentInfo {
+                                id: sub_cid,
+                                name: role,
+                                kind: "agy:subagent".to_string(),
+                                status: "running".to_string(),
+                                summary: Some("Running in background".to_string()),
+                                updated_at: created_at.clone(),
+                                last_stop_reason: None,
+                                outstanding: false,
+                            });
+                        }
+                    }
+                } else if let Some(sub_cid) = extract_send_message_recipient(body) {
+                    if parent_cid != Some(sub_cid.as_str()) {
+                        if let Some(existing) = active_subs.iter_mut().find(|s| s.id == sub_cid) {
+                            existing.updated_at = created_at.clone();
+                        } else {
+                            let role = known_roles
+                                .get(&sub_cid)
+                                .cloned()
+                                .unwrap_or_else(|| "Subagent".to_string());
+                            active_subs.push(AgentSubagentInfo {
+                                id: sub_cid,
+                                name: role,
+                                kind: "agy:subagent".to_string(),
+                                status: "running".to_string(),
+                                summary: Some("Running in background".to_string()),
+                                updated_at: created_at.clone(),
+                                last_stop_reason: None,
+                                outstanding: false,
+                            });
+                        }
+                    }
+                } else if let Some(after) =
+                    body.strip_prefix("Tool is running as a background task with task id:")
+                {
+                    let tid = after
+                        .trim_start()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| matches!(c, '"' | '\'' | '.' | ','));
+                    if !tid.is_empty() && !active_tasks.iter().any(|(t, _)| t.id == tid) {
+                        let short_id = tid.rsplit('/').next().unwrap_or(tid);
+                        let command = extract_task_description(body)
+                            .unwrap_or_else(|| format!("Background task ({short_id})"));
+                        active_tasks.push((
+                            AgentBackgroundShell {
+                                id: tid.to_string(),
+                                pid: 0,
+                                command,
+                                status: "running".to_string(),
+                                tmux_window: Some("agy-task".to_string()),
+                                output_preview: None,
+                            },
+                            created_at.clone(),
+                        ));
+                    }
+                }
+            } else if entry_type == "SYSTEM_MESSAGE" {
+                if content.contains("All your subagents and background tasks have been stopped") {
+                    active_subs.clear();
+                    active_tasks.clear();
+                } else {
+                    for sender in extract_sender_ids(content) {
+                        let sender_short = sender.rsplit('/').next().unwrap_or(&sender);
+                        active_subs.retain(|s| s.id != sender);
+                        active_tasks.retain(|(t, _)| {
+                            t.id != sender && t.id.rsplit('/').next() != Some(sender_short)
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = agy_transcript_bg_cache().lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                CachedAgyTranscriptBg {
+                    len,
+                    mtime,
+                    shells: active_tasks.clone(),
+                    subagents: active_subs.clone(),
+                },
+            );
+        }
+        (active_tasks, active_subs)
+    };
+
+    let silence_limit_secs = if live_process_active {
+        LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS
+    } else {
+        SUBAGENT_SILENCE_LIMIT_SECS
+    };
+
+    // Enforce liveness/staleness bounds on cached active entries using sibling subagent transcript
+    // mtime (when present) or launch timestamp, so an abandoned subagent/task never pins a session
+    // in `WaitingOnSubagents` forever.
+    let mut live_subs = Vec::new();
+    for mut sa in raw_subs {
+        let mut last_ts = sa
+            .updated_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        if let Some(bd) = brain_dir {
+            let sub_t = bd
+                .join(&sa.id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if let Ok(sub_meta) = std::fs::metadata(&sub_t) {
+                if let Ok(sub_mtime) = sub_meta.modified() {
+                    let dt = chrono::DateTime::<chrono::Utc>::from(sub_mtime);
+                    if last_ts.map(|prev| dt > prev).unwrap_or(true) {
+                        last_ts = Some(dt);
+                        sa.updated_at = Some(dt.to_rfc3339());
+                    }
+                }
+            }
+        }
+        let fresh = last_ts
+            .map(|ts| (now - ts).num_seconds() <= silence_limit_secs)
+            .unwrap_or(false);
+        if fresh {
+            live_subs.push(sa);
+        }
+    }
+
+    let parent_mtime_dt = chrono::DateTime::<chrono::Utc>::from(mtime);
+    let mut live_shells = Vec::new();
+    for (sh, launched_at) in raw_shells {
+        let mut last_ts = launched_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let short_id = sh.id.rsplit('/').next().unwrap_or(&sh.id);
+        let mut task_log_candidates: Vec<PathBuf> = Vec::new();
+        if crate::net_security::validate_conversation_id(short_id).is_ok() {
+            if let Some(sg) = sys_gen_dir {
+                task_log_candidates.push(sg.join("tasks").join(format!("{short_id}.log")));
+            }
+            if let (Some(bd), Some((task_cid, _))) = (brain_dir, sh.id.split_once('/')) {
+                if crate::net_security::validate_conversation_id(task_cid).is_ok() {
+                    let alt = bd
+                        .join(task_cid)
+                        .join(".system_generated")
+                        .join("tasks")
+                        .join(format!("{short_id}.log"));
+                    if !task_log_candidates.contains(&alt) {
+                        task_log_candidates.push(alt);
+                    }
+                }
+            }
+        }
+        for log_path in task_log_candidates {
+            if let Ok(log_meta) = std::fs::metadata(&log_path) {
+                if let Ok(log_mtime) = log_meta.modified() {
+                    let dt = chrono::DateTime::<chrono::Utc>::from(log_mtime);
+                    if last_ts.map(|prev| dt > prev).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+        }
+        let effective_ts = last_ts.unwrap_or(parent_mtime_dt);
+        if (now - effective_ts).num_seconds() <= silence_limit_secs {
+            live_shells.push(sh);
+        }
+    }
+
+    (live_shells, live_subs)
+}
+
 pub async fn collect_agent_background_activity(
     state: &AppState,
     agent_id: &str,
@@ -5263,18 +7450,59 @@ pub async fn collect_agent_background_activity(
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
 
-    // 1. Inspect tmux windows/panes and walk `/proc/<pid>/task/*/children` for active background shells.
-    if let Ok(out) = tmux_command_for(exec_target, exec_distro)
-        .args([
-            "list-panes",
-            "-s",
-            "-t",
-            &exact_sess,
-            "-F",
-            "#{window_index}:#{window_name}\t#{pane_pid}\t#{pane_current_command}",
-        ])
-        .output()
-        .await
+    // 1. Inspect metrodeck-pty or legacy tmux panes and walk `/proc/<pid>/task/*/children`
+    //    for active background shells. Skipped for native ACP sessions (step 1b walks ACP pid).
+    if spec.transport != metrodeck_protocol::AgentTransport::Acp {
+    let mut handled_by_pty = false;
+    if is_session_in_pty(&sess_name, exec_target).await {
+        if let Some(info) = crate::pty_backend::PtyPool::global()
+            .session_info(&sess_name)
+            .await
+        {
+            if let Some(pty_pid) = info.pid.filter(|p| *p > 0) {
+                handled_by_pty = true;
+                let mut seen_pids: HashSet<u32> = HashSet::new();
+                let mut descendants = Vec::new();
+                let mut visited = HashSet::new();
+                crate::recovery::collect_descendant_pids(pty_pid, 6, &mut visited, &mut descendants);
+                let triples: Vec<(u32, u32, String)> = descendants
+                    .iter()
+                    .filter(|p| **p != pty_pid)
+                    .filter_map(|p| {
+                        let (cmd, _) = read_proc_command(*p)?;
+                        Some((*p, read_proc_ppid(*p).unwrap_or(pty_pid), cmd))
+                    })
+                    .collect();
+                for pid in select_background_job_pids(&triples) {
+                    if !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    let Some((cmd, status)) = read_proc_command(pid) else {
+                        continue;
+                    };
+                    activity.shells.push(AgentBackgroundShell {
+                        id: format!("pid-{pid}"),
+                        pid,
+                        command: cmd,
+                        status,
+                        tmux_window: Some("0:pty".to_string()),
+                        output_preview: None,
+                    });
+                }
+            }
+        }
+    }
+    if !handled_by_pty {
+    let mut list_panes_cmd = tmux_command_for(exec_target, exec_distro);
+    list_panes_cmd.args([
+        "list-panes",
+        "-s",
+        "-t",
+        &exact_sess,
+        "-F",
+        "#{window_index}:#{window_name}\t#{pane_pid}\t#{pane_current_command}",
+    ]);
+    if let Ok(out) = run_tmux_output_with_timeout(&mut list_panes_cmd, TMUX_READ_TIMEOUT).await
     {
         if out.status.success() {
             let mut seen_pids: HashSet<u32> = HashSet::new();
@@ -5292,9 +7520,9 @@ pub async fn collect_agent_background_activity(
 
                 let output_preview = if is_extra_window {
                     let target_win = format!("={sess_name}:{win_idx}");
-                    tmux_command_for(exec_target, exec_distro)
-                        .args(["capture-pane", "-p", "-S", "-10", "-t", &target_win])
-                        .output()
+                    let mut cap_cmd = tmux_command_for(exec_target, exec_distro);
+                    cap_cmd.args(["capture-pane", "-p", "-S", "-10", "-t", &target_win]);
+                    run_tmux_output_with_timeout(&mut cap_cmd, TMUX_READ_TIMEOUT)
                         .await
                         .ok()
                         .filter(|o| o.status.success())
@@ -5363,6 +7591,8 @@ pub async fn collect_agent_background_activity(
             }
         }
     }
+    }
+    }
 
     // 1b. Walk the live ACP child's descendants.
     //
@@ -5374,7 +7604,8 @@ pub async fn collect_agent_background_activity(
     //
     // The same `is_primary_agent_or_mcp_process` filter applies, or the agent itself and its MCP
     // servers would each count as background work the session is waiting on.
-    if let Some(child_pid) = state.acp.child_pid(agent_id).await {
+    let acp_child_pid = state.acp.child_pid(agent_id).await;
+    if let Some(child_pid) = acp_child_pid {
         let mut descendants = Vec::new();
         let mut visited = HashSet::new();
         crate::recovery::collect_descendant_pids(child_pid, 6, &mut visited, &mut descendants);
@@ -5410,24 +7641,78 @@ pub async fn collect_agent_background_activity(
         }
     }
 
+    // Resolve conversation ID from persisted spec, falling back to the live ACP handle so
+    // turn-1 subagents/tasks are detected even before `conversation_id` syncs to SQLite.
+    // Security (RUN-R7-L1): Validate `conversation_id` as a strict single path segment before
+    // joining it into Claude subagent or AGY brain paths.
+    let effective_cid = match spec
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        Some(cid) => Some(cid),
+        None => state.acp.session_id(agent_id).await,
+    }
+    .filter(|cid| crate::net_security::validate_conversation_id(cid).is_ok());
+
     // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl` on the blocking
     //    pool (with per-file `(len, mtime)` caching inside `inspect_claude_subagent_jsonl`) so
-    //    large subagent histories never stall Tokio async workers.
+    //    large subagent histories never stall Tokio async workers. Includes `<HOME>/.claude`
+    //    fallback when the integration sets `HOME` rather than `CLAUDE_CONFIG_DIR`.
     if spec.runtime == AgentRuntime::Claude {
-        if let Some(cid) = spec
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-        {
+        if let Some(cid) = effective_cid.clone() {
             let mut claude_dirs: Vec<PathBuf> = Vec::new();
-            if let Ok((_, env_map)) = state
-                .integrations
-                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
-            {
-                if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR") {
-                    claude_dirs.push(PathBuf::from(dir));
+            let resolved_env = state.integrations.resolve_local_exec_env_for_target(
+                &spec.runtime,
+                spec.integration_id.as_deref(),
+                exec_target,
+            );
+            let mut push_unique = |p: PathBuf| {
+                if !claude_dirs.contains(&p) {
+                    claude_dirs.push(p);
+                }
+            };
+            match resolved_env {
+                Ok((int_id, env_map)) => {
+                    if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR").filter(|s| !s.trim().is_empty()) {
+                        push_unique(PathBuf::from(dir.trim()));
+                    } else {
+                        if let Some(home) = env_map.get("HOME").filter(|s| !s.trim().is_empty()) {
+                            push_unique(PathBuf::from(home.trim()).join(".claude"));
+                        }
+                        if int_id == "host-native" {
+                            if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+                                if !dir.trim().is_empty() {
+                                    push_unique(PathBuf::from(dir.trim()));
+                                }
+                            }
+                            if let Some(home) = std::env::var("HOME")
+                                .ok()
+                                .or_else(|| std::env::var("USERPROFILE").ok())
+                            {
+                                if !home.trim().is_empty() {
+                                    push_unique(PathBuf::from(home.trim()).join(".claude"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+                        if !dir.trim().is_empty() {
+                            push_unique(PathBuf::from(dir.trim()));
+                        }
+                    }
+                    if let Some(home) = std::env::var("HOME")
+                        .ok()
+                        .or_else(|| std::env::var("USERPROFILE").ok())
+                    {
+                        if !home.trim().is_empty() {
+                            push_unique(PathBuf::from(home.trim()).join(".claude"));
+                        }
+                    }
                 }
             }
             if !claude_dirs.is_empty() {
@@ -5469,9 +7754,78 @@ pub async fn collect_agent_background_activity(
         }
     }
 
+    // 2a. Scan AGY (`antigravity-cli`) `brain/<cid>/.system_generated/logs/transcript.jsonl` for
+    //     active subagents (`invoke_subagent` / `send_message`) and background tasks
+    //     (`run_command`/`run_workflow`/`schedule`) that have not yet reported back — essential
+    //     for ACP sessions which have no tmux dock.
+    if spec.runtime == AgentRuntime::Agy {
+        if let Some(cid) = effective_cid {
+            let mut agy_homes: Vec<PathBuf> = Vec::new();
+            let mut push_home = |p: PathBuf| {
+                if !agy_homes.contains(&p) {
+                    agy_homes.push(p);
+                }
+            };
+            if let Ok((_, env_map)) = state.integrations.resolve_local_exec_env_for_target(
+                &spec.runtime,
+                spec.integration_id.as_deref(),
+                exec_target,
+            ) {
+                if let Some(h) = env_map.get("HOME").filter(|s| !s.trim().is_empty()) {
+                    push_home(PathBuf::from(h.trim()));
+                }
+            }
+            if let Some(host_home) = std::env::var("HOME")
+                .ok()
+                .or_else(|| std::env::var("USERPROFILE").ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                push_home(PathBuf::from(host_home.trim()));
+            }
+            if !agy_homes.is_empty() {
+                let now = chrono::Utc::now();
+                let live_process_active = acp_child_pid.is_some();
+                let (agy_shells, agy_subs) = tokio::task::spawn_blocking(move || {
+                    for home in agy_homes {
+                        let tpath = home
+                            .join(".gemini")
+                            .join("antigravity-cli")
+                            .join("brain")
+                            .join(&cid)
+                            .join(".system_generated")
+                            .join("logs")
+                            .join("transcript.jsonl");
+                        if tpath.is_file() {
+                            return inspect_agy_transcript_background_work_with_liveness(
+                                &tpath,
+                                now,
+                                live_process_active,
+                            );
+                        }
+                    }
+                    (Vec::new(), Vec::new())
+                })
+                .await
+                .unwrap_or_default();
+                for sh in agy_shells {
+                    if !activity.shells.iter().any(|existing| existing.id == sh.id) {
+                        activity.shells.push(sh);
+                    }
+                }
+                for sa in agy_subs {
+                    if !activity.subagents.iter().any(|existing| existing.id == sa.id) {
+                        activity.subagents.push(sa);
+                    }
+                }
+            }
+        }
+    }
+
     // 2b. Inspect live TUI bottom dock (AGY / Claude) for active background shells, tasks, timers,
     //     and subagents that run inside the CLI daemon rather than as direct child PIDs of tmux.
-    if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
+    if spec.transport != metrodeck_protocol::AgentTransport::Acp
+        && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+    {
         if let Ok(pane) = capture_pane_plain_for(&sess_name, exec_target, exec_distro).await {
             let (dock_shells, dock_subs, _) = parse_tui_background_dock(&pane);
             if activity.shells.is_empty() {
@@ -5488,6 +7842,24 @@ pub async fn collect_agent_background_activity(
             }
             for sub in dock_subs {
                 activity.subagents.push(sub);
+            }
+            // If Claude Code's pane signals in-flight background agents (e.g. `✳ Waiting for N
+            // background agents to finish`, `◯ general-purpose`, or `● Agent(...) ⎿ Running…`)
+            // without a matching JSONL/dock entry yet, surface a live subagent entry so `/background`
+            // agrees with `engine.rs` and never demotes `waiting_on_subagents` back to `idle`.
+            if !activity.subagents.iter().any(|s| s.status == "running")
+                && pane_has_running_subagents(&pane)
+            {
+                activity.subagents.push(AgentSubagentInfo {
+                    id: "tui-pane-subagent".to_string(),
+                    name: "Background subagent".to_string(),
+                    kind: "tui:subagent".to_string(),
+                    status: "running".to_string(),
+                    summary: Some("Running in background".to_string()),
+                    updated_at: Some(chrono::Utc::now().to_rfc3339()),
+                    last_stop_reason: None,
+                    outstanding: false,
+                });
             }
         }
     }
@@ -5616,14 +7988,12 @@ pub async fn api_tmux_ensure(
         )
         .await
         .map_err(peer_ensure_error)?;
-        let peer_token =
-            crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("peer_base_url".into(), Value::String(peer.base_url.clone()));
+            // Security (TRM-R8-H1): Never expose raw peer credentials (`peer_auth_token`) or
+            // internal peer URLs (`peer_base_url`) in API JSON; clients relay through this daemon.
+            obj.remove("peer_auth_token");
+            obj.remove("peer_base_url");
             obj.insert("peer_infra_id".into(), Value::String(peer.infra_id.clone()));
-            if let Some(tok) = peer_token {
-                obj.insert("peer_auth_token".into(), Value::String(tok));
-            }
         }
         return Ok(Json(val));
     }
@@ -5673,9 +8043,27 @@ pub async fn api_tmux_capture(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
 
-    let out = tmux_command_for(exec_target, exec_distro)
-        .args(["capture-pane", "-p", "-S", "-200", "-t", &session_name])
-        .output()
+    if is_session_in_pty(&session_name, exec_target).await {
+        let content = crate::pty_backend::PtyPool::global()
+            .capture_plain(&session_name)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "tmux_session": session_name,
+            "backend": "metrodeck-pty",
+            "content": content,
+        })));
+    }
+
+    let mut cap_cmd = tmux_command_for(exec_target, exec_distro);
+    cap_cmd.args(["capture-pane", "-p", "-S", "-200", "-t", &session_name]);
+    let out = run_tmux_output_with_timeout(&mut cap_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| {
             (
@@ -5770,11 +8158,73 @@ pub async fn api_tmux_ws(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<TmuxWsQuery>,
+    oidc: Option<Extension<crate::auth::VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<crate::auth::VerifiedOperatorAuth>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_tmux_ws(socket, state, id, q.cols, q.rows))
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required for tmux WebSocket"
+            })),
+        )
+            .into_response();
+    }
+    let auth_identity = oidc.map(|e| e.0);
+    let pairing_hash = if auth_identity.is_none()
+        && state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+    {
+        crate::auth::current_pairing_token_hash(&state)
+    } else {
+        None
+    };
+    ws.max_message_size(crate::net_security::PEER_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(crate::net_security::PEER_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_tmux_ws(socket, state, id, q.cols, q.rows, auth_identity, pairing_hash)
+        })
+        .into_response()
 }
 
-async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String, cols: u16, rows: u16) {
+async fn handle_tmux_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    agent_id: String,
+    cols: u16,
+    rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
+) {
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+
+    // A session that lives on another machine: relay its terminal through this daemon. Clients
+    // (the desktop web view in particular) then only ever open a WebSocket to the daemon they are
+    // connected to, which works even where the OS blocks the web view from reaching LAN/Tailscale
+    // addresses directly or from sending plaintext `ws://` off-host.
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &agent_id).await {
+        relay_remote_tmux_ws(
+            socket,
+            state,
+            peer,
+            agent_id,
+            cols,
+            rows,
+            auth_identity,
+            pairing_hash,
+        )
+        .await;
+        return;
+    }
     let ensured = match ensure_tmux_session_detailed(&state, &agent_id).await {
         Ok(res) => res,
         Err(e) => {
@@ -5802,6 +8252,20 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
+    if is_session_in_pty(&session_name, ensured.execution_target).await {
+        crate::pty_backend::PtyPool::global()
+            .bridge_websocket(
+                socket,
+                &session_name,
+                cur_cols,
+                cur_rows,
+                state,
+                auth_identity,
+                pairing_hash,
+            )
+            .await;
+        return;
+    }
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows: cur_rows,
@@ -5857,7 +8321,9 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     };
     let master = pair.master;
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded channel (64 × 16 KiB = 1 MiB max queued per pane) applies kernel PTY backpressure
+    // so runaway build output or slow Tailscale/mobile clients cannot grow daemon RAM unboundedly.
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
 
     // Blocking reader thread streaming PTY bytes -> async WebSocket
     std::thread::spawn(move || {
@@ -5866,7 +8332,7 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
@@ -5938,16 +8404,40 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     // Incoming WebSocket keystrokes & resize events -> PTY master.
     // Also exit cleanly if `send_task` finishes (e.g. `tmux attach-session` exited) so the UI
-    // receives WebSocket close and can auto-recover instead of hanging on `[exited]`.
+    // receives WebSocket close and can auto-recover instead of hanging on `[exited]`, AND
+    // periodically re-verify auth expiry/revocation (TRM-R8-H2).
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
     loop {
         tokio::select! {
             _ = &mut send_task => {
                 break;
             }
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    break;
+                }
+            }
             maybe_msg = ws_rx.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
                 };
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    break;
+                }
                 match msg {
                     Message::Text(txt) => {
                         let s = txt.as_str();
@@ -5970,6 +8460,7 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         continue;
                                     }
                                     WsClientControl::Input { data } => {
+                                        record_live_ws_input(&session_name);
                                         let _ = writer.write_all(data.as_bytes());
                                         let _ = writer.flush();
                                         continue;
@@ -5988,11 +8479,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         let win_target = exact_tmux_pane_target(&session_name);
                                         let x_arg = cur_cols.to_string();
                                         let y_arg = cur_rows.to_string();
-                                        let _ = tmux_command_for(
+                                        let mut resize_cmd = tmux_command_for(
                                             ensured.execution_target,
                                             spec_distro.as_deref(),
-                                        )
-                                        .args([
+                                        );
+                                        resize_cmd.args([
                                             "resize-window",
                                             "-t",
                                             &win_target,
@@ -6000,8 +8491,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                             &x_arg,
                                             "-y",
                                             &y_arg,
-                                        ])
-                                        .output()
+                                        ]);
+                                        let _ = run_tmux_output_with_timeout(
+                                            &mut resize_cmd,
+                                            TMUX_READ_TIMEOUT,
+                                        )
                                         .await;
                                         let nudge_cols = if cur_cols > 30 {
                                             cur_cols - 1
@@ -6026,10 +8520,12 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                 }
                             }
                         }
+                        record_live_ws_input(&session_name);
                         let _ = writer.write_all(s.as_bytes());
                         let _ = writer.flush();
                     }
                     Message::Binary(bin) => {
+                        record_live_ws_input(&session_name);
                         let _ = writer.write_all(&bin);
                         let _ = writer.flush();
                     }
@@ -6474,6 +8970,57 @@ mod running_subagent_tests {
     }
 
     #[test]
+    fn parse_tui_background_dock_handles_claude_expanded_drawer_shells_and_agy_singular_subagent() {
+        let claude_drawer = "\
+✻ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ◯ general-purpose  waiting on 7 shells, 2 subagents · Run the landing line · since Monday 5:51 PM
+  ◯ general-purpose  waiting on 2 shells · Crew: run steps in your image · since Monday 6:38 PM
+  ◯ general-purpose  waiting on 1 shell, 3 subagents · Use ore to develop ore itself · since Sunday 6:08 PM
+  ◯ general-purpose  waiting on 1 shell, 2 subagents · Trial: ordinary git push · since Sunday 6:08 PM
+  ↓ 14 more";
+        let (shells, subagents, total_active) = super::parse_tui_background_dock(claude_drawer);
+        assert_eq!(subagents.len(), 5);
+        assert!(
+            !shells.iter().any(|s| s.command.eq_ignore_ascii_case("main")),
+            "Claude Code `● main` indicator must not be parsed as a background shell"
+        );
+        assert!(total_active >= 34, "expected >= 34 active tasks, got {total_active}");
+        assert!(super::pane_has_running_subagents(claude_drawer));
+
+        let claude_shells = "\
+✻ Baked for 17s · done 12:55 AM · 2 shells still running
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage";
+        let (shells2, subagents2, total2) = super::parse_tui_background_dock(claude_shells);
+        assert_eq!(shells2.len(), 2);
+        assert!(subagents2.is_empty());
+        assert_eq!(total2, 2);
+
+        let agy_singular = "\
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m33s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        let (agy_shells, agy_subs, agy_total) = super::parse_tui_background_dock(agy_singular);
+        assert!(
+            agy_shells.is_empty(),
+            "Agent row text `Waiting for 1 background task` must not be double-counted as a shell: {agy_shells:?}"
+        );
+        assert_eq!(agy_subs.len(), 1);
+        assert_eq!(agy_total, 1);
+    }
+
+    #[test]
     fn redact_proc_command_masks_cli_secrets_and_url_credentials() {
         let raw = "curl --token ghp_secret123 --api-key=sk-live-999 --password s3cr3t --secret=topsecret https://alice:hunter2@git.example.com/org/repo.git OPENAI_API_KEY=sk-proj-xyz -H Authorization: Bearer tok_bearer_42 --verbose";
         let redacted = super::redact_proc_command(raw);
@@ -6860,6 +9407,90 @@ The daemon is running fine and I finished working on the sync loop.
     }
 
     #[test]
+    fn detects_new_agy_executor_busy_rejection_including_wrapped_lines_and_scroll_off() {
+        use super::{
+            count_executor_busy_rejections, is_tmux_executor_busy_error,
+            pane_shows_new_executor_busy_rejection, TMUX_EXECUTOR_BUSY_PREFIX,
+        };
+
+        let clean_before = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────
+? for shortcuts";
+        let single_line_after = "\
+Previous assistant reply
+Failed to send message: executor has not processed the previous input yet
+────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────
+? for shortcuts";
+
+        assert_eq!(count_executor_busy_rejections(clean_before), 0);
+        assert_eq!(count_executor_busy_rejections(single_line_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            clean_before,
+            single_line_after
+        ));
+        // Unchanged historical error in scrollback must NOT false-trigger.
+        assert!(!pane_shows_new_executor_busy_rejection(
+            single_line_after,
+            single_line_after
+        ));
+
+        // Narrow 80-column pane where AGY wraps the rejection across two bordered lines.
+        let wrapped_after = "\
+│ Previous assistant reply
+│ Failed to send message: executor has not
+│ processed the previous input yet
+────────────────────────────────────────
+> 
+────────────────────────────────────────";
+        assert_eq!(count_executor_busy_rejections(wrapped_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            clean_before,
+            wrapped_after
+        ));
+
+        // A second rejection printed later in the same session still triggers.
+        let two_rejections = format!(
+            "{single_line_after}\nFailed to send message: executor has not processed the previous input yet"
+        );
+        assert_eq!(count_executor_busy_rejections(&two_rejections), 2);
+        assert!(pane_shows_new_executor_busy_rejection(
+            single_line_after,
+            &two_rejections
+        ));
+
+        // Scroll-off edge case: an older rejection sat above the bottom 14 lines in `before`,
+        // then scrolled off the top while a brand-new rejection appeared in the tail of `after`.
+        let mut old_before_lines = vec![
+            "Failed to send message: executor has not processed the previous input yet".to_string(),
+        ];
+        for i in 0..18 {
+            old_before_lines.push(format!("reply line {i}"));
+        }
+        let scrolled_before = old_before_lines.join("\n");
+        let mut new_after_lines: Vec<String> = old_before_lines[1..].to_vec();
+        new_after_lines.push(
+            "Failed to send message: executor has not processed the previous input yet".to_string(),
+        );
+        let scrolled_after = new_after_lines.join("\n");
+        assert_eq!(count_executor_busy_rejections(&scrolled_before), 1);
+        assert_eq!(count_executor_busy_rejections(&scrolled_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            &scrolled_before,
+            &scrolled_after
+        ));
+
+        assert!(is_tmux_executor_busy_error(&format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor busy"
+        )));
+        assert!(!is_tmux_executor_busy_error("tmux send-keys failed"));
+    }
+
+    #[test]
     fn parse_tmux_pane_probe_with_mode_extracts_copy_mode_flag() {
         use super::{parse_tmux_pane_probe_with_mode, TmuxPaneProbe};
         assert_eq!(
@@ -7214,5 +9845,644 @@ mod image_caption_tests {
                 "stand-in caption instructs the agent: {AGY_IMAGE_ONLY_CAPTION:?}"
             );
         }
+    }
+
+    #[test]
+    fn agy_transcript_background_work_tracks_subagents_and_tasks_through_completion() {
+        let tmp = std::env::temp_dir().join(format!("mdt-agy-bg-{}", uuid::Uuid::new_v4()));
+        let parent_cid = "11111111-1111-1111-1111-111111111111";
+        let sub_cid = "22222222-2222-2222-2222-222222222222";
+        let logs_dir = tmp
+            .join("brain")
+            .join(parent_cid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let tpath = logs_dir.join("transcript.jsonl");
+
+        let now = chrono::Utc::now();
+        let ts = now.to_rfc3339();
+
+        // 1. Subagent + background task launched; turn ended -> both must show as running!
+        let lines = vec![
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": ts,
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": { "Role": "\"Data Pipeline Auditor\"", "TypeName": "\"research\"" }
+                }]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!(
+                    "Created the following subagent:\n{{\n  \"conversationId\": \"{sub_cid}\"\n}}"
+                )
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Tool is running as a background task with task id: {parent_cid}/task-42\n")
+            })
+            .to_string(),
+        ];
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let (shells, subs) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert_eq!(subs.len(), 1, "active AGY subagent must be detected");
+        assert_eq!(subs[0].id, sub_cid);
+        assert_eq!(subs[0].name, "Data Pipeline Auditor");
+        assert_eq!(subs[0].status, "running");
+        assert_eq!(shells.len(), 1, "active AGY background task must be detected");
+        assert_eq!(shells[0].id, format!("{parent_cid}/task-42"));
+
+        // 2. Subagent finishes via SYSTEM_MESSAGE -> subagent clears while task remains active!
+        let mut lines2 = lines.clone();
+        lines2.push(
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp={ts} sender={sub_cid} priority=MESSAGE_PRIORITY_HIGH content=Done\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+        );
+        std::fs::write(&tpath, format!("{}\n", lines2.join("\n"))).unwrap();
+        let (shells2, subs2) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert!(subs2.is_empty(), "completed AGY subagent must clear");
+        assert_eq!(shells2.len(), 1, "unfinished background task must remain active");
+
+        // 3. Server restart notice clears all remaining subagents & background tasks!
+        let mut lines3 = lines2.clone();
+        lines3.push(
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": ts,
+                "content": "<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>"
+            })
+            .to_string(),
+        );
+        std::fs::write(&tpath, format!("{}\n", lines3.join("\n"))).unwrap();
+        let (shells3, subs3) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert!(subs3.is_empty());
+        assert!(shells3.is_empty(), "server restart stop notice must clear background tasks");
+
+        // 4. Stale abandoned subagent past SUBAGENT_SILENCE_LIMIT_SECS expires automatically
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+        let future = now + chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 60);
+        let (shells_stale, subs_stale) = super::inspect_agy_transcript_background_work(&tpath, future);
+        assert!(subs_stale.is_empty(), "stale AGY subagent must expire");
+        assert!(shells_stale.is_empty(), "stale AGY background task must expire");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_agy_transcript_handles_send_message_revival_kills_descriptions_and_task_logs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-agy-bg-revival-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let parent_cid = "parent-revival-1111";
+        let sub_a = "sub-alpha-2222";
+        let sub_b = "sub-beta-3333";
+        let sys_gen = tmp.join("brain").join(parent_cid).join(".system_generated");
+        let logs_dir = sys_gen.join("logs");
+        let tasks_dir = sys_gen.join("tasks");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let tpath = logs_dir.join("transcript.jsonl");
+
+        let now = chrono::Utc::now();
+        let ts = now.to_rfc3339();
+        let old_ts = (now - chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 120))
+            .to_rfc3339();
+
+        let lines = vec![
+            // Spawn two subagents
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": old_ts,
+                "tool_calls": [
+                    { "name": "invoke_subagent", "args": { "Role": "\"Data Auditor\"", "TypeName": "\"research\"" } },
+                    { "name": "invoke_subagent", "args": { "Role": "\"Patch Engineer\"", "TypeName": "\"self\"" } }
+                ]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nCompleted At: {old_ts}\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_a}\"\n}}")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nCompleted At: {old_ts}\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_b}\"\n}}")
+            })
+            .to_string(),
+            // Both subagents report back (done with turn 1)
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": old_ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={sub_a} content=Done 1\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": old_ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={sub_b} content=Done 1\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+            // Parent revives BOTH via send_message
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nMessage sent to \"{sub_a}\".")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nMessage sent to \"{sub_b}\".")
+            })
+            .to_string(),
+            // Launch two background tasks with Task Description
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nTool is running as a background task with task id: {parent_cid}/task-900\nTask Description: cargo test --workspace")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nTool is running as a background task with task id: {parent_cid}/task-901\nTask Description: npm run build")
+            })
+            .to_string(),
+            // Noise: a command output quoting subagent/task strings must NOT create phantom rows
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nCommand exited with code 0.\n\nCommand output:\nCreated the following subagent:\n{{\"conversationId\": \"phantom-999\"}}\nTool is running as a background task with task id: {parent_cid}/task-phantom\n")
+            })
+            .to_string(),
+            // Targeted kills: kill sub_b and task-901, leaving sub_a and task-900
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": ts,
+                "tool_calls": [
+                    { "name": "manage_subagents", "args": { "Action": "\"kill\"", "ConversationIds": format!("[\"{sub_b}\"]") } },
+                    { "name": "manage_task", "args": { "Action": "\"kill\"", "TaskId": format!("\"{parent_cid}/task-901\"") } }
+                ]
+            })
+            .to_string(),
+        ];
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+
+        // Touch task-900's log right now so it stays live despite launching >180s ago
+        std::fs::write(tasks_dir.join("task-900.log"), "running test suite...\n").unwrap();
+
+        let (shells, subs) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert_eq!(subs.len(), 1, "only revived sub_a should remain active: {subs:?}");
+        assert_eq!(subs[0].id, sub_a);
+        assert_eq!(
+            subs[0].name, "Data Auditor",
+            "send_message revival must preserve the original subagent role name"
+        );
+
+        assert_eq!(shells.len(), 1, "only task-900 should remain active: {shells:?}");
+        assert_eq!(shells[0].id, format!("{parent_cid}/task-900"));
+        assert_eq!(shells[0].command, "cargo test --workspace");
+
+        // With live_process_active = true, a subagent quiet for 240s (>180s, <900s) stays visible,
+        // while past LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS it expires.
+        let plus_240 = now + chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 60);
+        let (_, subs_live) =
+            super::inspect_agy_transcript_background_work_with_liveness(&tpath, plus_240, true);
+        assert_eq!(
+            subs_live.len(),
+            1,
+            "live ACP process must keep quiet subagent visible past 180s"
+        );
+
+        let plus_1000 = now
+            + chrono::Duration::seconds(super::LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS + 100);
+        let (shells_expired, subs_expired) =
+            super::inspect_agy_transcript_background_work_with_liveness(&tpath, plus_1000, true);
+        assert!(subs_expired.is_empty(), "abandoned subagent must eventually expire");
+        assert!(shells_expired.is_empty(), "abandoned task must eventually expire");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_prompt_delivery_returns_err_when_draft_remains_unsent() {
+        use super::{finalize_prompt_delivery, is_tmux_executor_busy_error, PromptDelivery};
+
+        assert!(finalize_prompt_delivery(PromptDelivery::Submitted, "mdt-test").is_ok());
+
+        let draft_err = finalize_prompt_delivery(PromptDelivery::DraftUnsent, "mdt-test")
+            .expect_err("DraftUnsent after all Enter retries must fail delivery");
+        assert!(
+            draft_err.contains("draft buffer") && draft_err.contains("mdt-test"),
+            "unexpected DraftUnsent error: {draft_err}"
+        );
+        assert!(
+            !is_tmux_executor_busy_error(&draft_err),
+            "DraftUnsent must not be misclassified as executor_busy"
+        );
+
+        let busy_err = finalize_prompt_delivery(PromptDelivery::RejectedBusy, "mdt-test")
+            .expect_err("RejectedBusy must fail delivery");
+        assert!(is_tmux_executor_busy_error(&busy_err));
+
+        let never_err = finalize_prompt_delivery(PromptDelivery::NeverArrived, "mdt-test")
+            .expect_err("NeverArrived must fail delivery");
+        assert!(never_err.contains("no agent CLI is running"));
+    }
+
+        #[test]
+    fn peer_tmux_ws_url_maps_scheme_and_encodes_the_agent_id() {
+        assert_eq!(
+            super::peer_tmux_ws_url("http://100.86.10.5:8420/", "ore-4-abc", 120, 36),
+            "ws://100.86.10.5:8420/api/v1/agents/ore-4-abc/tmux/ws?cols=120&rows=36"
+        );
+        assert_eq!(
+            super::peer_tmux_ws_url("https://labhost.tailabc123.ts.net", "a b", 80, 24),
+            "wss://labhost.tailabc123.ts.net/api/v1/agents/a%20b/tmux/ws?cols=80&rows=24"
+        );
+    }
+
+    #[test]
+    fn unit_tests_default_to_isolated_tmux_socket() {
+        if std::env::var("AE_TMUX_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let sock = super::tmux_socket_name().expect("unit tests must isolate tmux socket");
+            assert!(
+                sock.starts_with("metrodeck-test-"),
+                "expected isolated metrodeck-test-* socket, got {sock}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_pre_paste_input_box_ignores_clean_placeholders_shells_and_dialogs() {
+        use super::{classify_pre_paste_input_box, PrePasteInputState};
+
+        let claude_empty = "\
+● Done!
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_empty, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let claude_placeholder = "\
+● Done!
+────────────────────────────────────────
+❯ Try \"refactor auth.rs\"
+────────────────────────────────────────
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_placeholder, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let agy_placeholder = "\
+────────────────────────────────────────
+› Ask anything...
+────────────────────────────────────────
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(agy_placeholder, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let claude_busy_empty_box = "\
+✳ Thinking… (esc to interrupt)
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_busy_empty_box, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let borderless_with_prose = "\
+Here is the summary of your changes.
+❯
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(borderless_with_prose, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let permission_dialog = "\
+Bash(cargo test)
+Do you want to proceed?
+────────────────────────────────────────
+❯ 1. Yes
+  2. Yes, and don't ask again
+  3. No
+────────────────────────────────────────
+  Esc to cancel";
+        assert_eq!(
+            classify_pre_paste_input_box(permission_dialog, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        // Non-TUI (`Custom`) shell panes should never be modified by the TUI draft guard.
+        let shell_pane = "user@host:~/repo$ ls -la";
+        assert_eq!(
+            classify_pre_paste_input_box(shell_pane, "echo hi", false),
+            PrePasteInputState::Clean
+        );
+    }
+
+    #[test]
+    fn classify_pre_paste_input_box_detects_restored_stale_draft_and_retry_match() {
+        use super::{
+            classify_pre_paste_input_box, draft_needs_multiline_clear,
+            extract_non_empty_input_box_draft_lines, PrePasteInputState,
+        };
+
+        // Scenario 1: Claude Code interrupted Prompt 1 via Escape and restored Prompt 1 into `❯ `.
+        // Sending Prompt 2 must detect `StaleOtherDraft` so Prompt 1 is cleared instead of
+        // concatenating `<prompt 1><prompt 2>`.
+        let restored_prompt_1 = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ Refactor the login handler in auth.rs
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(
+                restored_prompt_1,
+                "Actually just fix the CSS padding",
+                true
+            ),
+            PrePasteInputState::StaleOtherDraft
+        );
+        let single_draft = extract_non_empty_input_box_draft_lines(restored_prompt_1);
+        assert_eq!(single_draft, vec!["Refactor the login handler in auth.rs"]);
+        assert!(!draft_needs_multiline_clear(&single_draft));
+
+        // Scenario 2: Same prompt is already sitting in `❯ ` from a `DraftUnsent` retry.
+        // Must detect `TargetPromptAlreadyDrafted` so we press Enter without pasting a duplicate.
+        assert_eq!(
+            classify_pre_paste_input_box(
+                restored_prompt_1,
+                "Refactor the login handler in auth.rs",
+                true
+            ),
+            PrePasteInputState::TargetPromptAlreadyDrafted
+        );
+
+        // Scenario 3: Restored multi-line Prompt 1 sitting inside `❯ ` while sending Prompt 2.
+        let restored_multiline = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ Refactor the login handler
+  and also update the unit tests
+────────────────────────────────────────
+  ? for shortcuts";
+        let multi_draft = extract_non_empty_input_box_draft_lines(restored_multiline);
+        assert_eq!(
+            multi_draft,
+            vec!["Refactor the login handler", "and also update the unit tests"]
+        );
+        assert!(draft_needs_multiline_clear(&multi_draft));
+        assert_eq!(
+            classify_pre_paste_input_box(restored_multiline, "Run cargo check", true),
+            PrePasteInputState::StaleOtherDraft
+        );
+
+        // Scenario 4: Opaque collapsed paste token `[Pasted text #1 +12 lines]` from an
+        // interrupted Prompt 1 MUST be classified as `StaleOtherDraft` (never falsely matched as
+        // `TargetPromptAlreadyDrafted` for Prompt 2!) and triggers multi-line clear.
+        let restored_pasted_token = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ [Pasted text #1 +12 lines]
+────────────────────────────────────────
+  ? for shortcuts";
+        let token_draft = extract_non_empty_input_box_draft_lines(restored_pasted_token);
+        assert_eq!(token_draft, vec!["[Pasted text #1 +12 lines]"]);
+        assert!(draft_needs_multiline_clear(&token_draft));
+        assert_eq!(
+            classify_pre_paste_input_box(restored_pasted_token, "Prompt 2", true),
+            PrePasteInputState::StaleOtherDraft
+        );
+
+        // Scenario 5: Busy Claude Code pane that STILL has a restored draft inside its bordered
+        // input box should still classify as `StaleOtherDraft` so `C-e`+`C-u` clears it safely.
+        let busy_with_bordered_draft = "\
+✳ Thinking… (esc to interrupt)
+────────────────────────────────────────
+❯ Stale draft from prompt 1
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(busy_with_bordered_draft, "Prompt 2", true),
+            PrePasteInputState::StaleOtherDraft
+        );
+    }
+
+    #[tokio::test]
+    async fn api_tmux_ensure_strips_peer_auth_token_and_peer_base_url() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let peer_router = Router::new().route(
+            "/api/v1/agents/{id}/tmux/ensure",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "tmux_session": "ae-remote-1",
+                    "peer_auth_token": "leaked-downstream-secret",
+                    "peer_base_url": "https://secret-peer.internal:8420",
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_router).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-tmux-ensure-strip-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let agent_id = format!("agt-tmux-strip-{}", crate::short_id::random_hex(8));
+        let peer = crate::peer_federation::PeerDaemon {
+            infra_id: "peer-strip-test".into(),
+            infra_name: "Peer Strip Test".into(),
+            base_url: format!("http://{peer_addr}"),
+            hosts: vec![],
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        crate::peer_federation::record_remote_session_route(&agent_id, &peer);
+
+        let body = crate::tmux::api_tmux_ensure(State(state.clone()), AxumPath(agent_id.clone()))
+            .await
+            .expect("peer tmux ensure must succeed")
+            .0;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["peer_infra_id"], "peer-strip-test");
+        assert!(
+            body.get("peer_auth_token").is_none(),
+            "api_tmux_ensure must NEVER expose peer_auth_token"
+        );
+        assert!(
+            body.get("peer_base_url").is_none(),
+            "api_tmux_ensure must NEVER expose peer_base_url"
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tmux_ws_closes_immediately_on_expired_identity_and_unauthenticated_reject() {
+        use axum::routing::get;
+        use axum::Router;
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-tmux-ws-auth-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let expired_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-expired".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() - 5),
+            device_session_id: None,
+        };
+        let app = Router::new()
+            .route("/api/v1/agents/{id}/tmux/ws", get(crate::tmux::api_tmux_ws))
+            .layer(axum::Extension(expired_id))
+            .layer(axum::Extension(crate::auth::VerifiedOperatorAuth {
+                method: "oidc",
+            }))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/api/v1/agents/agt-any/tmux/ws?cols=80&rows=24");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("tmux WS must close promptly on expired identity");
+        assert!(
+            matches!(first, None | Some(Ok(PeerMsg::Close(_))) | Some(Err(_))),
+            "expected immediate Close frame on expired identity, got: {first:?}"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_interrupt_never_clears_draft_on_standalone_or_after_live_terminal_input() {
+        use super::{
+            clear_recent_interrupt, record_live_ws_input, record_tmux_interrupt,
+            should_clear_tui_draft_after_interrupt, was_recently_interrupted,
+            ws_input_arrived_since,
+        };
+        assert!(!should_clear_tui_draft_after_interrupt(false, false));
+        assert!(!should_clear_tui_draft_after_interrupt(false, true));
+        assert!(!should_clear_tui_draft_after_interrupt(true, true));
+        assert!(should_clear_tui_draft_after_interrupt(true, false));
+
+        let agent_id = format!("agt-fast-int-{}", uuid::Uuid::now_v7().simple());
+        assert!(!was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+        record_tmux_interrupt(&agent_id);
+        assert!(was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+        clear_recent_interrupt(&agent_id);
+        assert!(!was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+
+        let sess = format!("ae-ws-input-{}", uuid::Uuid::now_v7().simple());
+        let before = std::time::Instant::now();
+        assert!(!ws_input_arrived_since(&sess, before));
+        record_live_ws_input(&format!("={sess}:0.0"));
+        assert!(ws_input_arrived_since(&sess, before));
+    }
+
+    #[test]
+    fn cargo_test_binary_path_matches_deps_harness_and_rejects_real_daemons() {
+        use std::path::Path;
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/compute_infra-0123456789abcdef"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/build/metrodeck-server/6a4fe248c105dbad/out/compute_infra-6a4fe248c105dbad"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/release/deps/metrodeck_server-fedcba9876543210.exe"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/usr/local/bin/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/metrodeck-daemon"
+        )));
+        assert!(
+            super::tmux_socket_name()
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "unit tests must always use an isolated tmux socket"
+        );
     }
 }

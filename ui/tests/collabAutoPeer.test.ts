@@ -388,3 +388,44 @@ test('computeAutoCollabCandidateSignature ignores telemetry noise and changes on
   });
   assert.notEqual(sig1, sig3);
 });
+
+test('electAutoCollabHub exits early when top-priority URL responds without waiting on slow dead URLs', async () => {
+  const cands = buildAutoCollabCandidates({
+    managedInfras: [
+      {
+        id: 'homelab-1',
+        name: 'Homelab',
+        mode: 'control_plane',
+        endpoint: 'https://homelab.tailnet.ts.net:8420',
+        endpoints: [
+          { kind: 'tailscale', url: 'https://homelab.tailnet.ts.net:8420' },
+          { kind: 'lan', url: 'http://192.168.1.50:8420' },
+        ],
+      },
+    ],
+    syncedDevices: [],
+    selfClientId: 'laptop-1',
+  });
+
+  const t0 = Date.now();
+  const res = await electAutoCollabHub({
+    serverUrl: 'http://127.0.0.1:8420',
+    candidates: cands,
+    probeDaemonUrl: async (url) => {
+      if (url === 'https://homelab.tailnet.ts.net:8420') {
+        return true;
+      }
+      // Simulate a dead LAN/bridge IP that takes 2.5s to time out
+      await new Promise((r) => {
+        const t = setTimeout(r, 2500);
+        (t as unknown as { unref?: () => void }).unref?.();
+      });
+      return false;
+    },
+  });
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(res.source, 'auto_peer');
+  assert.equal(res.targetUrl, 'https://homelab.tailnet.ts.net:8420');
+  assert.ok(elapsedMs < 500, `expected early-exit race <500ms, took ${elapsedMs}ms`);
+});

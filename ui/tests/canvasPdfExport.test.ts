@@ -4,7 +4,9 @@ import {
   buildBoardPdfBytes,
   buildBoardSvgMarkup,
   computeBoardExportBounds,
+  filterBoardToSelection,
   parseBoardJsonForExport,
+  resolveSelectionExportTitle,
   sanitizePdfFilename,
   sanitizePdfText,
   sanitizePngFilename,
@@ -377,4 +379,177 @@ test('sanitizePngFilename handles extensions, path chars, and blank titles', () 
   assert.equal(sanitizePngFilename('   '), 'diagram-note.png');
   assert.equal(sanitizePngFilename('Flow.png'), 'Flow.png');
   assert.equal(sanitizePngFilename('ArchitectureDiagram'), 'ArchitectureDiagram.png');
+});
+
+test('white-theme diagram SVG and PDF exports use high-contrast non-pale colors', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      { id: 'sec-1', type: 'section', x: 0, y: 0, w: 400, h: 240, text: 'Control Plane', color: 'sky' },
+      { id: 'sh-1', type: 'shape', x: 40, y: 60, w: 180, h: 80, text: 'API Gateway', color: 'sky', shape: 'rect' },
+      { id: 'st-1', type: 'sticky', x: 240, y: 60, w: 140, h: 100, text: 'Latency note', color: 'amber' },
+    ],
+    connectors: [{ id: 'c1', fromId: 'sh-1', toId: 'st-1', color: 'sky', direction: 'forward' }],
+    strokes: [],
+  };
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'Contrast Board', theme: 'light' });
+  // Deep sky border (#0369A1 -> rgb(3, 105, 161)) and saturated sticky (#FDE047 -> rgb(253, 224, 71))
+  assert.ok(svg.includes('rgb(3, 105, 161)'), 'Light export should use deep high-contrast sky border/arrow');
+  assert.ok(svg.includes('rgb(253, 224, 71)'), 'Light export should use vivid amber sticky fill');
+  assert.ok(svg.includes('rgb(51, 65, 85)'), 'Light export should use deep slate muted text (#334155)');
+  assert.ok(!svg.includes('rgb(248, 250, 252)'), 'Light export header/mermaid chrome should not use pale #F8FAFC');
+});
+
+test('diagram PDF and SVG exports render first-class Markdown table nodes cleanly', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'tbl-1',
+        type: 'table',
+        x: 60,
+        y: 80,
+        w: 460,
+        h: 220,
+        text: [
+          '| Component | Owner | SLA |',
+          '| --- | --- | ---: |',
+          '| Gateway | Platform | 99.99% |',
+          '| Queue | Infra | 99.95% |',
+        ].join('\n'),
+        color: 'sky',
+      },
+    ],
+    connectors: [],
+    strokes: [],
+  };
+
+  const pdfBytes = buildBoardPdfBytes(board, { title: 'Table Diagram', theme: 'light' });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(pdfText.startsWith('%PDF-1.4'));
+  assert.ok(pdfText.includes('Table * 3x3'), 'PDF should include Table header dimension badge');
+  assert.ok(pdfText.includes('Component'), 'PDF should render table header text');
+  assert.ok(pdfText.includes('Gateway'), 'PDF should render table body cell text');
+  assert.ok(pdfText.includes('99.99%'), 'PDF should render table metric cell text');
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'Table Diagram', theme: 'light' });
+  assert.ok(svg.includes('Table · 3×3'), 'SVG should include Table header badge');
+  assert.ok(svg.includes('Component'), 'SVG should include table headers');
+  assert.ok(svg.includes('Gateway') && svg.includes('Queue'), 'SVG should include table body cells');
+  assert.ok(svg.includes('<line '), 'SVG should draw crisp internal table grid lines');
+});
+
+test('diagram PDF and SVG exports render first-class API Flow sequence nodes cleanly', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'af-1',
+        type: 'api_flow',
+        x: 60,
+        y: 60,
+        w: 760,
+        h: 440,
+        text: JSON.stringify({
+          version: 1,
+          title: 'Payment Flow',
+          services: [
+            { id: 'web', name: 'Web Client', kind: 'client', color: 'sky' },
+            { id: 'gw', name: 'API Gateway', kind: 'gateway', color: 'violet' },
+            { id: 'pay', name: 'Payments', kind: 'service', color: 'emerald' },
+          ],
+          steps: [
+            { id: 's1', from: 'web', to: 'gw', method: 'POST', label: '/v1/charge', kind: 'request', latency: '15 ms' },
+            { id: 's2', from: 'gw', to: 'pay', method: 'gRPC', label: 'CaptureFunds', kind: 'request' },
+            { id: 's3', from: 'pay', to: 'gw', method: '200 OK', label: 'Captured', kind: 'response' },
+          ],
+        }),
+        color: 'sky',
+      },
+    ],
+    connectors: [],
+    strokes: [],
+  };
+
+  const pdfBytes = buildBoardPdfBytes(board, { title: 'API Sequence Board', theme: 'light' });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(pdfText.startsWith('%PDF-1.4'));
+  assert.ok(pdfText.includes('Payment Flow'), 'PDF should render API flow title');
+  assert.ok(pdfText.includes('API Gateway'), 'PDF should render vertical service names');
+  assert.ok(pdfText.includes('/v1/charge'), 'PDF should render horizontal step action labels');
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'API Sequence Board', theme: 'light' });
+  assert.ok(svg.includes('Payment Flow · 3 svc · 3 steps'), 'SVG should render API flow card header');
+  assert.ok(svg.includes('CaptureFunds'), 'SVG should embed API flow step labels');
+  assert.ok(svg.includes('15 ms'), 'SVG should include step latency pill');
+  assert.equal(svg.includes('<foreignObject'), false);
+});
+
+test('filterBoardToSelection tightly bounds single node, section with children, or node group', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      { id: 'sec-auth', type: 'section', x: 50, y: 50, w: 420, h: 260, text: 'Auth Plane', color: 'sky' },
+      { id: 'n-gw', type: 'shape', x: 80, y: 110, w: 140, h: 80, text: 'Gateway', color: 'sky', shape: 'rect', parentId: 'sec-auth' },
+      { id: 'n-id', type: 'shape', x: 280, y: 110, w: 140, h: 80, text: 'Identity', color: 'violet', shape: 'database', parentId: 'sec-auth' },
+      { id: 'n-out', type: 'sticky', x: 800, y: 600, w: 200, h: 150, text: 'Outside Note', color: 'amber' },
+    ],
+    connectors: [
+      { id: 'c-in', fromId: 'n-gw', toId: 'n-id', label: 'Verify', color: 'sky', direction: 'forward' },
+      { id: 'c-out', fromId: 'n-id', toId: 'n-out', label: 'External', color: 'rose', direction: 'forward' },
+    ],
+    strokes: [
+      { id: 'st-in', color: 'sky', width: 2, points: [[100, 220], [160, 240]] },
+      { id: 'st-out', color: 'rose', width: 2, points: [[820, 620], [880, 640]] },
+    ],
+  };
+
+  // 1. Selecting a section exports the section + nested children + internal connector + internal stroke,
+  //    excluding unrelated outside nodes/arrows/strokes and tightly bounding the section!
+  const secFiltered = filterBoardToSelection(board, { nodeIds: ['sec-auth'] });
+  assert.deepEqual(
+    secFiltered.nodes.map((n) => n.id),
+    ['sec-auth', 'n-gw', 'n-id']
+  );
+  assert.deepEqual(secFiltered.connectors.map((c) => c.id), ['c-in']);
+  assert.deepEqual(secFiltered.strokes.map((s) => s.id), ['st-in']);
+  const secBounds = computeBoardExportBounds(secFiltered);
+  assert.equal(secBounds.minX, 50);
+  assert.equal(secBounds.maxX, 470);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['sec-auth'] }),
+    'SystemArch - Auth Plane'
+  );
+
+  // 2. Selecting a single node tightly bounds ONLY that node
+  const singleFiltered = filterBoardToSelection(board, { nodeIds: ['n-out'] });
+  assert.deepEqual(singleFiltered.nodes.map((n) => n.id), ['n-out']);
+  assert.equal(singleFiltered.connectors.length, 0);
+  assert.equal(singleFiltered.strokes.length, 0);
+  const singleBounds = computeBoardExportBounds(singleFiltered);
+  assert.equal(singleBounds.width, 200);
+  assert.equal(singleBounds.height, 150);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-out'] }),
+    'SystemArch - Outside Note'
+  );
+
+  // 3. Selecting a group of nodes includes connectors between them and uses "Selection" title
+  const groupFiltered = filterBoardToSelection(board, { nodeIds: ['n-gw', 'n-id'] });
+  assert.deepEqual(groupFiltered.nodes.map((n) => n.id), ['n-gw', 'n-id']);
+  assert.deepEqual(groupFiltered.connectors.map((c) => c.id), ['c-in']);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-gw', 'n-id'] }),
+    'SystemArch - Selection'
+  );
+
+  const pdfBytes = buildBoardPdfBytes(singleFiltered, {
+    title: resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-out'] }),
+    theme: 'light',
+  });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assertValidPdfStructure(pdfBytes);
+  assert.ok(pdfText.includes('Outside Note'), 'Selected node PDF must include selected node text');
+  assert.equal(pdfText.includes('Auth Plane'), false, 'Selected node PDF must omit unselected section');
 });

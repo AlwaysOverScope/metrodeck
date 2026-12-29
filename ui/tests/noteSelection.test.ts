@@ -126,3 +126,15 @@ test('the remembered note wins over Scratchpad, which is the whole point', () =>
     'Roadmap.md'
   );
 });
+
+test('remembered diagram (.board.json) is restored when switching between projects that both have Scratchpad.md', () => {
+  assert.equal(
+    pickActiveNotePath({
+      currentPath: '',
+      rememberedPath: 'Architecture.board.json',
+      availablePaths: ['Scratchpad.md', 'Architecture.board.json', 'Notes.md'],
+      treeLoadedFromServer: true,
+    }),
+    'Architecture.board.json'
+  );
+});
