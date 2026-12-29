@@ -355,6 +355,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    // Restore persisted regular terminal sessions across daemon restarts/updates (reattaching to
+    // surviving detached `ae-term-*` tmux sessions on Unix or cleanly respawning with the same ID).
+    let _ = state.vm_terminals.restore_persisted_terminals(&state).await;
     // Repair sessions recorded against the `local-default` placeholder before it was possible to
     // resolve which Infra this machine is. Idempotent, and a no-op when that cannot be
     // determined unambiguously.
@@ -488,6 +491,10 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(daemon_shutdown_signal())
         .await?;
     }
+
+    // Signal graceful shutdown to regular terminals BEFORE exit so detaching tmux clients never
+    // wipe persisted terminals from SQLite; detached `ae-term-*` tmux sessions stay alive.
+    state.vm_terminals.begin_shutdown();
 
     // Cleanly terminate all live ACP child process groups before exiting so a restarting daemon
     // never leaves an old ACP agent editing files concurrently with a resumed copy. Detached tmux
