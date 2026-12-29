@@ -20,7 +20,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Deserialize;
@@ -4881,94 +4881,174 @@ async fn relay_remote_tmux_ws(
     agent_id: String,
     cols: u16,
     rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
 ) {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
     use tokio_tungstenite::tungstenite::Message as PeerMsg;
 
-    let ws_url = peer_tmux_ws_url(&peer.base_url, &agent_id, cols, rows);
-    let mut token = crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
-    let mut upstream = None;
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        let Ok(mut req) = ws_url.as_str().into_client_request() else {
-            last_err = "invalid peer terminal URL".into();
-            break;
-        };
-        if let Some(ref tok) = token {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                req.headers_mut().insert(AUTHORIZATION, val);
-            }
-        }
-        match tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(req)).await {
-            Ok(Ok((stream, _))) => {
-                upstream = Some(stream);
-                break;
-            }
-            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
-                if resp.status().as_u16() == 401 && attempt == 0 =>
-            {
-                let fresh = crate::peer_federation::resolve_peer_auth_token(&state, &peer, true).await;
-                if fresh.is_some() && fresh != token {
-                    token = fresh;
-                    continue;
-                }
-                last_err = format!("{} rejected the terminal connection (401)", peer.infra_name);
-                break;
-            }
-            Ok(Err(e)) => {
-                last_err = format!("could not reach {}: {e}", peer.infra_name);
-                break;
-            }
-            Err(_) => {
-                last_err = format!("{} did not answer within 20s", peer.infra_name);
-                break;
-            }
-        }
-    }
-    let Some(upstream) = upstream else {
-        tracing::warn!(agent_id = %agent_id, peer = %peer.infra_id, error = %last_err, "tmux relay to peer failed");
-        let _ = socket
-            .send(Message::Text(format!("\r\n\x1b[31m[tmux relay]\x1b[0m {last_err}\r\n").into()))
-            .await;
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
         return;
+    }
+
+    let encoded_id = crate::net_security::percent_encode_query_value(&agent_id);
+    let ws_path_and_query = format!("/api/v1/agents/{encoded_id}/tmux/ws?cols={cols}&rows={rows}");
+
+    let upstream = match crate::net_security::connect_hardened_peer_ws(
+        &state,
+        &peer,
+        &ws_path_and_query,
+        crate::net_security::PEER_WS_MAX_MESSAGE_BYTES,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(last_err) => {
+            tracing::warn!(agent_id = %agent_id, peer = %peer.infra_id, error = %last_err, "tmux relay to peer failed");
+            let _ = socket
+                .send(Message::Text(format!("\r\n\x1b[31m[tmux relay]\x1b[0m {last_err}\r\n").into()))
+                .await;
+            return;
+        }
     };
 
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut peer_tx, mut peer_rx) = upstream.split();
-    let upstream_to_client = tokio::spawn(async move {
-        while let Some(Ok(msg)) = peer_rx.next().await {
-            let out = match msg {
-                PeerMsg::Binary(b) => Message::Binary(b.to_vec().into()),
-                PeerMsg::Text(t) => Message::Text(t.as_str().to_string().into()),
-                PeerMsg::Ping(p) => Message::Ping(p.to_vec().into()),
-                PeerMsg::Pong(p) => Message::Pong(p.to_vec().into()),
-                PeerMsg::Close(_) => break,
-                _ => continue,
-            };
-            if client_tx.send(out).await.is_err() {
-                break;
+
+    let mut last_activity = Instant::now();
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
+    let mut ping_interval = tokio::time::interval(crate::net_security::PEER_WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
+                }
+                if last_activity.elapsed() > crate::net_security::PEER_WS_IDLE_TIMEOUT {
+                    break;
+                }
             }
-        }
-        let _ = client_tx.send(Message::Close(None)).await;
-    });
-    while let Some(Ok(msg)) = client_rx.next().await {
-        let out = match msg {
-            Message::Text(t) => PeerMsg::Text(t.to_string().into()),
-            Message::Binary(b) => PeerMsg::Binary(b.to_vec().into()),
-            Message::Ping(p) => PeerMsg::Ping(p.to_vec().into()),
-            Message::Pong(p) => PeerMsg::Pong(p.to_vec().into()),
-            Message::Close(_) => {
-                let _ = peer_tx.send(PeerMsg::Close(None)).await;
-                break;
+            _ = ping_interval.tick() => {
+                let c_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    client_tx.send(Message::Ping(b"ae-tmux".to_vec().into())),
+                )
+                .await;
+                let p_ping = tokio::time::timeout(
+                    crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                    peer_tx.send(PeerMsg::Ping(b"ae-tmux".to_vec().into())),
+                )
+                .await;
+                if !matches!(c_ping, Ok(Ok(()))) || !matches!(p_ping, Ok(Ok(()))) {
+                    break;
+                }
             }
-        };
-        if peer_tx.send(out).await.is_err() {
-            break;
+            maybe_peer = peer_rx.next() => {
+                let Some(Ok(msg)) = maybe_peer else {
+                    break;
+                };
+                last_activity = Instant::now();
+                let out = match msg {
+                    PeerMsg::Binary(b) => Message::Binary(b.to_vec().into()),
+                    PeerMsg::Text(t) => Message::Text(t.as_str().to_string().into()),
+                    PeerMsg::Ping(p) => Message::Ping(p.to_vec().into()),
+                    PeerMsg::Pong(p) => Message::Pong(p.to_vec().into()),
+                    PeerMsg::Close(_) => break,
+                    _ => continue,
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+            maybe_client = client_rx.next() => {
+                let Some(Ok(msg)) = maybe_client else {
+                    break;
+                };
+                last_activity = Instant::now();
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    let _ = tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        client_tx.send(Message::Text(
+                            "\r\n\x1b[31m[session expired or revoked]\x1b[0m\r\n".into(),
+                        )),
+                    )
+                    .await;
+                    break;
+                }
+                let out = match msg {
+                    Message::Text(t) => PeerMsg::Text(t.to_string().into()),
+                    Message::Binary(b) => PeerMsg::Binary(b.to_vec().into()),
+                    Message::Ping(p) => PeerMsg::Ping(p.to_vec().into()),
+                    Message::Pong(p) => PeerMsg::Pong(p.to_vec().into()),
+                    Message::Close(_) => {
+                        let _ = tokio::time::timeout(
+                            crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                            peer_tx.send(PeerMsg::Close(None)),
+                        )
+                        .await;
+                        break;
+                    }
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        crate::net_security::PEER_WS_WRITE_TIMEOUT,
+                        peer_tx.send(out),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
         }
     }
-    let _ = peer_tx.close().await;
-    upstream_to_client.abort();
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer_tx.send(PeerMsg::Close(None)),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), peer_tx.close()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_tx.send(Message::Close(None)),
+    )
+    .await;
 }
 
 /// Kill and immediately relaunch a running tmux session so updated launch-time flags (such as
@@ -6905,18 +6985,20 @@ pub fn inspect_agy_transcript_background_work_with_liveness(
             .map(|dt| dt.with_timezone(&chrono::Utc));
         let short_id = sh.id.rsplit('/').next().unwrap_or(&sh.id);
         let mut task_log_candidates: Vec<PathBuf> = Vec::new();
-        if let Some(sg) = sys_gen_dir {
-            task_log_candidates.push(sg.join("tasks").join(format!("{short_id}.log")));
-        }
-        if let (Some(bd), Some((task_cid, _))) = (brain_dir, sh.id.split_once('/')) {
-            if !task_cid.is_empty() {
-                let alt = bd
-                    .join(task_cid)
-                    .join(".system_generated")
-                    .join("tasks")
-                    .join(format!("{short_id}.log"));
-                if !task_log_candidates.contains(&alt) {
-                    task_log_candidates.push(alt);
+        if crate::net_security::validate_conversation_id(short_id).is_ok() {
+            if let Some(sg) = sys_gen_dir {
+                task_log_candidates.push(sg.join("tasks").join(format!("{short_id}.log")));
+            }
+            if let (Some(bd), Some((task_cid, _))) = (brain_dir, sh.id.split_once('/')) {
+                if crate::net_security::validate_conversation_id(task_cid).is_ok() {
+                    let alt = bd
+                        .join(task_cid)
+                        .join(".system_generated")
+                        .join("tasks")
+                        .join(format!("{short_id}.log"));
+                    if !task_log_candidates.contains(&alt) {
+                        task_log_candidates.push(alt);
+                    }
                 }
             }
         }
@@ -7151,6 +7233,8 @@ pub async fn collect_agent_background_activity(
 
     // Resolve conversation ID from persisted spec, falling back to the live ACP handle so
     // turn-1 subagents/tasks are detected even before `conversation_id` syncs to SQLite.
+    // Security (RUN-R7-L1): Validate `conversation_id` as a strict single path segment before
+    // joining it into Claude subagent or AGY brain paths.
     let effective_cid = match spec
         .conversation_id
         .as_deref()
@@ -7160,7 +7244,8 @@ pub async fn collect_agent_background_activity(
     {
         Some(cid) => Some(cid),
         None => state.acp.session_id(agent_id).await,
-    };
+    }
+    .filter(|cid| crate::net_security::validate_conversation_id(cid).is_ok());
 
     // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl` on the blocking
     //    pool (with per-file `(len, mtime)` caching inside `inspect_claude_subagent_jsonl`) so
@@ -7493,14 +7578,12 @@ pub async fn api_tmux_ensure(
         )
         .await
         .map_err(peer_ensure_error)?;
-        let peer_token =
-            crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("peer_base_url".into(), Value::String(peer.base_url.clone()));
+            // Security (TRM-R8-H1): Never expose raw peer credentials (`peer_auth_token`) or
+            // internal peer URLs (`peer_base_url`) in API JSON; clients relay through this daemon.
+            obj.remove("peer_auth_token");
+            obj.remove("peer_base_url");
             obj.insert("peer_infra_id".into(), Value::String(peer.infra_id.clone()));
-            if let Some(tok) = peer_token {
-                obj.insert("peer_auth_token".into(), Value::String(tok));
-            }
         }
         return Ok(Json(val));
     }
@@ -7665,17 +7748,71 @@ pub async fn api_tmux_ws(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<TmuxWsQuery>,
+    oidc: Option<Extension<crate::auth::VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<crate::auth::VerifiedOperatorAuth>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_tmux_ws(socket, state, id, q.cols, q.rows))
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required for tmux WebSocket"
+            })),
+        )
+            .into_response();
+    }
+    let auth_identity = oidc.map(|e| e.0);
+    let pairing_hash = if auth_identity.is_none()
+        && state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+    {
+        crate::auth::current_pairing_token_hash(&state)
+    } else {
+        None
+    };
+    ws.max_message_size(crate::net_security::PEER_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(crate::net_security::PEER_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_tmux_ws(socket, state, id, q.cols, q.rows, auth_identity, pairing_hash)
+        })
+        .into_response()
 }
 
-async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String, cols: u16, rows: u16) {
+async fn handle_tmux_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    agent_id: String,
+    cols: u16,
+    rows: u16,
+    auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
+) {
+    if !crate::auth::is_ws_identity_active(
+        &state,
+        auth_identity.as_ref(),
+        pairing_hash.as_deref(),
+    ) {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+
     // A session that lives on another machine: relay its terminal through this daemon. Clients
     // (the desktop web view in particular) then only ever open a WebSocket to the daemon they are
     // connected to, which works even where the OS blocks the web view from reaching LAN/Tailscale
     // addresses directly or from sending plaintext `ws://` off-host.
     if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &agent_id).await {
-        relay_remote_tmux_ws(socket, state, peer, agent_id, cols, rows).await;
+        relay_remote_tmux_ws(
+            socket,
+            state,
+            peer,
+            agent_id,
+            cols,
+            rows,
+            auth_identity,
+            pairing_hash,
+        )
+        .await;
         return;
     }
     let ensured = match ensure_tmux_session_detailed(&state, &agent_id).await {
@@ -7707,7 +7844,15 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     let mut cur_rows = rows.clamp(10, 200);
     if is_session_in_pty(&session_name, ensured.execution_target).await {
         crate::pty_backend::PtyPool::global()
-            .bridge_websocket(socket, &session_name, cur_cols, cur_rows)
+            .bridge_websocket(
+                socket,
+                &session_name,
+                cur_cols,
+                cur_rows,
+                state,
+                auth_identity,
+                pairing_hash,
+            )
             .await;
         return;
     }
@@ -7849,16 +7994,40 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     // Incoming WebSocket keystrokes & resize events -> PTY master.
     // Also exit cleanly if `send_task` finishes (e.g. `tmux attach-session` exited) so the UI
-    // receives WebSocket close and can auto-recover instead of hanging on `[exited]`.
+    // receives WebSocket close and can auto-recover instead of hanging on `[exited]`, AND
+    // periodically re-verify auth expiry/revocation (TRM-R8-H2).
+    let mut auth_check_interval =
+        tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
     loop {
         tokio::select! {
             _ = &mut send_task => {
                 break;
             }
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    break;
+                }
+            }
             maybe_msg = ws_rx.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
                 };
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    )
+                {
+                    break;
+                }
                 match msg {
                     Message::Text(txt) => {
                         let s = txt.as_str();
@@ -9663,5 +9832,127 @@ Do you want to proceed?
             classify_pre_paste_input_box(busy_with_bordered_draft, "Prompt 2", true),
             PrePasteInputState::StaleOtherDraft
         );
+    }
+
+    #[tokio::test]
+    async fn api_tmux_ensure_strips_peer_auth_token_and_peer_base_url() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let peer_router = Router::new().route(
+            "/api/v1/agents/{id}/tmux/ensure",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "tmux_session": "ae-remote-1",
+                    "peer_auth_token": "leaked-downstream-secret",
+                    "peer_base_url": "https://secret-peer.internal:8420",
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_router).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-tmux-ensure-strip-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let agent_id = format!("agt-tmux-strip-{}", crate::short_id::random_hex(8));
+        let peer = crate::peer_federation::PeerDaemon {
+            infra_id: "peer-strip-test".into(),
+            infra_name: "Peer Strip Test".into(),
+            base_url: format!("http://{peer_addr}"),
+            hosts: vec![],
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+        };
+        crate::peer_federation::record_remote_session_route(&agent_id, &peer);
+
+        let body = crate::tmux::api_tmux_ensure(State(state.clone()), AxumPath(agent_id.clone()))
+            .await
+            .expect("peer tmux ensure must succeed")
+            .0;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["peer_infra_id"], "peer-strip-test");
+        assert!(
+            body.get("peer_auth_token").is_none(),
+            "api_tmux_ensure must NEVER expose peer_auth_token"
+        );
+        assert!(
+            body.get("peer_base_url").is_none(),
+            "api_tmux_ensure must NEVER expose peer_base_url"
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tmux_ws_closes_immediately_on_expired_identity_and_unauthenticated_reject() {
+        use axum::routing::get;
+        use axum::Router;
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-tmux-ws-auth-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let expired_id = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-expired".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() - 5),
+            device_session_id: None,
+        };
+        let app = Router::new()
+            .route("/api/v1/agents/{id}/tmux/ws", get(crate::tmux::api_tmux_ws))
+            .layer(axum::Extension(expired_id))
+            .layer(axum::Extension(crate::auth::VerifiedOperatorAuth {
+                method: "oidc",
+            }))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/api/v1/agents/agt-any/tmux/ws?cols=80&rows=24");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("tmux WS must close promptly on expired identity");
+        assert!(
+            matches!(first, None | Some(Ok(PeerMsg::Close(_))) | Some(Err(_))),
+            "expected immediate Close frame on expired identity, got: {first:?}"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -526,7 +526,19 @@ impl PtyPool {
         session_name: &str,
         initial_cols: u16,
         initial_rows: u16,
+        state: crate::state::AppState,
+        auth_identity: Option<crate::auth::VerifiedOidcIdentity>,
+        pairing_hash: Option<String>,
     ) {
+        if !crate::auth::is_ws_identity_active(
+            &state,
+            auth_identity.as_ref(),
+            pairing_hash.as_deref(),
+        ) {
+            let (mut tx, _) = ws.split();
+            let _ = tx.send(Message::Close(None)).await;
+            return;
+        }
         let bare = bare_session_name(session_name);
         let client = match self.connect_fresh().await {
             Ok(c) => c,
@@ -569,8 +581,23 @@ impl PtyPool {
         let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
         ping_interval.tick().await;
 
+        let mut auth_check_interval =
+            tokio::time::interval(crate::net_security::PEER_WS_AUTH_CHECK_INTERVAL);
+        auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        auth_check_interval.tick().await;
+
         loop {
             tokio::select! {
+                _ = auth_check_interval.tick() => {
+                    if !crate::auth::is_ws_identity_active(
+                        &state,
+                        auth_identity.as_ref(),
+                        pairing_hash.as_deref(),
+                    ) {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
                 _ = ping_interval.tick() => {
                     if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
@@ -602,6 +629,16 @@ impl PtyPool {
                     }
                 }
                 msg = ws_rx.next() => {
+                    if matches!(msg, Some(Ok(Message::Binary(_) | Message::Text(_))))
+                        && !crate::auth::is_ws_identity_active(
+                            &state,
+                            auth_identity.as_ref(),
+                            pairing_hash.as_deref(),
+                        )
+                    {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
                     match msg {
                         Some(Ok(Message::Binary(data))) => {
                             if pty_wr.send_bytes(&data).await.is_err() {
