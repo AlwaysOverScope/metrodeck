@@ -1011,3 +1011,103 @@ textarea {
     animation: none;
   }
 }
+
+/* ============================================================================
+ * Markdown Code Block Hover Copy Button
+ * ============================================================================ */
+
+.md-code-wrap {
+  position: relative;
+}
+
+.md-code-wrap:has(> .md-code-lang) > .md-code-lang {
+  padding-right: 76px;
+}
+
+.md-code-copy-btn {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-default);
+  background: color-mix(in srgb, var(--ae-bg-elevated) 88%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--ae-text-secondary);
+  font-family: var(--ae-font-sans);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  user-select: none;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-1px);
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.md-code-wrap:has(> .md-code-lang) > .md-code-copy-btn {
+  top: 3px;
+  right: 6px;
+  height: 22px;
+}
+
+.md-code-wrap:hover > .md-code-copy-btn,
+.md-code-wrap:focus-within > .md-code-copy-btn,
+.md-code-copy-btn.md-code-copy-btn--copied {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.md-code-copy-btn:hover {
+  background: var(--ae-bg-surface-hover);
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+}
+
+.md-code-copy-btn:active {
+  transform: scale(0.97);
+}
+
+.md-code-copy-btn.md-code-copy-btn--copied {
+  background: var(--ae-emerald-bg);
+  border-color: var(--ae-emerald-border);
+  color: var(--ae-emerald-fg);
+}
+
+.md-code-copy-btn__icon {
+  flex-shrink: 0;
+}
+
+.md-code-copy-btn__icon--check {
+  display: none;
+}
+
+.md-code-copy-btn--copied .md-code-copy-btn__icon--copy {
+  display: none;
+}
+
+.md-code-copy-btn--copied .md-code-copy-btn__icon--check {
+  display: block;
+}
+
+@media (hover: none) {
+  .md-code-copy-btn {
+    opacity: 0.78;
+    pointer-events: auto;
+    transform: none;
+  }
+}

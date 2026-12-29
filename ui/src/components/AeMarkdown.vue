@@ -55,6 +55,10 @@ import {
   getFileOpenEditorMeta,
   resolveRemoteSshTargetForServer,
 } from '@/utils/editorLinks';
+import {
+  CODE_BLOCK_COPY_BTN_HTML,
+  handleCodeBlockCopyClick,
+} from '@/utils/codeBlockCopy';
 import { splitAutolinkUrl } from '@/utils/markdownLink';
 import { splitMarkdownWithMermaidSegments } from '@/utils/mermaidRenderer';
 
@@ -185,6 +189,13 @@ function handleMarkdownMouseOver(ev: MouseEvent) {
 }
 
 function handleMarkdownClick(ev: MouseEvent) {
+  if (
+    handleCodeBlockCopyClick(ev, () => {
+      if (isAndroid) triggerHaptic('tick');
+    })
+  ) {
+    return;
+  }
   const target = ev.target as HTMLElement | null;
   const fitBtn = target?.closest?.('button.md-table-fit-btn') as HTMLButtonElement | null;
   if (fitBtn) {
@@ -567,7 +578,7 @@ function renderMarkdownSource(src: string): string {
           ? `<div class="md-code-lang">${escapeHtml(codeLang)}</div>`
           : '';
         html.push(
-          `<div class="md-code-wrap">${langBadge}<pre class="md-pre"><code>${escapeHtml(
+          `<div class="md-code-wrap">${langBadge}${CODE_BLOCK_COPY_BTN_HTML}<pre class="md-pre"><code>${escapeHtml(
             codeBuf.join('\n')
           )}</code></pre></div>`
         );
@@ -616,7 +627,7 @@ function renderMarkdownSource(src: string): string {
         flushPara();
         closeLists();
         html.push(
-          `<div class="md-code-wrap md-ascii-wrap"><pre class="md-pre md-pre--ascii"><code>${escapeHtml(
+          `<div class="md-code-wrap md-ascii-wrap">${CODE_BLOCK_COPY_BTN_HTML}<pre class="md-pre md-pre--ascii"><code>${escapeHtml(
             asciiLines.join('\n')
           )}</code></pre></div>`
         );
@@ -772,7 +783,9 @@ function renderMarkdownSource(src: string): string {
   }
 
   if (inCode && codeBuf.length > 0) {
-    html.push(`<div class="md-code-wrap"><pre class="md-pre"><code>${escapeHtml(codeBuf.join('\n'))}</code></pre></div>`);
+    html.push(
+      `<div class="md-code-wrap">${CODE_BLOCK_COPY_BTN_HTML}<pre class="md-pre"><code>${escapeHtml(codeBuf.join('\n'))}</code></pre></div>`
+    );
   }
   flushPara();
   closeLists();
@@ -1082,6 +1095,7 @@ watch(segments, () => {
 }
 
 .ae-md :deep(.md-code-wrap) {
+  position: relative;
   margin: 18px 0;
   max-width: 100%;
   min-width: 0;
