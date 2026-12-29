@@ -172,7 +172,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "isolation": {
                         "type": "string",
                         "enum": ["auto", "vm", "container", "sandbox_dir", "direct_ssh"],
-                        "description": "Isolation strategy (default 'auto')."
+                        "description": "Isolation strategy (default 'auto'). Pass 'container' to guarantee container-only isolation (never falls back to sandbox_dir, and fails fast if Docker isn't running)."
                     },
                     "sync_workspace": {
                         "type": "string",
@@ -202,7 +202,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "container_image": {
                         "type": "string",
-                        "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim')."
+                        "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim'). The host container daemon pulls the image automatically before starting the isolated container, even when container network egress is disabled (--network=none)."
                     },
                     "timeout_secs": {
                         "type": "integer",

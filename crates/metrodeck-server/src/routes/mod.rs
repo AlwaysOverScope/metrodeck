@@ -204,8 +204,14 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{id}/orchestrator/spawn-worker",
             post(api::project_orchestrator_spawn_worker),
         )
-        // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
-        .route("/mcp", post(crate::mcp::api_mcp_http_with_headers))
+        // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge).
+        // Match the 80 MiB compute exec body limit so workspace archives up to 50 MiB (base64 ~67 MiB)
+        // never fail at Axum's 2 MiB default body cap.
+        .route(
+            "/mcp",
+            post(crate::mcp::api_mcp_http_with_headers)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/mcp/tokens/revoke",
             post(crate::mcp::api_revoke_mcp_tokens),
