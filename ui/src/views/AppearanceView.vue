@@ -589,7 +589,7 @@ function resetToDefault() {
         <div class="font-group__head">
           <span class="font-group__title">Code &amp; Terminal Font</span>
           <span class="font-group__hint">
-            Used for inline code, code blocks, Tmux/VM terminals, and Terminal Mono UI mode
+            Used for inline code, code blocks, interactive/VM terminals, and Terminal Mono UI mode
           </span>
         </div>
         <div class="font-grid" role="radiogroup" aria-label="Code and terminal monospace font">

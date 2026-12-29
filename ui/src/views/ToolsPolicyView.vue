@@ -1664,7 +1664,7 @@ const simulatedDecision = computed(() => {
                 </button>
               </div>
               <p class="ext-desc">
-                Push-to-talk and toggle microphone input in Chat and Tmux, plus speech-to-text transcription. Disable to hide mic controls and voice hotkeys.
+                Push-to-talk and toggle microphone input in Chat and Terminal, plus speech-to-text transcription. Disable to hide mic controls and voice hotkeys.
               </p>
               <div class="ext-pills">
                 <span class="ae-pill mono">{{ settings.voiceMode === 'hold' ? 'Hold' : 'Toggle' }} · {{ settings.voiceHotkey }}</span>
