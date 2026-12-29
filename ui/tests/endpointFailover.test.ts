@@ -126,3 +126,18 @@ test('selectMatchingSavedProfiles only fails over within the same saved machine 
   // Empty/localhost initial bootstrap keeps all profiles
   assert.equal(selectMatchingSavedProfiles(profiles, 'http://127.0.0.1:8420').length, 2);
 });
+
+test('WEB-R8-M3: infraMatchesServerUrl and selectMatchingSavedProfiles reject different ports on the same hostname', () => {
+  assert.equal(infraMatchesServerUrl(homelab, 'http://192.168.77.95:9999'), false);
+  assert.equal(infraMatchesServerUrl(homelab, 'http://100.86.10.5:9000'), false);
+  assert.equal(infraMatchesServerUrl(macbook, 'http://192.168.77.189:8421'), false);
+
+  const profiles = [
+    {
+      url: 'http://192.168.77.95:8420',
+      endpoints: [{ url: 'http://100.86.10.5:8420' }],
+    },
+  ];
+  assert.equal(selectMatchingSavedProfiles(profiles, 'http://192.168.77.95:9999').length, 0);
+  assert.equal(selectMatchingSavedProfiles(profiles, 'http://192.168.77.95:8420').length, 1);
+});

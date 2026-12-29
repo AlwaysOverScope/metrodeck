@@ -39,6 +39,8 @@ export interface CollabClientOptions {
   getServerUrl: () => string;
   getCustomRelayUrl: () => string;
   getResolvedAutoUrl?: () => string | null;
+  /** Returns `true` when `auto` mode elected a `daemon_relay` so all relay security guards apply. */
+  isResolvedAutoRelay?: () => boolean;
   getAuthToken: () => string;
   mintWsTicket?: (targetBaseUrl?: string, bearerToken?: string) => Promise<CollabWsTicketResult>;
   onAuthError?: (reason: string) => void;
@@ -123,21 +125,29 @@ function isValidActor(val: unknown): val is CollabActor {
   );
 }
 
-function isValidTextOp(val: unknown): val is CollabTextOp {
+const MAX_COLLAB_TEXT_OP_INSERT_LEN = 65_536;
+const MAX_COLLAB_OPS_PER_FRAME = 256;
+
+export function isValidTextOp(val: unknown): val is CollabTextOp {
   if (!isPlainRecord(val)) return false;
   return (
     typeof val.base_version === 'number' &&
-    Number.isFinite(val.base_version) &&
+    Number.isInteger(val.base_version) &&
+    val.base_version >= 0 &&
     typeof val.index === 'number' &&
-    Number.isFinite(val.index) &&
+    Number.isInteger(val.index) &&
+    val.index >= 0 &&
     typeof val.delete_count === 'number' &&
-    Number.isFinite(val.delete_count) &&
-    typeof val.insert === 'string'
+    Number.isInteger(val.delete_count) &&
+    val.delete_count >= 0 &&
+    typeof val.insert === 'string' &&
+    val.insert.length <= MAX_COLLAB_TEXT_OP_INSERT_LEN
   );
 }
 
-function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
+export function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
   if (!isPlainRecord(val)) return false;
+  const roomIdOk = val.room_id === undefined || isSafeKey(val.room_id);
   const csOk =
     val.cursor_start === undefined ||
     val.cursor_start === null ||
@@ -164,6 +174,7 @@ function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
     val.active_tool === null ||
     typeof val.active_tool === 'string';
   return (
+    roomIdOk &&
     isValidActor(val.actor) &&
     typeof val.activity === 'string' &&
     csOk &&
@@ -175,15 +186,17 @@ function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
   );
 }
 
-function isValidDraftState(val: unknown): val is CollabDraftState {
+export function isValidDraftState(val: unknown): val is CollabDraftState {
   if (!isPlainRecord(val)) return false;
   const opsOk =
     val.ops === undefined ||
-    (Array.isArray(val.ops) && val.ops.every(isValidTextOp));
+    (Array.isArray(val.ops) &&
+      val.ops.length <= MAX_COLLAB_OPS_PER_FRAME &&
+      val.ops.every(isValidTextOp));
   return (
     isSafeKey(val.room_id) &&
     typeof val.project_id === 'string' &&
-    typeof val.session_key === 'string' &&
+    isSafeKey(val.session_key) &&
     typeof val.text === 'string' &&
     typeof val.version === 'number' &&
     Number.isFinite(val.version) &&
@@ -193,15 +206,17 @@ function isValidDraftState(val: unknown): val is CollabDraftState {
   );
 }
 
-function isValidDraftAck(val: unknown): val is CollabDraftAck {
+export function isValidDraftAck(val: unknown): val is CollabDraftAck {
   if (!isPlainRecord(val)) return false;
   const opsOk =
     val.ops === undefined ||
-    (Array.isArray(val.ops) && val.ops.every(isValidTextOp));
+    (Array.isArray(val.ops) &&
+      val.ops.length <= MAX_COLLAB_OPS_PER_FRAME &&
+      val.ops.every(isValidTextOp));
   return (
     isSafeKey(val.room_id) &&
     typeof val.project_id === 'string' &&
-    typeof val.session_key === 'string' &&
+    isSafeKey(val.session_key) &&
     typeof val.version === 'number' &&
     Number.isFinite(val.version) &&
     typeof val.text === 'string' &&
@@ -322,22 +337,26 @@ export class RealtimeCollabClient {
     const serverUrl = this.opts.getServerUrl();
     const customRelayUrl = this.opts.getCustomRelayUrl();
     const resolvedAutoUrl = this.opts.getResolvedAutoUrl?.() ?? null;
+    const isRelayTarget =
+      mode === 'relay' || (mode === 'auto' && Boolean(this.opts.isResolvedAutoRelay?.()));
     const effectiveBase =
       mode === 'relay'
         ? customRelayUrl
         : mode === 'auto' && resolvedAutoUrl?.trim()
           ? resolvedAutoUrl.trim()
           : serverUrl;
-    const authToken =
-      mode === 'auto' && this.opts.getResolvedAutoAuthToken
+    const authToken = isRelayTarget
+      ? ''
+      : mode === 'auto' && this.opts.getResolvedAutoAuthToken
         ? this.opts.getResolvedAutoAuthToken()
         : this.opts.getAuthToken();
     const isTargetingLocalServer =
-      mode === 'daemon' ||
-      (mode === 'auto' &&
-        (!resolvedAutoUrl?.trim() ||
-          resolvedAutoUrl.trim().replace(/\/+$/, '').toLowerCase() ===
-            serverUrl.trim().replace(/\/+$/, '').toLowerCase()));
+      !isRelayTarget &&
+      (mode === 'daemon' ||
+        (mode === 'auto' &&
+          (!resolvedAutoUrl?.trim() ||
+            resolvedAutoUrl.trim().replace(/\/+$/, '').toLowerCase() ===
+              serverUrl.trim().replace(/\/+$/, '').toLowerCase())));
     // Validate base endpoint without credentials first to obtain a stable target identity
     const canonicalBaseUrl = buildCollabWsUrl({
       mode,
@@ -345,6 +364,7 @@ export class RealtimeCollabClient {
       customRelayUrl,
       resolvedAutoUrl,
       attachToken: false,
+      isRelayTarget,
     });
 
     if (!canonicalBaseUrl) {
@@ -358,7 +378,7 @@ export class RealtimeCollabClient {
       return;
     }
 
-    const targetKey = `${mode}|${canonicalBaseUrl}`;
+    const targetKey = `${mode}|${isRelayTarget ? 'relay' : 'direct'}|${canonicalBaseUrl}`;
     this.activeTargetUrl = canonicalBaseUrl;
 
     if (resetBackoff) {
@@ -384,7 +404,7 @@ export class RealtimeCollabClient {
     this.setState('connecting');
 
     if (
-      mode !== 'relay' &&
+      !isRelayTarget &&
       (authToken.trim() || !isTargetingLocalServer) &&
       isSafeBearerEndpoint(effectiveBase) &&
       this.opts.mintWsTicket
@@ -403,6 +423,7 @@ export class RealtimeCollabClient {
               resolvedAutoUrl: ticketRes.hubUrl || resolvedAutoUrl,
               wsTicket: ticketRes.ticket.trim(),
               attachToken: false,
+              isRelayTarget: false,
             });
             if (ticketUrl) {
               this.openSocket(ticketUrl, targetKey, seq);
@@ -419,6 +440,7 @@ export class RealtimeCollabClient {
               resolvedAutoUrl,
               authToken,
               attachToken: isSafeBearerEndpoint(effectiveBase),
+              isRelayTarget: false,
             });
             if (legacyUrl) {
               this.openSocket(legacyUrl, targetKey, seq);
@@ -449,18 +471,19 @@ export class RealtimeCollabClient {
       return;
     }
 
-    // Relay mode, remote auto-elected peer, or unauthenticated local loopback daemon
+    // Relay mode (including auto daemon_relay), remote auto-elected peer, or unauthenticated local loopback daemon
     const directUrl = buildCollabWsUrl({
       mode,
       serverUrl,
       customRelayUrl,
       resolvedAutoUrl,
+      isRelayTarget,
       authToken:
-        mode !== 'relay' && (!isTargetingLocalServer || !this.opts.mintWsTicket)
+        !isRelayTarget && (!isTargetingLocalServer || !this.opts.mintWsTicket)
           ? authToken
           : undefined,
       attachToken:
-        mode !== 'relay' &&
+        !isRelayTarget &&
         (!isTargetingLocalServer || !this.opts.mintWsTicket) &&
         isSafeBearerEndpoint(effectiveBase),
     });
@@ -805,7 +828,7 @@ export class RealtimeCollabClient {
         if (
           isSafeKey(frame.room_id) &&
           typeof frame.project_id === 'string' &&
-          typeof frame.session_key === 'string' &&
+          isSafeKey(frame.session_key) &&
           typeof frame.version === 'number' &&
           Number.isFinite(frame.version) &&
           isValidActor(frame.cleared_by)

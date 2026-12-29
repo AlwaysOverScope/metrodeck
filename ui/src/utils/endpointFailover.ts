@@ -61,6 +61,20 @@ export function extractServerHostLower(raw?: string | null): string {
   }
 }
 
+function extractServerHostPortLower(raw?: string | null): string {
+  const clean = normalizeUrl(raw);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean.includes('://') ? clean : `http://${clean}`);
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host) return '';
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    return `${host}:${port}`;
+  } catch {
+    return '';
+  }
+}
+
 function collectAllUrlsForInfra(infra: FailoverInfraLike): string[] {
   const out: string[] = [];
   const push = (u?: string | null) => {
@@ -81,19 +95,25 @@ function collectAllUrlsForInfra(infra: FailoverInfraLike): string[] {
   return out;
 }
 
-function urlMatchesTarget(candidateUrl: string, targetNorm: string, targetHost: string): boolean {
+function urlMatchesTarget(
+  candidateUrl: string,
+  targetNorm: string,
+  targetHostPort: string
+): boolean {
   if (!candidateUrl) return false;
   if (candidateUrl === targetNorm) return true;
-  if (targetHost && !isLoopbackServerUrl(candidateUrl)) {
-    const candHost = extractServerHostLower(candidateUrl);
-    if (candHost && candHost === targetHost) return true;
+  // Require both hostname AND port to match so two unrelated services on different ports
+  // of the same host never cross-match or share device session tokens.
+  if (targetHostPort && !isLoopbackServerUrl(candidateUrl)) {
+    const candHostPort = extractServerHostPortLower(candidateUrl);
+    if (candHostPort && candHostPort === targetHostPort) return true;
   }
   return false;
 }
 
 /**
- * Returns true when `serverUrl` refers to the same machine as `infra` (matching any
- * daemon endpoint, infra endpoint, or non-loopback hostname on `infra`).
+ * Returns true when `serverUrl` refers to the same machine & service port as `infra`
+ * (matching any daemon endpoint, infra endpoint, or non-loopback host:port on `infra`).
  */
 export function infraMatchesServerUrl(
   infra: FailoverInfraLike,
@@ -101,8 +121,10 @@ export function infraMatchesServerUrl(
 ): boolean {
   const targetNorm = normalizeUrl(serverUrl);
   if (!targetNorm || isLoopbackServerUrl(targetNorm)) return false;
-  const targetHost = extractServerHostLower(targetNorm);
-  return collectAllUrlsForInfra(infra).some((u) => urlMatchesTarget(u, targetNorm, targetHost));
+  const targetHostPort = extractServerHostPortLower(targetNorm);
+  return collectAllUrlsForInfra(infra).some((u) =>
+    urlMatchesTarget(u, targetNorm, targetHostPort)
+  );
 }
 
 export function infraAttachPriority(infra: Pick<FailoverInfraLike, 'mode'>): number {
@@ -143,10 +165,10 @@ export function selectMatchingSavedProfiles<T extends FailoverSavedProfileLike>(
   if (!curNorm || isLoopbackServerUrl(curNorm)) {
     return [...profiles];
   }
-  const curHost = extractServerHostLower(curNorm);
+  const curHostPort = extractServerHostPortLower(curNorm);
   return profiles.filter((p) => {
     const urls = [normalizeUrl(p.url), ...(p.endpoints ?? []).map((e) => normalizeUrl(e.url))];
-    return urls.some((u) => urlMatchesTarget(u, curNorm, curHost));
+    return urls.some((u) => urlMatchesTarget(u, curNorm, curHostPort));
   });
 }
 

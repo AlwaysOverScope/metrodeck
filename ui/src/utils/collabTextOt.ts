@@ -105,13 +105,20 @@ export function applyTextOps(text: string, ops: ReadonlyArray<CollabTextOp>): st
   return cur;
 }
 
+export const MAX_OT_TRANSFORMED_OPS = 1024;
+const MAX_OT_TRANSFORM_STEPS = 32_768;
+const MAX_REMOTE_OPS_FOR_OT = 256;
+
 function opToElems(op: CollabTextOp): ElemOp[] {
   const out: ElemOp[] = [];
-  if (op.delete_count > 0) {
-    out.push({ kind: 'delete', index: op.index, len: op.delete_count });
+  const idx = Number.isFinite(op.index) ? Math.max(0, Math.floor(op.index)) : 0;
+  const del = Number.isFinite(op.delete_count) ? Math.max(0, Math.floor(op.delete_count)) : 0;
+  const ins = typeof op.insert === 'string' ? op.insert : '';
+  if (del > 0) {
+    out.push({ kind: 'delete', index: idx, len: del });
   }
-  if (op.insert.length > 0) {
-    out.push({ kind: 'insert', index: op.index, text: op.insert });
+  if (ins.length > 0) {
+    out.push({ kind: 'insert', index: idx, text: ins });
   }
   return out;
 }
@@ -232,32 +239,62 @@ function transformElemPair(
   };
 }
 
+interface TransformBudget {
+  steps: number;
+  overflow: boolean;
+}
+
 function transformElemLists(
   asList: ReadonlyArray<ElemOp>,
   bsList: ReadonlyArray<ElemOp>,
-  aWinsTie: boolean
+  aWinsTie: boolean,
+  budget: TransformBudget = { steps: 0, overflow: false },
+  depth = 0
 ): { aPrime: ElemOp[]; bPrime: ElemOp[] } {
+  if (budget.overflow || depth > 64) {
+    budget.overflow = true;
+    return { aPrime: [], bPrime: [] };
+  }
+  if (asList.length > MAX_OT_TRANSFORMED_OPS || bsList.length > MAX_OT_TRANSFORMED_OPS) {
+    budget.overflow = true;
+    return { aPrime: [], bPrime: [] };
+  }
   if (asList.length === 0) return { aPrime: [], bPrime: [...bsList] };
   if (bsList.length === 0) return { aPrime: [...asList], bPrime: [] };
   if (asList.length === 1 && bsList.length === 1) {
+    budget.steps += 1;
+    if (budget.steps > MAX_OT_TRANSFORM_STEPS) {
+      budget.overflow = true;
+      return { aPrime: [], bPrime: [] };
+    }
     return transformElemPair(asList[0], bsList[0], aWinsTie);
   }
   if (bsList.length > 1) {
     let curAs: ElemOp[] = [...asList];
     const outBs: ElemOp[] = [];
     for (const b of bsList) {
-      const res = transformElemLists(curAs, [b], aWinsTie);
+      const res = transformElemLists(curAs, [b], aWinsTie, budget, depth + 1);
+      if (budget.overflow) return { aPrime: [], bPrime: [] };
       curAs = res.aPrime;
       outBs.push(...res.bPrime);
+      if (curAs.length > MAX_OT_TRANSFORMED_OPS || outBs.length > MAX_OT_TRANSFORMED_OPS) {
+        budget.overflow = true;
+        return { aPrime: [], bPrime: [] };
+      }
     }
     return { aPrime: curAs, bPrime: outBs };
   }
   let curBs: ElemOp[] = [...bsList];
   const outAs: ElemOp[] = [];
   for (const a of asList) {
-    const res = transformElemLists([a], curBs, aWinsTie);
+    const res = transformElemLists([a], curBs, aWinsTie, budget, depth + 1);
+    if (budget.overflow) return { aPrime: [], bPrime: [] };
     outAs.push(...res.aPrime);
     curBs = res.bPrime;
+    if (outAs.length > MAX_OT_TRANSFORMED_OPS || curBs.length > MAX_OT_TRANSFORMED_OPS) {
+      budget.overflow = true;
+      return { aPrime: [], bPrime: [] };
+    }
   }
   return { aPrime: outAs, bPrime: curBs };
 }
@@ -265,6 +302,10 @@ function transformElemLists(
 /**
  * Transforms two concurrent op lists `asOps` and `bsOps` authored against the same base state,
  * satisfying TP1: `applyTextOps(applyTextOps(s, asOps), bPrime) === applyTextOps(applyTextOps(s, bsOps), aPrime)`.
+ *
+ * Enforces strict op-count and step budgets (`MAX_OT_TRANSFORMED_OPS = 1024`) to prevent
+ * adversarial $O(K^2)$ renderer freeze DoS; sets `overflow: true` when budgets are exceeded so
+ * callers can fall back cleanly to snapshot convergence.
  */
 export function transformOpLists(
   asOps: ReadonlyArray<CollabTextOp>,
@@ -272,11 +313,21 @@ export function transformOpLists(
   aWinsTie: boolean,
   nextBaseVersion = 0,
   aClientOpId?: number | null
-): { aPrime: CollabTextOp[]; bPrime: CollabTextOp[] } {
-  const { aPrime, bPrime } = transformElemLists(opsToElems(asOps), opsToElems(bsOps), aWinsTie);
+): { aPrime: CollabTextOp[]; bPrime: CollabTextOp[]; overflow?: boolean } {
+  const budget: TransformBudget = { steps: 0, overflow: false };
+  const { aPrime, bPrime } = transformElemLists(
+    opsToElems(asOps),
+    opsToElems(bsOps),
+    aWinsTie,
+    budget
+  );
+  if (budget.overflow) {
+    return { aPrime: [], bPrime: [], overflow: true };
+  }
   return {
     aPrime: elemsToOps(aPrime, nextBaseVersion, aClientOpId),
     bPrime: elemsToOps(bPrime, nextBaseVersion),
+    overflow: false,
   };
 }
 
@@ -291,17 +342,20 @@ export function transformCursorPos(
   biasAfterInsertAtPos = false
 ): number {
   let p = Math.max(0, Math.floor(pos));
-  if (op.delete_count > 0) {
-    const delStart = op.index;
-    const delEnd = op.index + op.delete_count;
+  const opIndex = Number.isFinite(op.index) ? Math.max(0, Math.floor(op.index)) : 0;
+  const opDel = Number.isFinite(op.delete_count) ? Math.max(0, Math.floor(op.delete_count)) : 0;
+  const opInsLen = typeof op.insert === 'string' ? op.insert.length : 0;
+  if (opDel > 0) {
+    const delStart = opIndex;
+    const delEnd = opIndex + opDel;
     if (p >= delEnd) {
-      p -= op.delete_count;
+      p -= opDel;
     } else if (p > delStart) {
       p = delStart;
     }
   }
-  if (op.insert.length > 0 && (op.index < p || (biasAfterInsertAtPos && op.index === p))) {
-    p += op.insert.length;
+  if (opInsLen > 0 && (opIndex < p || (biasAfterInsertAtPos && opIndex === p))) {
+    p += opInsLen;
   }
   return Math.max(0, p);
 }
@@ -625,7 +679,7 @@ export class CollabDraftOtSession {
     }
 
     const remoteOps: CollabTextOp[] =
-      incoming.ops && incoming.ops.length > 0
+      incoming.ops && incoming.ops.length > 0 && incoming.ops.length <= MAX_REMOTE_OPS_FOR_OT
         ? incoming.ops
         : (() => {
             const diff = computeTextOp(this.syncedText, incoming.text, this.serverVersion);
@@ -642,65 +696,96 @@ export class CollabDraftOtSession {
       typeof incoming.cursor_end === 'number'
         ? incoming.cursor_end
         : remoteCs;
+    let otOverflow = false;
 
     if (this.inFlight) {
       const clientOpId = this.inFlight.client_op_id;
-      const { aPrime, bPrime } = transformOpLists(
+      const { aPrime, bPrime, overflow } = transformOpLists(
         [this.inFlight],
         curRemote,
         aWinsTie,
         this.serverVersion,
         clientOpId
       );
-      if (remoteCs !== null) {
-        const transformed = transformCursorRange(
-          remoteCs,
-          remoteCe ?? remoteCs,
-          aPrime,
-          Number.MAX_SAFE_INTEGER,
-          false
-        );
-        remoteCs = transformed.start;
-        remoteCe = transformed.end;
-      }
-      if (aPrime.length === 1) {
-        this.inFlight = aPrime[0];
-      } else if (aPrime.length === 0) {
-        // Keep tracking the client_op_id as a no-op until the server ack arrives
-        this.inFlight = {
-          base_version: this.serverVersion,
-          index: 0,
-          delete_count: 0,
-          insert: '',
-          client_op_id: clientOpId,
-        };
+      if (overflow) {
+        otOverflow = true;
       } else {
-        this.inFlight = aPrime[0];
-        this.pendingOps = [...aPrime.slice(1), ...this.pendingOps];
+        if (remoteCs !== null) {
+          const transformed = transformCursorRange(
+            remoteCs,
+            remoteCe ?? remoteCs,
+            aPrime,
+            Number.MAX_SAFE_INTEGER,
+            false
+          );
+          remoteCs = transformed.start;
+          remoteCe = transformed.end;
+        }
+        if (aPrime.length === 1) {
+          this.inFlight = aPrime[0];
+        } else if (aPrime.length === 0) {
+          // Keep tracking the client_op_id as a no-op until the server ack arrives
+          this.inFlight = {
+            base_version: this.serverVersion,
+            index: 0,
+            delete_count: 0,
+            insert: '',
+            client_op_id: clientOpId,
+          };
+        } else {
+          this.inFlight = aPrime[0];
+          this.pendingOps = [...aPrime.slice(1), ...this.pendingOps];
+        }
+        curRemote = bPrime;
       }
-      curRemote = bPrime;
     }
 
-    if (this.pendingOps.length > 0) {
-      const { aPrime, bPrime } = transformOpLists(
+    if (!otOverflow && this.pendingOps.length > 0) {
+      const { aPrime, bPrime, overflow } = transformOpLists(
         this.pendingOps,
         curRemote,
         aWinsTie,
         this.serverVersion
       );
-      if (remoteCs !== null) {
-        const transformed = transformCursorRange(
-          remoteCs,
-          remoteCe ?? remoteCs,
-          aPrime,
-          Number.MAX_SAFE_INTEGER,
-          false
-        );
-        remoteCs = transformed.start;
-        remoteCe = transformed.end;
+      if (overflow) {
+        otOverflow = true;
+      } else {
+        if (remoteCs !== null) {
+          const transformed = transformCursorRange(
+            remoteCs,
+            remoteCe ?? remoteCs,
+            aPrime,
+            Number.MAX_SAFE_INTEGER,
+            false
+          );
+          remoteCs = transformed.start;
+          remoteCe = transformed.end;
+        }
+        this.pendingOps = aPrime;
+        curRemote = bPrime;
       }
-      this.pendingOps = aPrime;
-      curRemote = bPrime;
+    }
+
+    if (otOverflow) {
+      // Defensive snapshot convergence fallback when transformed op count exceeds safety cap.
+      const prevLocal = this.localText;
+      this.inFlight = null;
+      this.inFlightSentAt = 0;
+      this.pendingOps = [];
+      this.localText = incoming.text;
+      const snapOp = computeTextOp(prevLocal, incoming.text, this.serverVersion);
+      const maxLen = this.localText.length;
+      if (remoteCs !== null) {
+        remoteCs = Math.max(0, Math.min(maxLen, remoteCs));
+        remoteCe = Math.max(0, Math.min(maxLen, remoteCe ?? remoteCs));
+      }
+      return {
+        nextLocalText: incoming.text,
+        remoteOpsAppliedToLocal: snapOp ? [snapOp] : [],
+        changed: incoming.text !== prevLocal,
+        remoteCursorStart: remoteCs,
+        remoteCursorEnd: remoteCe,
+      };
     }
 
     let nextLocalText = applyTextOps(this.localText, curRemote);

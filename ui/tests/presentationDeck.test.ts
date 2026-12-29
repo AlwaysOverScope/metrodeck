@@ -6,7 +6,10 @@ import {
   createSlideFromLayout,
   deckDisplayName,
   isDeckPath,
+  normalizeSlide,
   parsePresentationDeck,
+  sanitizeSlideBackground,
+  sanitizeSlideColor,
   serializePresentationDeck,
   summarizeDeckForAgent,
 } from '../src/utils/presentationDeck.ts';
@@ -173,4 +176,62 @@ test('mergePresentationDeckJson performs structural 3-way merge by slide ID', ()
   assert.equal(merged.slides.find((s) => s.id === base.slides[1].id)?.title, 'Remote Agenda Title');
   assert.ok(merged.slides.some((s) => s.id === 'slide-local-new'));
   assert.ok(merged.slides.some((s) => s.id === 'slide-remote-html'));
+});
+
+test('WEB-R8-H1 & WEB-R8-M1: srcdoc injects offline-only CSP, escapes whitespace tag breakouts, and sanitizes slide accent/background', () => {
+  const deck = createDefaultDeck({ title: 'Hardened Deck', mode: 'html', theme: 'obsidian' });
+  deck.customCss = 'body { color: red; }</style ><script>alert(1)</script>';
+  deck.slides[0].css = 'h1 { color: blue; }</STYLE\n><img src=x onerror=1>';
+  deck.slides[0].js = 'const x = "</script >"; const y = "</SCRIPT\n>";';
+  deck.slides[0].accent = 'red; background: url(https://evil.example/leak)';
+  deck.slides[0].background = 'url(https://evil.example/bg.png)';
+
+  const doc = buildHtmlSlideSrcdoc(deck.slides[0], deck);
+  assert.ok(
+    doc.includes(
+      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';" />`
+    ),
+    'HTML slide srcdoc must include strict offline-only CSP meta tag'
+  );
+  assert.equal(doc.includes('</style >'), false, 'must escape </style > breakout');
+  assert.equal(doc.includes('</STYLE\n>'), false, 'must escape </STYLE\\n> breakout');
+  assert.equal(doc.includes('</script >'), false, 'must escape </script > breakout');
+  assert.equal(doc.includes('</SCRIPT\n>'), false, 'must escape </SCRIPT\\n> breakout');
+  assert.equal(doc.includes('evil.example'), false, 'must not interpolate malicious accent/background URLs');
+
+  // sanitizeSlideColor & sanitizeSlideBackground allow safe CSS values and reject injections
+  assert.equal(sanitizeSlideColor('#8B7DFF'), '#8B7DFF');
+  assert.equal(sanitizeSlideColor('rgba(139, 125, 255, 0.2)'), 'rgba(139, 125, 255, 0.2)');
+  assert.equal(sanitizeSlideColor('hsl(210deg, 50%, 40%)'), 'hsl(210deg, 50%, 40%)');
+  assert.equal(sanitizeSlideColor('rebeccapurple'), 'rebeccapurple');
+  assert.equal(sanitizeSlideColor('url(https://evil.com/a.png)'), undefined);
+  assert.equal(sanitizeSlideColor('#fff; background: url(x)'), undefined);
+  assert.equal(sanitizeSlideColor('#fff } body { color: red }'), undefined);
+  assert.equal(sanitizeSlideColor('image-set(url(x) 1x)'), undefined);
+
+  const safeGrad = 'radial-gradient(circle at 85% 15%, rgba(139, 125, 255, 0.2), transparent 52%), #0C0E14';
+  assert.equal(sanitizeSlideBackground(safeGrad), safeGrad);
+  assert.equal(sanitizeSlideBackground('linear-gradient(135deg, #0f172a, #1e293b)'), 'linear-gradient(135deg, #0f172a, #1e293b)');
+  assert.equal(sanitizeSlideBackground('url(https://evil.com/t.png)'), undefined);
+  assert.equal(sanitizeSlideBackground('linear-gradient(red, blue), url(https://evil.com/t.png)'), undefined);
+  assert.equal(sanitizeSlideBackground('-webkit-image-set(url(x) 1x)'), undefined);
+  assert.equal(sanitizeSlideBackground('expression(alert(1))'), undefined);
+  assert.equal(sanitizeSlideBackground('red; @import "https://evil.com/a.css"'), undefined);
+  assert.equal(sanitizeSlideBackground('linear-gradient(red, \\75rl(https://evil.com))'), undefined);
+
+  // normalizeSlide strips malicious accent/background while keeping valid ones
+  const normalizedBad = normalizeSlide(
+    { id: 's1', title: 'T', accent: 'red; url(x)', background: 'url(https://evil.com)' },
+    0,
+    'slides'
+  );
+  assert.equal(normalizedBad.accent, undefined);
+  assert.equal(normalizedBad.background, undefined);
+
+  // Standalone HTML export also sanitizes malicious slide accent/background
+  const badExportDeck = createDefaultDeck({ title: 'Export', mode: 'slides', theme: 'porcelain' });
+  badExportDeck.slides[0].accent = '#000; background: url(https://evil.example/a)';
+  badExportDeck.slides[0].background = 'image-set(url(https://evil.example/b) 1x)';
+  const exported = buildStandalonePresentationHtml(badExportDeck);
+  assert.equal(exported.includes('evil.example'), false);
 });
