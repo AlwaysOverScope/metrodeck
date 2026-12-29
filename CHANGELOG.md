@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.4.2] - 2026-12-29
+
+- **Macs With the Tailscale App See Their Peers' Sessions Again**: v0.4.1's stricter mesh-VPN check didn't recognise the Tailscale apps' network extension (standalone `io.tailscale.ipn.macsys.network-extension`, App Store `io.tailscale.ipn.macos.network-extension`), so every Tailscale route to a peer looked unverified, sign-in tokens were withheld, and the desktop showed none of the homelab's sessions. Both are now recognised, and a `utun` carrying both Tailscale addresses (CGNAT IPv4 and the `fd7a:115c:a1e0::/48` ULA) counts on its own; NetBird and WireGuard detection on macOS is restored too (#344, #345).
+
 ## [v0.4.1] - 2026-12-29
 
 - **Built-In `metrodeck-daemon --pty-server` (Zero-Install Persistent PTY Sidecar)**: `metrodeck-daemon` now embeds the detached `metrodeck-pty` (`mdpty/v1`) sidecar via `--pty-server --socket <path>` — so every self-updated homelab and every Windows/macOS/Linux Desktop installer automatically runs native persistent PTYs out of the box with zero separate binary required, and smoothly migrates idle legacy `tmux` sessions (#341).
