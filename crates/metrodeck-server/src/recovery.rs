@@ -1859,6 +1859,33 @@ pub fn spawn_tmux_recovery_supervisor(state: AppState) {
 /// - an **attached** pane is left alone (someone is looking at it) and only warned about;
 /// - an unattached pane is reaped only when `AcpManager` really does own a live session for the
 ///   same agent, which makes it a provable duplicate rather than the only thing still running.
+fn stray_tmux_warn_state() -> &'static std::sync::Mutex<HashMap<(String, String), &'static str>> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), &'static str>>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn should_log_stray_tmux_warn(agent_id: &str, sess_name: &str, reason: &'static str) -> bool {
+    let mut guard = stray_tmux_warn_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (agent_id.to_string(), sess_name.to_string());
+    if guard.get(&key).copied() == Some(reason) {
+        return false;
+    }
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, reason);
+    true
+}
+
+fn clear_stray_tmux_warn(agent_id: &str, sess_name: &str) {
+    if let Ok(mut guard) = stray_tmux_warn_state().lock() {
+        guard.remove(&(agent_id.to_string(), sess_name.to_string()));
+    }
+}
+
 async fn reap_stray_tmux_pane_for_acp_session(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -1866,28 +1893,35 @@ async fn reap_stray_tmux_pane_for_acp_session(
 ) {
     let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     let Some(pane) = live_map.get(&sess_name) else {
+        clear_stray_tmux_warn(&spec.entity_id, &sess_name);
         return;
     };
 
     if pane.attached > 0 {
-        tracing::warn!(
-            agent_id = %spec.entity_id,
-            tmux_session = %sess_name,
-            "ACP session has an attached tmux pane running a second CLI on the same conversation; \
-             leaving it alone because it is attached"
-        );
+        if should_log_stray_tmux_warn(&spec.entity_id, &sess_name, "attached") {
+            tracing::warn!(
+                agent_id = %spec.entity_id,
+                tmux_session = %sess_name,
+                "ACP session has an attached tmux pane running a second CLI on the same conversation; \
+                 leaving it alone because it is attached"
+            );
+        }
         return;
     }
 
-    if state.acp.live_snapshot(&spec.entity_id).await.is_none() {
-        tracing::warn!(
-            agent_id = %spec.entity_id,
-            tmux_session = %sess_name,
-            "ACP session has a stray tmux pane but no live ACP child; leaving it rather than \
-             killing the only process that may still be running"
-        );
+    if !state.acp.has_live_handle(&spec.entity_id).await {
+        if should_log_stray_tmux_warn(&spec.entity_id, &sess_name, "no_live_child") {
+            tracing::warn!(
+                agent_id = %spec.entity_id,
+                tmux_session = %sess_name,
+                "ACP session has a stray tmux pane but no live ACP child; leaving it rather than \
+                 killing the only process that may still be running"
+            );
+        }
         return;
     }
+
+    clear_stray_tmux_warn(&spec.entity_id, &sess_name);
 
     tracing::warn!(
         agent_id = %spec.entity_id,
