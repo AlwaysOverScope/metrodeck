@@ -1,19 +1,24 @@
 <script setup lang="ts">
 import { isEndedSessionResponse, SessionEndedError } from '../utils/sessionEnded';
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Terminal, type ILink } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
   resolveActiveTerminalTheme,
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
-import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
+import { buildTmuxWsUrl } from '@/utils/urlSafety';
+import {
+  createTerminalLinkHandler,
+  registerTerminalLinkProvider,
+} from '@/utils/terminalLinks';
 import {
   copyTextToClipboard,
   detectIsMac,
@@ -132,7 +137,6 @@ const TMUX_HISTORY_FALLBACK_MS = 2800;
 const TMUX_RECOVER_FALLBACK_MS = 3600;
 const WS_RESIZE_DEBOUNCE_MS = 120;
 const TOUCH_SCROLL_STEP_PX = 22;
-const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
 interface TerminalPane {
   agentId: string;
@@ -1102,78 +1106,17 @@ function attachAndroidTextareaFixes(pane: TerminalPane) {
   });
 }
 
+function openTmuxTerminalLink(url: string) {
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(url);
+    triggerHaptic('tick');
+  } else {
+    void openExternalUrl(url);
+  }
+}
+
 function registerTmuxLinkProvider(pane: TerminalPane) {
-  const disposable = pane.term.registerLinkProvider({
-    provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
-      const buf = pane.term.buffer.active;
-      const lineIdx = bufferLineNumber - 1;
-      if (lineIdx < 0 || lineIdx >= buf.length) {
-        callback(undefined);
-        return;
-      }
-
-      // Join soft-wrapped logical lines so long URLs wrapping across narrow screens remain clickable
-      let firstIdx = lineIdx;
-      while (firstIdx > 0 && buf.getLine(firstIdx)?.isWrapped) {
-        firstIdx -= 1;
-      }
-      let lastIdx = lineIdx;
-      while (lastIdx + 1 < buf.length && buf.getLine(lastIdx + 1)?.isWrapped) {
-        lastIdx += 1;
-      }
-
-      let fullText = '';
-      for (let r = firstIdx; r <= lastIdx; r++) {
-        const l = buf.getLine(r);
-        if (!l) continue;
-        fullText += l.translateToString(r === lastIdx);
-      }
-
-      const cols = Math.max(1, pane.term.cols);
-      const links: ILink[] = [];
-      TMUX_URL_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = TMUX_URL_RE.exec(fullText)) !== null) {
-        const raw = match[0];
-        const candidate = raw.replace(/[.,;:!?]+$/, '');
-        const url = safeHttpUrl(candidate);
-        if (!url) continue;
-
-        const startOffset = match.index;
-        const endOffset = startOffset + candidate.length - 1;
-        const startY = firstIdx + 1 + Math.floor(startOffset / cols);
-        const startX = (startOffset % cols) + 1;
-        const endY = firstIdx + 1 + Math.floor(endOffset / cols);
-        const endX = (endOffset % cols) + 1;
-
-        if (bufferLineNumber < startY || bufferLineNumber > endY) continue;
-
-        links.push({
-          range: {
-            start: { x: startX, y: startY },
-            end: { x: endX, y: endY },
-          },
-          text: url,
-          decorations: {
-            pointerCursor: true,
-            underline: true,
-          },
-          activate(_ev: MouseEvent, text: string) {
-            const safe = safeHttpUrl(text);
-            if (!safe) return;
-            if (isAndroidNativeApp()) {
-              openAuthBrowser(safe);
-            } else {
-              window.open(safe, '_blank', 'noopener,noreferrer');
-            }
-          },
-        });
-      }
-
-      callback(links.length > 0 ? links : undefined);
-    },
-  });
-
+  const disposable = registerTerminalLinkProvider(pane.term, openTmuxTerminalLink);
   pane.cleanupFns.push(() => disposable.dispose());
 }
 
@@ -1202,6 +1145,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     scrollback: isAndroid ? MOBILE_SCROLLBACK : DESKTOP_SCROLLBACK,
     macOptionClickForcesSelection: true,
+    linkHandler: createTerminalLinkHandler(openTmuxTerminalLink),
     theme: currentTerminalTheme(),
   });
 
