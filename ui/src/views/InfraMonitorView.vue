@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
@@ -49,6 +49,7 @@ import {
   type UtilizationMetric,
 } from '@/utils/resourceUtilization';
 import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
+import { isComputeAccessApproval } from '@/utils/computeJobsBoard';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
@@ -172,6 +173,13 @@ watch(
     if (typeof vm === 'string' && vm && !localVmStoragePath.value) localVmStoragePath.value = vm;
   },
   { immediate: true }
+);
+
+const pendingComputeApprovalCount = computed(
+  () =>
+    app.approvals.filter(
+      (a) => a.status === 'pending' && isComputeAccessApproval(a)
+    ).length
 );
 
 const isLocalOnlyDataStore = computed(
@@ -3233,7 +3241,23 @@ onUnmounted(() => {
   <div class="infra-view">
     <header class="fleet-head">
       <div class="fleet-head__title">
-        <h1 class="ae-page-title">Machines</h1>
+        <div class="machines-title-row">
+          <h1 class="ae-page-title">Machines</h1>
+          <nav class="machines-subtabs" aria-label="Machines sections">
+            <RouterLink to="/infra" class="machines-subtab machines-subtab--active">
+              Fleet
+            </RouterLink>
+            <RouterLink to="/infra/jobs" class="machines-subtab">
+              Jobs Queue
+              <span
+                v-if="fleetStats.jobs + pendingComputeApprovalCount > 0"
+                class="machines-subtab__badge mono tabular"
+              >
+                {{ fleetStats.jobs + pendingComputeApprovalCount }}
+              </span>
+            </RouterLink>
+          </nav>
+        </div>
         <p class="fleet-head__sub">
           {{ fleetStats.onlineLabel }} reachable · {{ fleetStats.freeCores }} cores and
           {{ fleetStats.freeRamGb }} GB free for offload · {{ fleetStats.agents }} agents,
@@ -7023,6 +7047,57 @@ onUnmounted(() => {
 
 .fleet-head__title {
   min-width: 0;
+}
+
+.machines-title-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.machines-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.machines-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: calc(var(--ae-radius-sm) - 2px);
+  font-size: var(--ae-text-xs);
+  font-weight: 550;
+  color: var(--ae-text-secondary);
+  text-decoration: none;
+  transition:
+    background-color var(--ae-duration-fast) var(--ae-ease-standard),
+    color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.machines-subtab:hover {
+  color: var(--ae-text-primary);
+}
+
+.machines-subtab--active {
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  box-shadow: var(--ae-shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.14));
+}
+
+.machines-subtab__badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 650;
 }
 
 .fleet-head__sub {

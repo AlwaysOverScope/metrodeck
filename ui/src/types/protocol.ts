@@ -1821,6 +1821,8 @@ export interface ComputeCatalogEntry {
   ssh_configured: boolean;
 }
 
+export type ComputeJobPriority = 'low' | 'normal' | 'high';
+
 export interface ComputeJobRecord {
   job_id: string;
   infra_id: string;
@@ -1842,6 +1844,13 @@ export interface ComputeJobRecord {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  effective_cpus?: number | null;
+  effective_memory_mb?: number | null;
+  effective_disk_mb?: number | null;
+  priority?: ComputeJobPriority | string | null;
+  cache_volume?: string | null;
+  container_runtime?: string | null;
+  host_version?: string | null;
 }
 
 export type InfraSetupState = 'installing' | 'ready' | 'failed';
