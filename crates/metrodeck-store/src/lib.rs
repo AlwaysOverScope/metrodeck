@@ -4,7 +4,7 @@
 //! live notifications to active SSE subscribers, enabling subway-proof offline sync.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use metrodeck_protocol::{
@@ -47,14 +47,19 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Number of dedicated read-only SQLite WAL connections opened for file-backed stores.
+const READ_POOL_SIZE: usize = 4;
+
 /// Thread-safe handle to the durable `metrodeck` SQLite store + live event broadcast bus.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
-    /// Dedicated read-only SQLite WAL connection for file-backed stores so concurrent HTTP reads
-    /// (`/api/v1/agents`, `/transcript`, SSE catch-up, settings) never block behind SQLite write
-    /// transactions or WAL checkpoints. Falls back to `conn` for `:memory:` test stores.
-    read_conn: Option<Arc<Mutex<Connection>>>,
+    /// Small pool of dedicated read-only SQLite WAL connections for file-backed stores so
+    /// concurrent HTTP reads (`/api/v1/agents`, `/transcript`, SSE catch-up, settings) never
+    /// head-of-line block behind SQLite write transactions, WAL checkpoints, or another slow read.
+    /// Falls back to `conn` for `:memory:` test stores.
+    read_conns: Arc<Vec<Mutex<Connection>>>,
+    read_rr: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<ServerEvent>,
     /// Monotonic cached `MAX(seq)` updated on every `append_event` so `/healthz` and lightweight
     /// cursor checks never stall behind the SQLite write mutex during WAL checkpoints or disk I/O.
@@ -138,29 +143,56 @@ impl Store {
     }
 
     fn init_connection(conn: Connection, db_path: Option<&Path>) -> StoreResult<Self> {
-        conn.execute_batch(
+        #[cfg(target_pointer_width = "64")]
+        const MMAP_BYTES: &str = "268435456"; // 256 MiB shared OS page-cache mmap
+        #[cfg(not(target_pointer_width = "64"))]
+        const MMAP_BYTES: &str = "33554432"; // 32 MiB on 32-bit targets
+
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
+             PRAGMA mmap_size = {MMAP_BYTES};
+             PRAGMA wal_autocheckpoint = 4000;
+             PRAGMA journal_size_limit = 67108864;"
+        ))?;
         migrations::run_migrations_with_backup(&conn, db_path)?;
+        // Non-breaking composite indexes for fast filtered transcript overlays and recent-type
+        // lookups without bumping CURRENT_SCHEMA_VERSION (preserves rollback compatibility).
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_events_entity_type_seq
+                ON events(entity_id, event_type, seq DESC);
+             CREATE INDEX IF NOT EXISTS idx_events_type_seq
+                ON events(event_type, seq DESC);",
+        );
         let initial_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
             .unwrap_or(0);
-        let read_conn = db_path.and_then(|p| {
+        let mut pool = Vec::new();
+        if let Some(p) = db_path {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let rc = Connection::open_with_flags(p, flags).ok()?;
-            let _ = rc.execute_batch(
+            let read_pragmas = format!(
                 "PRAGMA query_only = ON;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -16384;
+                 PRAGMA mmap_size = {MMAP_BYTES};"
             );
-            Some(Arc::new(Mutex::new(rc)))
-        });
+            for _ in 0..READ_POOL_SIZE {
+                if let Ok(rc) = Connection::open_with_flags(p, flags) {
+                    let _ = rc.execute_batch(&read_pragmas);
+                    pool.push(Mutex::new(rc));
+                }
+            }
+        }
         let (event_tx, _) = broadcast::channel(2048);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            read_conn,
+            read_conns: Arc::new(pool),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             event_tx,
             latest_seq_cache: Arc::new(AtomicI64::new(initial_seq)),
             system_settings_version: Arc::new(AtomicU64::new(1)),
@@ -169,7 +201,7 @@ impl Store {
 
     /// Inspect the current SQLite schema version and applied migration history.
     pub fn schema_info(&self) -> StoreResult<migrations::StoreSchemaInfo> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         migrations::inspect_schema_info(&conn)
     }
 
@@ -183,10 +215,20 @@ impl Store {
     }
 
     fn read_lock(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
-        match &self.read_conn {
-            Some(rc) => rc.lock().map_err(|_| StoreError::LockPoisoned),
-            None => self.lock(),
+        let n = self.read_conns.len();
+        if n == 0 {
+            return self.lock();
         }
+        let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % n;
+        // Prefer an uncontended reader slot before blocking on any slot.
+        for offset in 0..n {
+            if let Ok(guard) = self.read_conns[(start + offset) % n].try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.read_conns[start]
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)
     }
 
     /// Lock-free monotonic generation counter incremented whenever `system_settings` changes.
@@ -240,6 +282,119 @@ impl Store {
         };
         let _ = self.event_tx.send(ev.clone());
         Ok(ev)
+    }
+
+    /// Broadcast a high-frequency ephemeral live event (such as `agent.transcript_updated`)
+    /// directly to connected SSE subscribers without acquiring SQLite locks or writing to disk.
+    ///
+    /// Uses sentinel `seq = 0` so SSE streams forward the notification immediately without
+    /// advancing or corrupting clients' durable `Last-Event-ID` cursor.
+    pub fn broadcast_ephemeral_event(
+        &self,
+        event_type: impl Into<String>,
+        entity_id: Option<String>,
+        project_id: Option<String>,
+        payload: Value,
+    ) -> ServerEvent {
+        let ev = ServerEvent {
+            seq: 0,
+            event_id: Uuid::now_v7().to_string(),
+            event_type: event_type.into(),
+            entity_id,
+            project_id,
+            payload,
+            created_at: Utc::now(),
+        };
+        let _ = self.event_tx.send(ev.clone());
+        ev
+    }
+
+    /// Run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` off the hot HTTP write path.
+    /// Returns `(busy, log_frames, checkpointed_frames)`.
+    pub fn wal_checkpoint_passive(&self) -> StoreResult<(i64, i64, i64)> {
+        let conn = self.lock()?;
+        let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        Ok(row)
+    }
+
+    /// Delete up to `batch_size` obsolete rows from the `events` table in small, bounded
+    /// transactions so old high-frequency pings and ancient history never bloat SQLite or cause
+    /// slow disk scans, while strictly preserving the newest row (`seq < max_seq`) so `MAX(seq)`
+    /// never regresses across restarts.
+    pub fn prune_events_batch(
+        &self,
+        ephemeral_types: &[&str],
+        max_durable_rows: usize,
+        batch_size: usize,
+    ) -> StoreResult<usize> {
+        let batch = batch_size.clamp(1, 5000) as i64;
+        let conn = self.lock()?;
+        let max_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .unwrap_or(0);
+        if max_seq <= 1 {
+            return Ok(0);
+        }
+
+        // 1. Reclaim legacy ephemeral rows (e.g. historical `agent.transcript_updated` pings) first.
+        if !ephemeral_types.is_empty() {
+            let placeholders = (0..ephemeral_types.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let max_param = ephemeral_types.len() + 1;
+            let limit_param = ephemeral_types.len() + 2;
+            let sql = format!(
+                "DELETE FROM events WHERE seq IN (
+                    SELECT seq FROM events
+                    WHERE event_type IN ({placeholders}) AND seq < ?{max_param}
+                    ORDER BY seq ASC
+                    LIMIT ?{limit_param}
+                )"
+            );
+            let mut bound: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity(ephemeral_types.len() + 2);
+            for et in ephemeral_types {
+                bound.push(et);
+            }
+            bound.push(&max_seq);
+            bound.push(&batch);
+            let deleted = conn.execute(&sql, bound.as_slice())?;
+            if deleted > 0 {
+                return Ok(deleted);
+            }
+        }
+
+        // 2. Cap total retained durable rows to `max_durable_rows` (oldest-first, keeping max_seq).
+        if max_durable_rows > 0 {
+            let keep = max_durable_rows as i64;
+            let cutoff: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                    params![keep],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(cutoff_seq) = cutoff {
+                let effective_cutoff = cutoff_seq.min(max_seq - 1);
+                if effective_cutoff > 0 {
+                    let deleted = conn.execute(
+                        "DELETE FROM events WHERE seq IN (
+                            SELECT seq FROM events
+                            WHERE seq <= ?1
+                            ORDER BY seq ASC
+                            LIMIT ?2
+                        )",
+                        params![effective_cutoff, batch],
+                    )?;
+                    return Ok(deleted);
+                }
+            }
+        }
+
+        Ok(0)
     }
 
     /// Fetch events strictly after `after_seq`, up to `limit` items, plus `(latest_seq, has_more)`.
@@ -501,7 +656,7 @@ impl Store {
     }
 
     pub fn list_all_agent_prompt_queues(&self) -> StoreResult<Vec<(String, Value)>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT agent_id, payload_json FROM agent_prompt_queue
              ORDER BY agent_id ASC, position ASC, created_at ASC",
@@ -658,7 +813,7 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub fn get_idempotent_ack(&self, command_id: &str) -> StoreResult<Option<CommandAck>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row = conn
             .query_row(
                 "SELECT command_id, ok, result_json, error_text, event_seq, processed_at
@@ -954,7 +1109,7 @@ impl Store {
     }
 
     pub fn get_entity(&self, id: &str) -> StoreResult<Entity> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row = conn
             .query_row(
                 "SELECT id, kind, name, status, parent_id, labels_json, attributes_json, granted_capabilities_json, created_at, updated_at
@@ -967,7 +1122,7 @@ impl Store {
     }
 
     pub fn list_entities(&self, kind_filter: Option<&str>) -> StoreResult<Vec<Entity>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if let Some(kind) = kind_filter {
             let mut stmt = conn.prepare(
@@ -1585,7 +1740,7 @@ impl Store {
     }
 
     pub fn get_task(&self, id: &str) -> StoreResult<TaskItem> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row = conn
             .query_row(
                 "SELECT id, project_id, title, description, status, priority, assignee_entity_id, tags_json, due_at, created_at, updated_at
@@ -1598,7 +1753,7 @@ impl Store {
     }
 
     pub fn list_tasks(&self, project_id: Option<&str>) -> StoreResult<Vec<TaskItem>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if let Some(pid) = project_id {
             let mut stmt = conn.prepare(
@@ -1680,10 +1835,53 @@ impl Store {
         Ok((task, ev.seq))
     }
 
+    /// Inspect a single batched SQL overview count snapshot using SQL `COUNT(*)` queries on the
+    /// read pool instead of loading and JSON-deserializing 4 full tables.
+    pub fn dashboard_overview_counts(&self) -> StoreResult<(usize, usize, usize, usize, usize)> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let done_status = serde_json::to_string(&TaskStatus::Done)?;
+        let cancelled_status = serde_json::to_string(&TaskStatus::Cancelled)?;
+        let conn = self.read_lock()?;
+        let pending_approvals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM approvals WHERE status = ?1",
+                params![pending_status],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let active_agents: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_sessions WHERE COALESCE(json_extract(payload_json, '$.status'), '') NOT IN ('stopped', 'error')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let active_projects: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .unwrap_or(0);
+        let open_tasks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status NOT IN (?1, ?2)",
+                params![done_status, cancelled_status],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let registered_tools: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tools", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok((
+            pending_approvals.max(0) as usize,
+            active_agents.max(0) as usize,
+            active_projects.max(0) as usize,
+            open_tasks.max(0) as usize,
+            registered_tools.max(0) as usize,
+        ))
+    }
+
     pub fn count_open_tasks(&self) -> StoreResult<usize> {
         let done = serde_json::to_string(&TaskStatus::Done)?;
         let cancelled = serde_json::to_string(&TaskStatus::Cancelled)?;
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tasks WHERE status != ?1 AND status != ?2",
             params![done, cancelled],
@@ -1843,7 +2041,7 @@ impl Store {
     }
 
     pub fn get_approval(&self, id: &str) -> StoreResult<ApprovalItem> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM approvals WHERE id = ?1",
@@ -1858,7 +2056,7 @@ impl Store {
     }
 
     pub fn list_approvals(&self, pending_only: bool) -> StoreResult<Vec<ApprovalItem>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if pending_only {
             let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
@@ -1940,7 +2138,7 @@ impl Store {
     }
 
     pub fn list_permission_rules(&self) -> StoreResult<Vec<PermissionRule>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare("SELECT payload_json FROM permission_rules")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -2003,7 +2201,7 @@ impl Store {
     }
 
     pub fn get_tool(&self, name: &str) -> StoreResult<ToolDefinition> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM tools WHERE name = ?1",
@@ -2018,7 +2216,7 @@ impl Store {
     }
 
     pub fn list_tools(&self) -> StoreResult<Vec<ToolDefinition>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare("SELECT payload_json FROM tools ORDER BY name ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -2032,15 +2230,21 @@ impl Store {
     // Infrastructure & UPS Monitoring
     // -------------------------------------------------------------------------
 
-    pub fn ingest_infra(&self, ingest: InfraTelemetryIngest) -> StoreResult<(InfraSnapshot, i64)> {
+    fn derive_infra_health_and_alerts(ingest: &InfraTelemetryIngest) -> (HealthState, Vec<String>) {
         let mut alerts = Vec::new();
         let mut derived_health = ingest.health.unwrap_or(HealthState::Healthy);
+
+        let bump_warning = |h: &mut HealthState| {
+            if *h == HealthState::Healthy || *h == HealthState::Unknown {
+                *h = HealthState::Warning;
+            }
+        };
 
         if let Some(ups) = &ingest.ups {
             let st = ups.status.to_uppercase();
             if st.contains("OB") || st.contains("ONBATT") {
                 alerts.push(format!("UPS {} is ON BATTERY ({})", ingest.name, ups.status));
-                derived_health = HealthState::Warning;
+                bump_warning(&mut derived_health);
             }
             if let Some(pct) = ups.battery_charge_pct {
                 if pct <= 25.0 {
@@ -2048,15 +2252,13 @@ impl Store {
                     derived_health = HealthState::Critical;
                 } else if pct <= 50.0 && derived_health == HealthState::Healthy {
                     alerts.push(format!("UPS {} battery low: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Warning;
+                    bump_warning(&mut derived_health);
                 }
             }
             if let Some(load) = ups.load_pct {
                 if load >= 85.0 {
                     alerts.push(format!("UPS {} high load: {:.1}%", ingest.name, load));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
+                    bump_warning(&mut derived_health);
                 }
             }
         }
@@ -2068,21 +2270,109 @@ impl Store {
                     derived_health = HealthState::Critical;
                 } else if temp >= 75.0 && derived_health == HealthState::Healthy {
                     alerts.push(format!("Node {} warm temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Warning;
+                    bump_warning(&mut derived_health);
                 }
             }
-            if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
+            if let Some(psi) = comp.io_pressure_avg10_pct {
+                if psi >= 30.0 {
+                    alerts.push(format!(
+                        "Node {} disk stalling (I/O pressure {:.0}%)",
+                        ingest.name, psi
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if psi >= 15.0 {
+                    alerts.push(format!(
+                        "Node {} high disk I/O pressure ({:.0}%)",
+                        ingest.name, psi
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if let Some(lag_ms) = comp.event_loop_stall_ms {
+                if lag_ms >= 5_000 {
+                    alerts.push(format!(
+                        "Node {} daemon stalled ({:.1}s event-loop lag)",
+                        ingest.name,
+                        lag_ms as f64 / 1000.0
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if lag_ms >= 1_500 {
+                    alerts.push(format!(
+                        "Node {} daemon lag ({:.1}s event-loop lag)",
+                        ingest.name,
+                        lag_ms as f64 / 1000.0
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if let Some(db_ms) = comp.db_latency_ms {
+                if db_ms >= 1_000 {
+                    alerts.push(format!(
+                        "Node {} DB stalling ({}ms SQLite probe)",
+                        ingest.name, db_ms
+                    ));
+                    derived_health = HealthState::Critical;
+                } else if db_ms >= 250 {
+                    alerts.push(format!(
+                        "Node {} slow DB I/O ({}ms SQLite probe)",
+                        ingest.name, db_ms
+                    ));
+                    bump_warning(&mut derived_health);
+                }
+            }
+            if !comp.disks.is_empty() {
+                for disk in &comp.disks {
+                    let pct = if disk.total_gb > 0.0 {
+                        (disk.used_gb / disk.total_gb) * 100.0
+                    } else {
+                        0.0
+                    };
+                    if disk.io_util_pct.is_some_and(|u| u >= 90.0) {
+                        let u = disk.io_util_pct.unwrap_or(0.0);
+                        if disk.is_db_disk {
+                            alerts.push(format!(
+                                "Node {} DB disk {} stalling ({:.0}% busy)",
+                                ingest.name, disk.mount_point, u
+                            ));
+                            derived_health = HealthState::Critical;
+                        } else {
+                            alerts.push(format!(
+                                "Node {} disk {} saturated ({:.0}% busy)",
+                                ingest.name, disk.mount_point, u
+                            ));
+                            bump_warning(&mut derived_health);
+                        }
+                    }
+                    if pct >= 95.0 {
+                        alerts.push(format!(
+                            "Node {} disk {} critically full ({:.0}%, {:.1}/{:.1} GB)",
+                            ingest.name, disk.mount_point, pct, disk.used_gb, disk.total_gb
+                        ));
+                        derived_health = HealthState::Critical;
+                    } else if pct >= 90.0 {
+                        alerts.push(format!(
+                            "Node {} disk {} usage above 90% ({:.1}/{:.1} GB)",
+                            ingest.name, disk.mount_point, disk.used_gb, disk.total_gb
+                        ));
+                        bump_warning(&mut derived_health);
+                    }
+                }
+            } else if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
                 if total > 0.0 && (used / total) >= 0.90 {
                     alerts.push(format!(
                         "Node {} disk usage above 90% ({:.1}/{:.1} GB)",
                         ingest.name, used, total
                     ));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
+                    bump_warning(&mut derived_health);
                 }
             }
         }
+
+        (derived_health, alerts)
+    }
+
+    pub fn ingest_infra(&self, ingest: InfraTelemetryIngest) -> StoreResult<(InfraSnapshot, i64)> {
+        let (derived_health, alerts) = Self::derive_infra_health_and_alerts(&ingest);
 
         let snapshot = InfraSnapshot {
             node_id: ingest.node_id.clone(),
@@ -2133,56 +2423,7 @@ impl Store {
         &self,
         ingest: InfraTelemetryIngest,
     ) -> StoreResult<InfraSnapshot> {
-        let mut alerts = Vec::new();
-        let mut derived_health = ingest.health.unwrap_or(HealthState::Healthy);
-
-        if let Some(ups) = &ingest.ups {
-            let st = ups.status.to_uppercase();
-            if st.contains("OB") || st.contains("ONBATT") {
-                alerts.push(format!("UPS {} is ON BATTERY ({})", ingest.name, ups.status));
-                derived_health = HealthState::Warning;
-            }
-            if let Some(pct) = ups.battery_charge_pct {
-                if pct <= 25.0 {
-                    alerts.push(format!("UPS {} battery critical: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Critical;
-                } else if pct <= 50.0 && derived_health == HealthState::Healthy {
-                    alerts.push(format!("UPS {} battery low: {:.1}%", ingest.name, pct));
-                    derived_health = HealthState::Warning;
-                }
-            }
-            if let Some(load) = ups.load_pct {
-                if load >= 85.0 {
-                    alerts.push(format!("UPS {} high load: {:.1}%", ingest.name, load));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
-                }
-            }
-        }
-
-        if let Some(comp) = &ingest.compute {
-            if let Some(temp) = comp.temperature_c {
-                if temp >= 85.0 {
-                    alerts.push(format!("Node {} high temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Critical;
-                } else if temp >= 75.0 && derived_health == HealthState::Healthy {
-                    alerts.push(format!("Node {} warm temperature: {:.1}C", ingest.name, temp));
-                    derived_health = HealthState::Warning;
-                }
-            }
-            if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
-                if total > 0.0 && (used / total) >= 0.90 {
-                    alerts.push(format!(
-                        "Node {} disk usage above 90% ({:.1}/{:.1} GB)",
-                        ingest.name, used, total
-                    ));
-                    if derived_health == HealthState::Healthy {
-                        derived_health = HealthState::Warning;
-                    }
-                }
-            }
-        }
+        let (derived_health, alerts) = Self::derive_infra_health_and_alerts(&ingest);
 
         let snapshot = InfraSnapshot {
             node_id: ingest.node_id.clone(),
@@ -2256,7 +2497,7 @@ impl Store {
     }
 
     pub fn get_host(&self, id: &str) -> StoreResult<HostSpec> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM hosts WHERE id = ?1",
@@ -2271,7 +2512,7 @@ impl Store {
     }
 
     pub fn list_hosts(&self) -> StoreResult<Vec<HostSpec>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare("SELECT payload_json FROM hosts ORDER BY id ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -2410,7 +2651,7 @@ impl Store {
     }
 
     pub fn list_notifications(&self, undelivered_only: bool) -> StoreResult<Vec<NotificationRecord>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if undelivered_only {
             let mut stmt = conn.prepare(
@@ -2523,7 +2764,7 @@ impl Store {
     }
 
     pub fn get_provider_integration(&self, id: &str) -> StoreResult<ProviderIntegration> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM provider_integrations WHERE id = ?1",
@@ -2538,7 +2779,7 @@ impl Store {
     }
 
     pub fn list_provider_integrations(&self) -> StoreResult<Vec<ProviderIntegration>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM provider_integrations ORDER BY provider ASC, id ASC",
         )?;
@@ -2665,7 +2906,7 @@ impl Store {
     }
 
     pub fn list_usage_records_since(&self, since: DateTime<Utc>) -> StoreResult<Vec<UsageRecord>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, integration_id, provider, billing_mode, agent_id, project_id, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -2707,7 +2948,7 @@ impl Store {
     }
 
     pub fn get_usage_setting_json(&self, key: &str) -> StoreResult<Option<String>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         conn.query_row(
             "SELECT payload_json FROM usage_settings WHERE key = ?1",
             params![key],
@@ -2810,7 +3051,7 @@ impl Store {
     }
 
     pub fn get_extension(&self, id: &str) -> StoreResult<ExtensionPackage> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM extensions WHERE id = ?1",
@@ -2823,7 +3064,7 @@ impl Store {
     }
 
     pub fn list_extensions(&self) -> StoreResult<Vec<ExtensionPackage>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt =
             conn.prepare("SELECT payload_json FROM extensions ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -2948,7 +3189,7 @@ impl Store {
     }
 
     pub fn get_project_secret(&self, id: &str) -> StoreResult<ProjectSecretSpec> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM project_secrets WHERE id = ?1",
@@ -2961,7 +3202,7 @@ impl Store {
     }
 
     pub fn list_project_secrets(&self) -> StoreResult<Vec<ProjectSecretSpec>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt =
             conn.prepare("SELECT payload_json FROM project_secrets ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -3105,7 +3346,7 @@ impl Store {
         &self,
         infra_id: Option<&str>,
     ) -> StoreResult<Vec<InfraTokenFamilyInfo>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if let Some(iid) = infra_id {
             let mut stmt = conn.prepare(
@@ -3141,7 +3382,7 @@ impl Store {
     }
 
     pub fn get_infra_token_family(&self, family_id: &str) -> StoreResult<InfraTokenFamilyInfo> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         conn.query_row(
             "SELECT family_id, infra_id, label, status,
                     allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
@@ -3502,7 +3743,7 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<InfraLeaseAuditEvent>> {
         let limit = limit.clamp(1, 500) as i64;
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut out = Vec::new();
         if let Some(iid) = infra_id {
             let mut stmt = conn.prepare(
@@ -3809,7 +4050,7 @@ impl Store {
         &self,
         capsule_id: &str,
     ) -> StoreResult<metrodeck_protocol::AgentCapsuleManifest> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT manifest_json, replication_json FROM agent_capsules WHERE capsule_id = ?1",
@@ -3834,7 +4075,7 @@ impl Store {
         &self,
         capsule_id: &str,
     ) -> StoreResult<(metrodeck_protocol::AgentCapsuleManifest, Vec<u8>)> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row: Option<(String, String, Vec<u8>)> = conn
             .query_row(
                 "SELECT manifest_json, replication_json, payload_blob FROM agent_capsules WHERE capsule_id = ?1",
@@ -3862,7 +4103,7 @@ impl Store {
         pool_id: Option<&str>,
         limit: usize,
     ) -> StoreResult<Vec<metrodeck_protocol::AgentCapsuleSummary>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let capped = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare(
             "SELECT manifest_json, replication_json
@@ -3964,7 +4205,7 @@ impl Store {
         &self,
         pool_id: &str,
     ) -> StoreResult<metrodeck_protocol::SubagentPoolMember> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM subagent_pool WHERE pool_id = ?1",
@@ -3982,7 +4223,7 @@ impl Store {
         &self,
         agent_id: &str,
     ) -> StoreResult<Option<metrodeck_protocol::SubagentPoolMember>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM subagent_pool WHERE active_agent_id = ?1 LIMIT 1",
@@ -4000,7 +4241,7 @@ impl Store {
         &self,
         project_id: Option<&str>,
     ) -> StoreResult<Vec<metrodeck_protocol::SubagentPoolMember>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM subagent_pool
              WHERE (?1 IS NULL OR project_id = ?1 OR project_id IS NULL)
@@ -5031,5 +5272,122 @@ mod tests {
             .list_events_for_entity_by_types("agt-noisy", &["agent.prompted"], 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn broadcast_ephemeral_event_skips_sqlite_and_prune_preserves_max_seq() {
+        let store = Store::open_in_memory().unwrap();
+        let mut rx = store.subscribe_events();
+
+        let durable1 = store
+            .append_event("agent.prompted", Some("a1".into()), None, serde_json::json!({ "p": 1 }))
+            .unwrap();
+        assert!(durable1.seq > 0);
+        let _ = rx.try_recv().unwrap();
+
+        // Broadcast ephemeral event: delivered live on event_tx with seq == 0, ZERO SQLite rows written.
+        let eph = store.broadcast_ephemeral_event(
+            "agent.transcript_updated",
+            Some("a1".into()),
+            None,
+            serde_json::json!({ "streaming": true }),
+        );
+        assert_eq!(eph.seq, 0);
+        let live = rx.try_recv().unwrap();
+        assert_eq!(live.seq, 0);
+        assert_eq!(live.event_type, "agent.transcript_updated");
+        assert_eq!(store.latest_seq().unwrap(), durable1.seq);
+        assert_eq!(store.list_events_for_entity("a1", 50).unwrap().len(), 1);
+
+        // Seed legacy persisted ephemeral events + durable events, then prune in bounded batches.
+        for i in 0..10 {
+            store
+                .append_event(
+                    "agent.transcript_updated",
+                    Some("a1".into()),
+                    None,
+                    serde_json::json!({ "legacy": i }),
+                )
+                .unwrap();
+        }
+        let newest = store
+            .append_event("agent.status_changed", Some("a1".into()), None, serde_json::json!({ "s": "idle" }))
+            .unwrap();
+
+        let deleted = store
+            .prune_events_batch(&["agent.transcript_updated"], 50_000, 100)
+            .unwrap();
+        assert_eq!(deleted, 10);
+
+        // Newest durable event and MAX(seq) are strictly preserved.
+        let remaining = store.list_events_for_entity("a1", 50).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.last().unwrap().seq, newest.seq);
+        assert_eq!(store.latest_seq().unwrap(), newest.seq);
+
+        // Dashboard overview SQL COUNT(*) query matches live table counts.
+        let (pending, active_agents, active_projects, open_tasks, tools) =
+            store.dashboard_overview_counts().unwrap();
+        assert_eq!((pending, active_agents, active_projects, open_tasks, tools), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn derive_infra_alerts_detects_disk_stall_db_latency_and_event_loop_lag() {
+        use metrodeck_protocol::{ComputeTelemetry, DiskTelemetry};
+        let store = Store::open_in_memory().unwrap();
+        let snap = store
+            .upsert_infra_snapshot_quiet(InfraTelemetryIngest {
+                node_id: "homelab-1".into(),
+                name: "homelab-box".into(),
+                kind: InfraKind::HomelabHost,
+                health: Some(HealthState::Healthy),
+                compute: Some(ComputeTelemetry {
+                    cpu_usage_pct: Some(25.0),
+                    memory_used_mb: Some(8192),
+                    memory_total_mb: Some(32768),
+                    disk_used_gb: Some(65.0),
+                    disk_total_gb: Some(107.0),
+                    disks: vec![
+                        DiskTelemetry {
+                            mount_point: "/".into(),
+                            device: Some("dm-0".into()),
+                            fs_type: Some("ext4".into()),
+                            used_gb: 65.0,
+                            total_gb: 107.0,
+                            read_mb_s: Some(0.5),
+                            write_mb_s: Some(1.2),
+                            io_util_pct: Some(2.0),
+                            is_db_disk: true,
+                        },
+                        DiskTelemetry {
+                            mount_point: "/storage3".into(),
+                            device: Some("sda1".into()),
+                            fs_type: Some("ext4".into()),
+                            used_gb: 842.0,
+                            total_gb: 916.0,
+                            read_mb_s: Some(12.0),
+                            write_mb_s: Some(44.0),
+                            io_util_pct: Some(98.5),
+                            is_db_disk: false,
+                        },
+                    ],
+                    io_pressure_avg10_pct: Some(42.0),
+                    db_latency_ms: Some(1350),
+                    db_size_mb: Some(301.4),
+                    event_loop_stall_ms: Some(6200),
+                    ..Default::default()
+                }),
+                ups: None,
+                labels: Default::default(),
+                extra: serde_json::json!({}),
+            })
+            .unwrap();
+
+        assert_eq!(snap.health, HealthState::Critical);
+        assert!(snap.alerts.iter().any(|a| a.contains("disk stalling")));
+        assert!(snap.alerts.iter().any(|a| a.contains("daemon stalled")));
+        assert!(snap.alerts.iter().any(|a| a.contains("DB stalling")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("saturated")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("above 90%")));
     }
 }

@@ -13,6 +13,12 @@ import {
 } from '@/utils/terminalTheme';
 import { stripAnsiControlSequences } from '@/utils/urlSafety';
 import {
+  clearPendingTerminalInput,
+  createPendingTerminalInputBuffer,
+  drainPendingTerminalInput,
+  enqueuePendingTerminalInput,
+} from '@/utils/terminalInputBuffer';
+import {
   copyTextToClipboard,
   detectIsMac,
   isCopyShortcut,
@@ -137,6 +143,8 @@ function buildWsUrl(id: string, cols: number, rows: number): string {
   return `${wsBase}/api/v1/terminals/${encodeURIComponent(id)}/ws?cols=${cols}&rows=${rows}${tokenParam}`;
 }
 
+const pendingWsInput = createPendingTerminalInputBuffer();
+
 function sendRawInput(data: string) {
   if (isNativeSsh.value) {
     if (connState.value === 'connected') {
@@ -146,6 +154,8 @@ function sendRawInput(data: string) {
   }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'input', data }));
+  } else if (connState.value === 'connecting' || (ws && ws.readyState === WebSocket.CONNECTING)) {
+    enqueuePendingTerminalInput(pendingWsInput, data);
   }
 }
 
@@ -343,6 +353,7 @@ function closeSocket() {
     }
     ws = null;
   }
+  clearPendingTerminalInput(pendingWsInput);
 }
 
 async function connectNativeSsh(resetTerm: boolean) {
@@ -424,6 +435,9 @@ function connect(resetTerm = false) {
     socket.onopen = () => {
       if (disposed || ws !== socket) return;
       connState.value = props.terminal.status === 'exited' ? 'exited' : 'connected';
+      for (const chunk of drainPendingTerminalInput(pendingWsInput)) {
+        socket.send(JSON.stringify({ type: 'input', data: chunk }));
+      }
       fitIfNeeded(true);
       if (props.active) {
         term?.focus();

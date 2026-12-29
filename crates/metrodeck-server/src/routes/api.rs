@@ -114,36 +114,18 @@ pub async fn dashboard_overview(State(state): State<AppState>) -> ApiResult<Dash
         .store
         .latest_seq()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let infra_nodes = state
-        .store
-        .list_infra_snapshots()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let pending_approvals = state
-        .store
-        .list_approvals(true)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
-    let active_agents = state
-        .store
-        .list_agent_sessions()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .filter(|a| !matches!(a.status, EntityStatus::Stopped | EntityStatus::Error))
-        .count();
-    let active_projects = state
-        .store
-        .list_projects()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
-    let open_tasks = state
-        .store
-        .count_open_tasks()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let registered_tools = state
-        .store
-        .list_tools()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .len();
+    let store_bg = state.store.clone();
+    let (
+        infra_nodes,
+        (pending_approvals, active_agents, active_projects, open_tasks, registered_tools),
+    ) = tokio::task::spawn_blocking(move || {
+        let infra_nodes = store_bg.list_infra_snapshots()?;
+        let counts = store_bg.dashboard_overview_counts()?;
+        Ok::<_, metrodeck_store::StoreError>((infra_nodes, counts))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("overview join error: {e}")))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(DashboardOverview {
         server_time: Utc::now(),
@@ -3676,6 +3658,9 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return Ok(Json(res));
     }
+    let dispatch_lock = engine::agent_prompt_dispatch_lock(&id);
+    let _dispatch_guard = dispatch_lock.lock().await;
+
     let mut spec = state
         .store
         .get_agent_session(&id)

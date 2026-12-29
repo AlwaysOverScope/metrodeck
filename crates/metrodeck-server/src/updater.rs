@@ -3732,7 +3732,7 @@ async fn has_active_acp_turn(state: &AppState) -> bool {
     };
     for spec in sessions {
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-            if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+            if let Some(snap) = state.acp.live_meta(&spec.entity_id).await {
                 if matches!(snap.status, Some(metrodeck_protocol::EntityStatus::Working)) {
                     return true;
                 }

@@ -27,6 +27,13 @@ import {
   sanitizeTerminalPaste,
 } from '@/utils/terminalPaste';
 import {
+  clearPendingTerminalInput,
+  createPendingTerminalInputBuffer,
+  drainPendingTerminalInput,
+  enqueuePendingTerminalInput,
+  type PendingTerminalInputBuffer,
+} from '@/utils/terminalInputBuffer';
+import {
   clearScheduledWrites,
   enqueueScheduledWrite,
   flushScheduledWritesNow,
@@ -175,6 +182,7 @@ interface TerminalPane {
 }
 
 const panes = new Map<string, TerminalPane>();
+const pendingInputByAgent = new Map<string, PendingTerminalInputBuffer>();
 let resizeObs: ResizeObserver | null = null;
 let resizeRaf: number | null = null;
 let disposed = false;
@@ -206,7 +214,28 @@ function sendPaneInput(pane: TerminalPane | undefined | null, data: string): boo
     pane.ws.send(JSON.stringify({ type: 'input', data }));
     return true;
   }
+  if (
+    pane.connState === 'connecting' ||
+    (pane.ws && pane.ws.readyState === WebSocket.CONNECTING)
+  ) {
+    let buf = pendingInputByAgent.get(pane.agentId);
+    if (!buf) {
+      buf = createPendingTerminalInputBuffer();
+      pendingInputByAgent.set(pane.agentId, buf);
+    }
+    return enqueuePendingTerminalInput(buf, data);
+  }
   return false;
+}
+
+function flushPanePendingInput(pane: TerminalPane) {
+  if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (!buf) return;
+  const chunks = drainPendingTerminalInput(buf);
+  for (const data of chunks) {
+    pane.ws.send(JSON.stringify({ type: 'input', data }));
+  }
 }
 
 function sendActiveKey(data: string, withHaptic = true) {
@@ -588,6 +617,8 @@ function closePaneSocket(pane: TerminalPane) {
     }
     pane.ws = null;
   }
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (buf) clearPendingTerminalInput(buf);
 }
 
 function disposePane(pane: TerminalPane) {
@@ -758,6 +789,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       pane.peerRetries = 0;
       pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
       pane.firstByteAt = 0;
+      flushPanePendingInput(pane);
       schedulePaneHistoryFallback(pane, seq, TMUX_HISTORY_FALLBACK_MS);
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.

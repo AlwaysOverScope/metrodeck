@@ -206,6 +206,7 @@ impl PeerListenerManager {
             return;
         }
 
+        let mut bound_any = false;
         for addr in to_spawn {
             // Bind synchronously via std::net::TcpListener first so we know immediately whether
             // the interface IP is bindable and can populate `active_urls()` right away!
@@ -221,6 +222,7 @@ impl PeerListenerManager {
                     continue;
                 }
             };
+            bound_any = true;
             let url = format_url_for_addr(addr, false);
             let app = router.clone();
             let handle = rt.spawn(async move {
@@ -244,6 +246,12 @@ impl PeerListenerManager {
             if let Some(prev) = guard.tasks.insert(addr, ActivePeerTask { handle, url }) {
                 prev.handle.abort();
             }
+        }
+        // When a new non-loopback interface (e.g. Tailscale after sleep/wake) becomes bindable,
+        // invalidate cached mesh/peer routes so OIDC federation reconnects immediately.
+        if bound_any {
+            crate::net_routes::invalidate();
+            crate::peer_federation::invalidate_peer_cache();
         }
     }
 }

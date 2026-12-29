@@ -78,10 +78,14 @@ pub async fn batch_sync(
         acks.push(execute_idempotent_command(&state, cmd).await);
     }
 
-    let (raw_events, latest_seq, has_more) = state
-        .store
-        .list_events_after(req.after_seq, req.limit)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let store_sync = state.store.clone();
+    let after_seq = req.after_seq;
+    let limit = req.limit;
+    let (raw_events, latest_seq, has_more) =
+        tokio::task::spawn_blocking(move || store_sync.list_events_after(after_seq, limit))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("sync task join error: {e}")))?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let events = coalesce_catchup_events(raw_events);
 
     Ok(Json(SyncResponse {
@@ -132,15 +136,16 @@ fn build_live_sse_stream(
             loop {
                 match bs.next().await {
                     Some(Ok(ev)) => {
-                        if ev.seq > last_replayed
+                        let is_ephemeral = ev.seq == 0;
+                        if (is_ephemeral || ev.seq > last_replayed)
                             && (!local_only
                                 || ev.payload.get("_relayed_from_infra_id").is_none())
                         {
                             let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                            let frame = Event::default()
-                                .id(ev.seq.to_string())
-                                .event(ev.event_type)
-                                .data(data);
+                            let mut frame = Event::default().event(ev.event_type).data(data);
+                            if !is_ephemeral {
+                                frame = frame.id(ev.seq.to_string());
+                            }
                             return Some((Ok::<Event, Infallible>(frame), (bs, false)));
                         }
                     }
@@ -176,10 +181,13 @@ pub async fn event_stream(
 
     // Subscribe BEFORE reading backlog so zero events are lost during the handoff.
     let rx = state.store.subscribe_events();
-    let (raw_backlog, _, _) = state
-        .store
-        .list_events_after(start_after, 1000)
-        .unwrap_or_default();
+    let store_backlog = state.store.clone();
+    let (raw_backlog, _, _) =
+        tokio::task::spawn_blocking(move || store_backlog.list_events_after(start_after, 1000))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
 
     let last_replayed = raw_backlog.last().map(|e| e.seq).unwrap_or(start_after);
     let filtered_backlog: Vec<ServerEvent> = if local_only {

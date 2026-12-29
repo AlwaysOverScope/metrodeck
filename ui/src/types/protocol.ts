@@ -527,6 +527,18 @@ export interface UpsTelemetry {
   output_watts?: number | null;
 }
 
+export interface DiskTelemetry {
+  mount_point: string;
+  device?: string | null;
+  fs_type?: string | null;
+  used_gb: number;
+  total_gb: number;
+  read_mb_s?: number | null;
+  write_mb_s?: number | null;
+  io_util_pct?: number | null;
+  is_db_disk?: boolean;
+}
+
 export interface ComputeTelemetry {
   cpu_usage_pct?: number | null;
   memory_used_mb?: number | null;
@@ -536,6 +548,11 @@ export interface ComputeTelemetry {
   temperature_c?: number | null;
   uptime_sec?: number | null;
   active_vms?: number | null;
+  disks?: DiskTelemetry[];
+  io_pressure_avg10_pct?: number | null;
+  db_latency_ms?: number | null;
+  db_size_mb?: number | null;
+  event_loop_stall_ms?: number | null;
 }
 
 export interface InfraTelemetryIngest {
@@ -1730,6 +1747,7 @@ export interface ComputeHostPolicy {
   catalog_visible: boolean;
   catalog_requires_approval: boolean;
   allow_isolated_builds: boolean;
+  isolated_builds_require_approval?: boolean;
   allow_direct_ssh: boolean;
   allow_container_network: boolean;
   max_cpu_pct: number;
@@ -1820,6 +1838,8 @@ export interface ComputeCatalogEntry {
   ssh_configured: boolean;
 }
 
+export type ComputeJobPriority = 'low' | 'normal' | 'high';
+
 export interface ComputeJobRecord {
   job_id: string;
   infra_id: string;
@@ -1841,6 +1861,13 @@ export interface ComputeJobRecord {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  effective_cpus?: number | null;
+  effective_memory_mb?: number | null;
+  effective_disk_mb?: number | null;
+  priority?: ComputeJobPriority | string | null;
+  cache_volume?: string | null;
+  container_runtime?: string | null;
+  host_version?: string | null;
 }
 
 export type InfraSetupState = 'installing' | 'ready' | 'failed';

@@ -479,23 +479,33 @@ function ctxSetAsDefaultSession() {
   );
 }
 
+const inFlightInterruptByAgent = new Map<string, Promise<void>>();
+
 async function interruptActiveSession(targetEntityId?: string) {
   const entityId = targetEntityId ?? activeSession.value?.entityId;
   if (!entityId || interrupting.value) return;
   interrupting.value = true;
-  try {
-    if (localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      if (localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      await app.interruptAgent(entityId);
+      if (activeSession.value?.entityId === entityId) {
+        void fetchLiveTranscript(entityId, false);
+      }
+    } catch (err) {
+      app.addToast('danger', 'Interrupt failed', String(err));
+    } finally {
+      interrupting.value = false;
+      if (inFlightInterruptByAgent.get(entityId) === run) {
+        inFlightInterruptByAgent.delete(entityId);
+      }
     }
-    await app.interruptAgent(entityId);
-    if (activeSession.value?.entityId === entityId) {
-      void fetchLiveTranscript(entityId, false);
-    }
-  } catch (err) {
-    app.addToast('danger', 'Interrupt failed', String(err));
-  } finally {
-    interrupting.value = false;
-  }
+  })();
+  inFlightInterruptByAgent.set(entityId, run);
+  await run;
 }
 
 async function ctxForkSession() {
@@ -5592,6 +5602,56 @@ watch(
 let lastProcessedEventSeq = 0;
 let lastWatchedActiveEntityId: string | undefined;
 let lastWatchedActiveStatus: string | undefined;
+const TRANSCRIPT_RELEVANT_EVENT_TYPES = new Set([
+  'agent.transcript_updated',
+  'agent.output',
+  'agent.prompted',
+  'agent.status_changed',
+  'agent.interactive_prompt',
+  'agent.approval_responded',
+  'agent.interactive_prompt_cleared',
+]);
+
+let lastStreamTranscriptFetchAt = 0;
+let streamTranscriptThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleThrottledTranscriptRefresh(entityId: string) {
+  if (!isWorkViewActive.value || workMode.value !== 'chat' || isClientOffline()) return;
+  const elapsed = Date.now() - lastStreamTranscriptFetchAt;
+  if (elapsed >= 350) {
+    lastStreamTranscriptFetchAt = Date.now();
+    void fetchLiveTranscript(entityId, false);
+    return;
+  }
+  if (streamTranscriptThrottleTimer !== null) return;
+  streamTranscriptThrottleTimer = setTimeout(() => {
+    streamTranscriptThrottleTimer = null;
+    if (
+      isWorkViewActive.value &&
+      workMode.value === 'chat' &&
+      activeSession.value?.entityId === entityId &&
+      !isClientOffline()
+    ) {
+      lastStreamTranscriptFetchAt = Date.now();
+      void fetchLiveTranscript(entityId, false);
+    }
+  }, Math.max(50, 350 - elapsed));
+}
+
+// Live ephemeral `agent.transcript_updated` pings bump `app.transcriptVersions[entityId]`
+// without writing to SQLite or mutating `app.eventLog`; watch only the active session's counter.
+watch(
+  () => {
+    const eid = activeSession.value?.entityId;
+    return eid ? (app.transcriptVersions[eid] ?? 0) : 0;
+  },
+  (ver, prev) => {
+    const entityId = activeSession.value?.entityId;
+    if (!entityId || !ver || ver === prev) return;
+    scheduleThrottledTranscriptRefresh(entityId);
+  }
+);
+
 watch(
   [
     () => app.eventLog.length,
@@ -5622,7 +5682,9 @@ watch(
         if (latest.entity_id !== entityId) {
           continue;
         }
-        hasRelevantEventForActive = true;
+        if (TRANSCRIPT_RELEVANT_EVENT_TYPES.has(latest.event_type)) {
+          hasRelevantEventForActive = true;
+        }
         if (!latest.payload || typeof latest.payload !== 'object') {
           continue;
         }
@@ -6519,8 +6581,8 @@ function desiredPollIntervalMs(): number {
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    if (liveSse) return mobile ? 2500 : 1500;
-    return 1500;
+    if (liveSse) return mobile ? 6000 : 5000;
+    return 2000;
   }
   if (st === 'needs_input') {
     return liveSse ? 6000 : 3500;
@@ -9115,6 +9177,12 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      // If a Stop/Esc interrupt is still in flight for this session, wait for it before firing
+      // Send Now so the lagging POST /interrupt cannot overtake and cancel the newly sent item.
+      const pendingInterrupt = inFlightInterruptByAgent.get(entityId);
+      if (pendingInterrupt) {
+        await pendingInterrupt;
+      }
       const previousQueue = [...(app.agentQueues[entityId] ?? [])];
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
@@ -9730,6 +9798,12 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    // If an interrupt for this session is still in flight, wait for it to finish before firing
+    // POST /prompt so the interrupt cannot overtake and cancel the brand-new message.
+    const pendingInterrupt = inFlightInterruptByAgent.get(targetId);
+    if (pendingInterrupt) {
+      await pendingInterrupt;
+    }
     delete locallySettledIdleFp[targetId];
     suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
@@ -12753,7 +12827,6 @@ async function submitProject() {
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
     showProjectModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -12761,60 +12834,11 @@ async function submitProject() {
   }
 }
 
-// Active Project Git Status & Quick Actions (Fetch / Pull / Push / Hook up Git)
-const projectGitStatus = ref<GitStatusResponse | null>(null);
+// Active Project Git Quick Actions (Hook up Git modal)
 const gitBusyAction = ref<'status' | 'fetch' | 'pull' | 'push' | 'init' | null>(null);
 const showHookGitModal = ref(false);
 const hookGitForm = ref<ProjectGitFormState>(createDefaultGitFormState('clone'));
 const hookGitError = ref<string | null>(null);
-
-async function refreshProjectGitStatus() {
-  const pid = activeProject.value?.id;
-  if (!pid || pid.startsWith('offline_') || app.syncState === 'offline') {
-    projectGitStatus.value = null;
-    return;
-  }
-  try {
-    projectGitStatus.value = await app.projectGitStatus(pid);
-  } catch {
-    projectGitStatus.value = null;
-  }
-}
-
-watch(
-  [() => activeProject.value?.id, () => activeProject.value?.workspace_seed],
-  () => {
-    if (!isWorkViewActive.value) return;
-    void refreshProjectGitStatus();
-  },
-  { immediate: true }
-);
-
-async function runProjectGitAction(action: 'fetch' | 'pull' | 'push') {
-  const pid = activeProject.value?.id;
-  if (!pid || gitBusyAction.value) return;
-  gitBusyAction.value = action;
-  try {
-    if (action === 'fetch') await app.projectGitFetch(pid);
-    else if (action === 'pull') await app.projectGitPull(pid);
-    else await app.projectGitPush(pid);
-    await refreshProjectGitStatus();
-  } catch (err) {
-    app.addToast(
-      'danger',
-      `Git ${action} failed`,
-      err instanceof Error ? err.message : String(err)
-    );
-  } finally {
-    gitBusyAction.value = null;
-  }
-}
-
-function openHookGitModal() {
-  hookGitForm.value = createDefaultGitFormState('clone');
-  hookGitError.value = null;
-  showHookGitModal.value = true;
-}
 
 async function submitHookGit() {
   const pid = activeProject.value?.id;
@@ -12825,7 +12849,6 @@ async function submitHookGit() {
   try {
     await app.projectGitInit(pid, setup);
     showHookGitModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     hookGitError.value = err instanceof Error ? err.message : String(err);
   } finally {

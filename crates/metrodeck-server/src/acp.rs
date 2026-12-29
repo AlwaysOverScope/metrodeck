@@ -131,6 +131,15 @@ pub struct AcpLiveSnapshot {
     pub activity: Option<AgentActivityInfo>,
 }
 
+/// Lightweight live status/activity view of an ACP session without cloning `messages`.
+#[derive(Debug, Clone)]
+pub struct AcpLiveMeta {
+    pub session_id: Option<String>,
+    pub interactive_prompt: Option<InteractivePromptInfo>,
+    pub status: Option<EntityStatus>,
+    pub activity: Option<AgentActivityInfo>,
+}
+
 pub struct AcpSessionHandle {
     pub agent_id: String,
     pub project_id: Option<String>,
@@ -203,6 +212,9 @@ pub struct AcpSessionHandle {
     /// True while `session/load` is in flight so replayed historical `session/update` frames are
     /// ignored instead of being stamped with `Utc::now()` at the bottom of the live transcript.
     loading_session: AtomicBool,
+    /// True while `cancel_turn` is unwinding an active turn so concurrent `steer_active_turn`
+    /// calls reject cleanly instead of steering into a dying / `watcher_gen`-invalidated turn.
+    cancelling_turn: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -725,6 +737,29 @@ impl AcpManager {
         })
     }
 
+    /// Lightweight status/activity metadata without deep-cloning the full `messages` transcript.
+    pub async fn live_meta(&self, agent_id: &str) -> Option<AcpLiveMeta> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        if let Some(handle) = handle {
+            if !handle.closed.load(Ordering::Relaxed) {
+                let guard = handle.live.lock().await;
+                return Some(AcpLiveMeta {
+                    session_id: guard.acp_session_id.clone(),
+                    interactive_prompt: guard.pending_permission.as_ref().map(|p| p.info.clone()),
+                    status: guard.status,
+                    activity: guard.activity.clone(),
+                });
+            }
+        }
+        let retained = self.retained.read().await;
+        retained.get(agent_id).map(|r| AcpLiveMeta {
+            session_id: r.session_id.clone(),
+            interactive_prompt: None,
+            status: r.status,
+            activity: None,
+        })
+    }
+
     /// Whether a live (non-closed) child is still registered for this agent.
     ///
     /// Distinct from `live_snapshot`, which deliberately keeps serving the transcript after the
@@ -738,14 +773,21 @@ impl AcpManager {
             .unwrap_or(false)
     }
 
-    /// Keep an agent's transcript after its child exits.
+    /// Keep an agent's transcript after its child exits (bounded to 32 retained sessions).
     async fn retain_transcript(&self, handle: &Arc<AcpSessionHandle>) {
+        const MAX_RETAINED_SESSIONS: usize = 32;
         let guard = handle.live.lock().await;
         if guard.messages.is_empty() {
             return;
         }
         let start = guard.messages.len().saturating_sub(RETAINED_MESSAGE_LIMIT);
-        self.retained.write().await.insert(
+        let mut retained = self.retained.write().await;
+        if retained.len() >= MAX_RETAINED_SESSIONS && !retained.contains_key(&handle.agent_id) {
+            if let Some(evict_key) = retained.keys().next().cloned() {
+                retained.remove(&evict_key);
+            }
+        }
+        retained.insert(
             handle.agent_id.clone(),
             RetainedTranscript {
                 session_id: guard.acp_session_id.clone(),
@@ -951,6 +993,7 @@ impl AcpManager {
             last_frame_at: Mutex::new(Instant::now()),
             stderr_tail: Mutex::new(String::new()),
             loading_session: AtomicBool::new(false),
+            cancelling_turn: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
@@ -1178,7 +1221,7 @@ impl AcpManager {
         };
         drop(pending_guard);
 
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.to_string()),
             handle.project_id.clone(),
@@ -1192,6 +1235,7 @@ impl AcpManager {
         );
 
         let turn_timeout = self.turn_timeout().await;
+        handle.cancelling_turn.store(false, Ordering::SeqCst);
         let mut timed_out = false;
         let turn_res: Result<String, String> = match handle.protocol {
             AcpProtocolKind::StandardAcp => {
@@ -1404,7 +1448,7 @@ impl AcpManager {
                                             );
                                         }
                                         _ = &mut notified => true,
-                                        _ = tokio::time::sleep(Duration::from_millis(400)) => false,
+                                        _ = tokio::time::sleep(Duration::from_millis(1500)) => false,
                                     }
                                 };
 
@@ -1496,6 +1540,8 @@ impl AcpManager {
                 }
             }
         };
+
+        handle.cancelling_turn.store(false, Ordering::SeqCst);
 
         match turn_res {
             Ok(stop_reason) => {
@@ -1805,6 +1851,7 @@ impl AcpManager {
                 handle.steered_prompt_rpcs.lock().await.clear();
                 if let Some(cancelled_rpc_id) = handle.active_turn_rpc_id().await {
                     cancelled_turn = true;
+                    handle.cancelling_turn.store(true, Ordering::SeqCst);
                     if !sid.is_empty() {
                         handle
                             .send_notification("session/cancel", json!({ "sessionId": sid }))
@@ -1836,7 +1883,24 @@ impl AcpManager {
                 // sending it while idle in `WaitingOnSubagents` cancels running subagents.
                 handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
                 handle.buffered_claude_results.lock().await.clear();
-                if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                let maybe_tx = {
+                    let mut waiter_guard = handle.turn_waiter.lock().await;
+                    if let Some(tx) = waiter_guard.take() {
+                        // Push stale credit BEFORE dropping `turn_waiter` and BEFORE awaiting
+                        // stdin write so a `result` landing on stdout during the write consumes
+                        // this credit instead of leaving an orphan credit to swallow Prompt 2.
+                        handle.cancelling_turn.store(true, Ordering::SeqCst);
+                        handle
+                            .stale_turn_results
+                            .lock()
+                            .await
+                            .push(Instant::now() + STALE_TURN_CREDIT_TTL);
+                        Some(tx)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tx) = maybe_tx {
                     cancelled_turn = true;
                     let req_id = format!("int-{}", Utc::now().timestamp_millis());
                     let _ = handle
@@ -1846,20 +1910,29 @@ impl AcpManager {
                             "request": { "subtype": "interrupt" }
                         }))
                         .await;
-                    // The child still emits a trailing `result` for the turn we just resolved
-                    // locally; mark it so it can never complete a *newer* turn instead.
-                    handle
-                        .stale_turn_results
-                        .lock()
-                        .await
-                        .push(Instant::now() + STALE_TURN_CREDIT_TTL);
                     let _ = tx.send(Ok((String::new(), "cancelled".into())));
                 }
             }
             AcpProtocolKind::CodexAppServer => {
-                let waiter = handle.turn_waiter.lock().await.take();
+                let waiter = {
+                    let mut waiter_guard = handle.turn_waiter.lock().await;
+                    let w = waiter_guard.take();
+                    if w.is_some() {
+                        // Push stale credit BEFORE awaiting `turn/interrupt` RPC so Codex's
+                        // `turn/completed` arriving during the RPC consumes this credit instead
+                        // of leaving an orphan credit that later swallows Prompt 2's completion.
+                        handle.cancelling_turn.store(true, Ordering::SeqCst);
+                        handle
+                            .stale_turn_results
+                            .lock()
+                            .await
+                            .push(Instant::now() + STALE_TURN_CREDIT_TTL);
+                    }
+                    w
+                };
                 if active_turn_id.is_some() || waiter.is_some() {
                     cancelled_turn = true;
+                    handle.cancelling_turn.store(true, Ordering::SeqCst);
                     if !sid.is_empty() {
                         if let Some(tid) = active_turn_id {
                             let _ = handle
@@ -1872,11 +1945,6 @@ impl AcpManager {
                         }
                     }
                     if let Some(tx) = waiter {
-                        handle
-                            .stale_turn_results
-                            .lock()
-                            .await
-                            .push(Instant::now() + STALE_TURN_CREDIT_TTL);
                         let _ = tx.send(Ok((String::new(), "cancelled".into())));
                     }
                 }
@@ -1986,14 +2054,23 @@ impl AcpManager {
                 }
             }
             AcpProtocolKind::ClaudeStreamJson => {
-                if handle.turn_waiter.lock().await.is_none() {
-                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                if handle.cancelling_turn.load(Ordering::SeqCst) {
+                    return Ok(AcpMidTurnSteerOutcome::Rejected(
+                        "active turn is cancelling".into(),
+                    ));
                 }
-                // Stage user message and increment BEFORE writing stdin so post-steer frames
-                // always open a new assistant bubble below `User2` and a racing `result` #1
-                // triggers the follow-up settle window.
-                let staged = stage_steered_user_message(&handle, &parsed, clean_cmd_id).await;
-                handle.claude_mid_turn_steers.fetch_add(1, Ordering::SeqCst);
+                // Hold `turn_waiter` across the active check and `claude_mid_turn_steers` increment
+                // so a racing `result` frame on stdout cannot complete & exit the turn runner
+                // between checking `turn_waiter.is_some()` and bumping `claude_mid_turn_steers`.
+                let staged = {
+                    let waiter_guard = handle.turn_waiter.lock().await;
+                    if waiter_guard.is_none() {
+                        return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                    }
+                    handle.claude_mid_turn_steers.fetch_add(1, Ordering::SeqCst);
+                    drop(waiter_guard);
+                    stage_steered_user_message(&handle, &parsed, clean_cmd_id).await
+                };
                 let content = parsed.to_claude_content_blocks();
                 let user_msg = json!({
                     "type": "user",
@@ -2011,6 +2088,20 @@ impl AcpManager {
                 Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
             }
             AcpProtocolKind::StandardAcp => {
+                if handle.cancelling_turn.load(Ordering::SeqCst) {
+                    return Ok(AcpMidTurnSteerOutcome::Rejected(
+                        "active turn is cancelling".into(),
+                    ));
+                }
+                // Enter the steer gate BEFORE reading `active_turn_rpc_id` so the active turn
+                // runner cannot finish, see `standard_acp_steer_in_flight == 0`, and exit between
+                // the read and pushing the steered RPC (which would orphan the steered prompt).
+                let _steer_gate = StandardAcpSteerGateGuard::enter(&handle);
+                if handle.cancelling_turn.load(Ordering::SeqCst) {
+                    return Ok(AcpMidTurnSteerOutcome::Rejected(
+                        "active turn is cancelling".into(),
+                    ));
+                }
                 let Some(orig_rpc_id) = handle.active_turn_rpc_id().await else {
                     return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
                 };
@@ -2018,8 +2109,6 @@ impl AcpManager {
                 if sid.trim().is_empty() {
                     return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
                 }
-
-                let _steer_gate = StandardAcpSteerGateGuard::enter(&handle);
                 // Stage the user message BEFORE sending the concurrent `session/prompt` so
                 // `session/update` chunks emitted immediately after steering always start a fresh
                 // assistant message below `User2`. Rolled back cleanly if rejected.
@@ -2098,13 +2187,17 @@ impl AcpManager {
                     None => {
                         // `new_rpc_id` stayed open (accepted as the steered turn!). Hand it off
                         // to the active turn runner so it awaits `new_rpc_id` once `orig_rpc_id`
-                        // unwinds, and update `active_turn_rpc` so a later Stop/cancel targets it.
+                        // unwinds. Do NOT overwrite `active_turn_rpc` while `orig_rpc_id` is still
+                        // pending (so `cancel_turn`'s 10s watchdog for `orig_rpc_id` stays armed;
+                        // `run_prompt_with_command_id` promotes `active_turn_rpc` on handoff).
                         handle
                             .steered_prompt_rpcs
                             .lock()
                             .await
                             .push_back((new_rpc_id, new_rx));
-                        *handle.active_turn_rpc.lock().await = Some(new_rpc_id);
+                        if !handle.pending_rpcs.lock().await.contains_key(&orig_rpc_id) {
+                            *handle.active_turn_rpc.lock().await = Some(new_rpc_id);
+                        }
                         emit_steered_transcript_updated(state, &handle);
                         Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
                     }
@@ -2765,7 +2858,7 @@ async fn rollback_steered_user_message(
 }
 
 fn emit_steered_transcript_updated(state: &AppState, handle: &Arc<AcpSessionHandle>) {
-    let _ = state.store.append_event(
+    let _ = state.store.broadcast_ephemeral_event(
         "agent.transcript_updated",
         Some(handle.agent_id.clone()),
         handle.project_id.clone(),
@@ -3235,7 +3328,7 @@ async fn maybe_emit_stream_sse(
         *last_sse_emit = Instant::now();
         *last_emitted_activity = current_activity.clone();
         *handle.last_stream_emit.lock().await = Instant::now();
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
             handle.project_id.clone(),
@@ -3291,7 +3384,7 @@ async fn acp_turn_keepalive_loop(state: AppState, handle: Arc<AcpSessionHandle>)
             }
             *last = Instant::now();
         }
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
             handle.project_id.clone(),
@@ -5788,16 +5881,9 @@ for line in sys.stdin:
         let s1 = state.clone();
         let turn = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "go").await });
 
-        // Let the lead-in land, then watch the silent stretch.
+        // Let the lead-in land, then subscribe to live SSE events and watch the silent stretch.
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let baseline_seq = state
-            .store
-            .list_events_for_entity(agent_id, 2000)
-            .unwrap()
-            .iter()
-            .map(|e| e.seq)
-            .max()
-            .unwrap_or(0);
+        let mut live_rx = state.store.subscribe_events();
         tokio::time::sleep(Duration::from_secs(6)).await;
 
         // The turn is still running and must still say so.
@@ -5807,11 +5893,14 @@ for line in sys.stdin:
             Some(EntityStatus::Working),
             "a silent reasoning stretch is still a running turn"
         );
-        let during = state.store.list_events_for_entity(agent_id, 2000).unwrap();
-        let fresh: Vec<_> = during
-            .iter()
-            .filter(|e| e.seq > baseline_seq && e.event_type == "agent.transcript_updated")
-            .collect();
+        let mut fresh = Vec::new();
+        while let Ok(ev) = live_rx.try_recv() {
+            if ev.entity_id.as_deref() == Some(agent_id)
+                && ev.event_type == "agent.transcript_updated"
+            {
+                fresh.push(ev);
+            }
+        }
         assert!(
             !fresh.is_empty(),
             "a working session silent for >5s must re-announce itself; chat has no other \

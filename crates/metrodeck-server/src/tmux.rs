@@ -62,7 +62,70 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
-#[cfg(test)]
+/// Returns `true` when `path` looks like a Cargo unit/integration test harness binary
+/// (classic `.../deps/<name>-<16hex>[.exe]` OR newer Cargo `.../build/<pkg>/<16hex>/out/<name>-<16hex>[.exe]`),
+/// and `false` for real `metrodeck-*` / `ae-*` production binaries (even when launched via `cargo run`).
+pub(crate) fn is_cargo_test_binary_path(path: &std::path::Path) -> bool {
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let parent_is_cargo_test_dir = parent_name.eq_ignore_ascii_case("deps")
+        || parent_name.eq_ignore_ascii_case("out");
+    if !parent_is_cargo_test_dir {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    let low = stem.to_ascii_lowercase();
+    if low == "metrodeck-daemon"
+        || low == "ae-daemon"
+        || low == "metrodeck-infra"
+        || low == "metrodeck-pty"
+        || low == "metrodeck-server"
+    {
+        return false;
+    }
+    let Some((_, suffix)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when running inside `cargo test` (either unit tests compiled with `#[cfg(test)]`
+/// OR integration tests in `tests/*.rs` that link `metrodeck_server` without `#[cfg(test)]`).
+///
+/// Unless `METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS=1` is explicitly set, Cargo test processes are
+/// automatically isolated from the host's live `tmux` server and `metrodeck-pty` sidecar so
+/// tests can never inject messages or spawn/kill sessions in the operator's live sessions.
+pub(crate) fn is_cargo_test_binary() -> bool {
+    if std::env::var("METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if cfg!(test) {
+        return true;
+    }
+    static IS_TEST_BIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TEST_BIN.get_or_init(|| {
+        if std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+            return true;
+        }
+        std::env::current_exe()
+            .map(|p| is_cargo_test_binary_path(&p))
+            .unwrap_or(false)
+    })
+}
+
 fn default_isolated_test_tmux_socket() -> String {
     static TEST_SOCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEST_SOCK
@@ -92,9 +155,10 @@ fn default_isolated_test_tmux_socket() -> String {
 /// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
 /// isolated from user tmux sessions.
 ///
-/// Under `#[cfg(test)]`, defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with
-/// automatic `kill-server` cleanup on exit so `cargo test` can never leak sessions into the host's
-/// default live tmux server.
+/// Under `cargo test` (both `#[cfg(test)]` unit tests AND integration tests in `tests/*.rs`),
+/// defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with automatic
+/// `kill-server` cleanup on exit so `cargo test` can never leak sessions or send keystrokes
+/// into the host's default live tmux server.
 pub fn tmux_socket_name() -> Option<String> {
     if let Some(explicit) = std::env::var("AE_TMUX_SOCKET")
         .ok()
@@ -103,14 +167,10 @@ pub fn tmux_socket_name() -> Option<String> {
     {
         return Some(explicit);
     }
-    #[cfg(test)]
-    {
+    if is_cargo_test_binary() {
         return Some(default_isolated_test_tmux_socket());
     }
-    #[cfg(not(test))]
-    {
-        None
-    }
+    None
 }
 
 /// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
@@ -1744,23 +1804,36 @@ pub async fn send_prompt_to_tmux(
         .await
         .unwrap_or_default();
 
+    let recently_interrupted =
+        was_recently_interrupted(agent_id, std::time::Duration::from_secs(5));
+
     // Unlike Claude Code, AGY's TUI cannot accept a follow-up submission while its executor is
     // still running the previous turn — pasting + Enter while busy triggers
     // `Failed to send message: executor has not processed the previous input yet` and drops the
-    // input. Give a brief grace wait in case a prior turn/interrupt is just finishing; if AGY is
-    // still busy, signal `TMUX_EXECUTOR_BUSY_PREFIX` so the caller waits/retries cleanly.
-    if !created && matches!(runtime, AgentRuntime::Agy) && crate::engine::pane_looks_busy(&before) {
+    // input. Likewise, right after a fast interrupt on Claude/Codex, the TUI can still be tearing
+    // down its previous turn and restoring the interrupted draft into `❯ `; pasting into that
+    // window swallows or corrupts the next message. Wait briefly for busy chrome to clear first.
+    if !created
+        && (matches!(runtime, AgentRuntime::Agy) || recently_interrupted)
+        && crate::engine::pane_looks_busy(&before)
+    {
         let mut still_busy = true;
         for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             if let Ok(fresh) =
                 capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
             {
                 before = fresh;
                 if !crate::engine::pane_looks_busy(&before) {
                     still_busy = false;
-                    // Give AGY's executor a short beat to release its turn lock after busy chrome clears.
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    // Give the TUI a short beat to release its turn lock / render any restored
+                    // draft so `classify_pre_paste_input_box` below clears it cleanly.
+                    let post_clear_ms = if matches!(runtime, AgentRuntime::Agy) {
+                        350
+                    } else {
+                        220
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(post_clear_ms)).await;
                     if let Ok(settled) =
                         capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
                             .await
@@ -1771,7 +1844,9 @@ pub async fn send_prompt_to_tmux(
                 }
             }
         }
-        if still_busy {
+        if !still_busy {
+            clear_recent_interrupt(agent_id);
+        } else if matches!(runtime, AgentRuntime::Agy) {
             tracing::warn!(
                 agent_id = %agent_id,
                 tmux_session = %session_name,
@@ -1781,6 +1856,8 @@ pub async fn send_prompt_to_tmux(
                 "{TMUX_EXECUTOR_BUSY_PREFIX} AGY tmux pane `{session_name}` is still processing the previous input"
             ));
         }
+    } else if recently_interrupted {
+        clear_recent_interrupt(agent_id);
     }
     let (image_paths, raw_caption) = split_attached_images(prompt);
     let caption = effective_image_caption(&runtime, &raw_caption);
@@ -4791,9 +4868,98 @@ async fn ensure_tmux_session_inner(
     })
 }
 
+fn last_tmux_interrupt_map() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_live_ws_input_map() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_session_key(session_name: &str) -> &str {
+    let trimmed = session_name.trim().trim_start_matches('=');
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
+/// Record that an operator sent live keystrokes or pasted text directly over a terminal WebSocket.
+pub(crate) fn record_live_ws_input(session_name: &str) {
+    let key = normalize_session_key(session_name);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = last_live_ws_input_map().lock() {
+        guard.insert(key.to_string(), std::time::Instant::now());
+    }
+}
+
+pub(crate) fn ws_input_arrived_since(session_name: &str, since: std::time::Instant) -> bool {
+    let key = normalize_session_key(session_name);
+    last_live_ws_input_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(key).copied())
+        .is_some_and(|at| at >= since)
+}
+
+pub(crate) fn record_tmux_interrupt(agent_id: &str) {
+    if let Ok(mut guard) = last_tmux_interrupt_map().lock() {
+        guard.insert(agent_id.to_string(), std::time::Instant::now());
+    }
+}
+
+pub(crate) fn was_recently_interrupted(agent_id: &str, window: std::time::Duration) -> bool {
+    last_tmux_interrupt_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(agent_id).copied())
+        .is_some_and(|at| at.elapsed() <= window)
+}
+
+pub(crate) fn clear_recent_interrupt(agent_id: &str) {
+    if let Ok(mut guard) = last_tmux_interrupt_map().lock() {
+        guard.remove(agent_id);
+    }
+}
+
+/// Never clear the TUI input box after an interrupt unless a follow-up Force Send specifically
+/// requested it AND no live terminal WebSocket input arrived after the interrupt started.
+pub(crate) fn should_clear_tui_draft_after_interrupt(
+    clear_restored_draft: bool,
+    ws_input_since_interrupt: bool,
+) -> bool {
+    clear_restored_draft && !ws_input_since_interrupt
+}
+
 /// Send a graceful turn-interrupt signal to an active agent tmux session without killing
 /// the session itself (`Escape` for AGY & Claude TUIs, `Ctrl+C` for Codex / custom shells).
+///
+/// Standalone interrupts (`POST /api/v1/agents/{id}/interrupt`) return immediately after sending
+/// the interrupt key without sleeping and clearing the input box, so a user who interrupts fast
+/// and immediately pastes their next message into the terminal never has that message wiped.
 pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<bool, String> {
+    interrupt_tmux_session_inner(state, agent_id, false).await
+}
+
+/// Interrupt an active agent tmux session immediately before a Force Send (`immediate: true`)
+/// paste, clearing any Escape-restored prior prompt unless live terminal input arrived in the
+/// meantime. Serialized with `tmux_send_lock(agent_id)` so it can never race `send_prompt_to_tmux`.
+pub async fn interrupt_tmux_session_for_steer(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<bool, String> {
+    interrupt_tmux_session_inner(state, agent_id, true).await
+}
+
+async fn interrupt_tmux_session_inner(
+    state: &AppState,
+    agent_id: &str,
+    clear_restored_draft: bool,
+) -> Result<bool, String> {
+    let lock = tmux_send_lock(agent_id);
+    let _guard = lock.lock().await;
+
     let spec = state
         .store
         .get_agent_session(agent_id)
@@ -4807,6 +4973,7 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
         return Ok(false);
     }
 
+    let interrupt_started_at = std::time::Instant::now();
     let exact_target = exact_tmux_pane_target(&sess_name);
     let ok = if is_session_in_pty(&sess_name, exec_target).await {
         match spec.runtime {
@@ -4834,19 +5001,35 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
         out.status.success()
     };
 
-    // Claude Code (and AGY) abort the active turn asynchronously on `Escape` and — in Claude Code —
-    // restore the interrupted prompt right back into the `❯ ` input box. Wait briefly for busy
-    // chrome to clear and clear any restored draft so a follow-up Force Send never appends Prompt 2
-    // onto the end of Prompt 1 (`<prompt 1><prompt 2>`).
-    if ok && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
+    if ok {
+        record_tmux_interrupt(agent_id);
+    }
+
+    // For Force Send (`clear_restored_draft = true`), Claude Code & AGY abort asynchronously on
+    // `Escape` and Claude Code restores the interrupted prompt right back into the `❯ ` input box.
+    // Wait briefly for busy chrome to clear and clear any restored draft ONLY if no live terminal
+    // WebSocket input arrived after we sent Escape (so a user pasting directly into the terminal
+    // never loses their message). Standalone Stop/Esc skips this loop completely — `send_prompt_to_tmux`
+    // handles any restored draft cleanly right before a Chat paste.
+    if ok && clear_restored_draft && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy)
+    {
         let mut settled_pane: Option<String> = None;
         for _ in 0..10 {
+            if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                return Ok(ok);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                return Ok(ok);
+            }
             if let Ok(pane) = capture_pane_plain_for(&exact_target, exec_target, exec_distro).await
             {
                 if !crate::engine::pane_looks_busy(&pane) {
                     // Brief beat so Claude Code finishes re-rendering any restored draft in `❯ `.
                     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    if ws_input_arrived_since(&sess_name, interrupt_started_at) {
+                        return Ok(ok);
+                    }
                     settled_pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
                         .await
                         .ok()
@@ -4856,10 +5039,20 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
                 settled_pane = Some(pane);
             }
         }
-        if let Some(ref pane) = settled_pane {
-            if !extract_non_empty_input_box_draft_lines(pane).is_empty() {
-                clear_non_empty_tui_draft_for(&exact_target, &spec.runtime, exec_target, exec_distro)
+        if should_clear_tui_draft_after_interrupt(
+            clear_restored_draft,
+            ws_input_arrived_since(&sess_name, interrupt_started_at),
+        ) {
+            if let Some(ref pane) = settled_pane {
+                if !extract_non_empty_input_box_draft_lines(pane).is_empty() {
+                    clear_non_empty_tui_draft_for(
+                        &exact_target,
+                        &spec.runtime,
+                        exec_target,
+                        exec_distro,
+                    )
                     .await;
+                }
             }
         }
     }
@@ -8267,6 +8460,7 @@ async fn handle_tmux_ws(
                                         continue;
                                     }
                                     WsClientControl::Input { data } => {
+                                        record_live_ws_input(&session_name);
                                         let _ = writer.write_all(data.as_bytes());
                                         let _ = writer.flush();
                                         continue;
@@ -8326,10 +8520,12 @@ async fn handle_tmux_ws(
                                 }
                             }
                         }
+                        record_live_ws_input(&session_name);
                         let _ = writer.write_all(s.as_bytes());
                         let _ = writer.flush();
                     }
                     Message::Binary(bin) => {
+                        record_live_ws_input(&session_name);
                         let _ = writer.write_all(&bin);
                         let _ = writer.flush();
                     }
@@ -10223,5 +10419,70 @@ Do you want to proceed?
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_interrupt_never_clears_draft_on_standalone_or_after_live_terminal_input() {
+        use super::{
+            clear_recent_interrupt, record_live_ws_input, record_tmux_interrupt,
+            should_clear_tui_draft_after_interrupt, was_recently_interrupted,
+            ws_input_arrived_since,
+        };
+        assert!(!should_clear_tui_draft_after_interrupt(false, false));
+        assert!(!should_clear_tui_draft_after_interrupt(false, true));
+        assert!(!should_clear_tui_draft_after_interrupt(true, true));
+        assert!(should_clear_tui_draft_after_interrupt(true, false));
+
+        let agent_id = format!("agt-fast-int-{}", uuid::Uuid::now_v7().simple());
+        assert!(!was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+        record_tmux_interrupt(&agent_id);
+        assert!(was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+        clear_recent_interrupt(&agent_id);
+        assert!(!was_recently_interrupted(
+            &agent_id,
+            std::time::Duration::from_secs(5)
+        ));
+
+        let sess = format!("ae-ws-input-{}", uuid::Uuid::now_v7().simple());
+        let before = std::time::Instant::now();
+        assert!(!ws_input_arrived_since(&sess, before));
+        record_live_ws_input(&format!("={sess}:0.0"));
+        assert!(ws_input_arrived_since(&sess, before));
+    }
+
+    #[test]
+    fn cargo_test_binary_path_matches_deps_harness_and_rejects_real_daemons() {
+        use std::path::Path;
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/compute_infra-0123456789abcdef"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/build/metrodeck-server/6a4fe248c105dbad/out/compute_infra-6a4fe248c105dbad"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/release/deps/metrodeck_server-fedcba9876543210.exe"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/usr/local/bin/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/metrodeck-daemon"
+        )));
+        assert!(
+            super::tmux_socket_name()
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "unit tests must always use an isolated tmux socket"
+        );
     }
 }
