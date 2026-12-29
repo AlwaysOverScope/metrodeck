@@ -1839,11 +1839,48 @@ async fn reap_stray_tmux_pane_for_acp_session(
     );
 }
 
+fn last_idle_reconcile_activity_map() -> &'static Mutex<HashMap<String, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a healthy `Idle` tmux session can skip `capture-pane` / JSONL harvest & reconcile on
+/// this supervisor tick because its tmux pane activity timestamp has not changed since the last
+/// pass and its `conversation_id` is already persisted.
+fn should_skip_unchanged_idle_tmux_work(
+    spec: &AgentSessionSpec,
+    manifest_entry: Option<&RecoveryEntry>,
+    live: Option<&LivePaneSnapshot>,
+    prev_activity_secs: Option<u64>,
+) -> bool {
+    if spec.status != EntityStatus::Idle {
+        return false;
+    }
+    let Some(pane) = live else {
+        return false;
+    };
+    if pane.activity_secs == 0 || prev_activity_secs != Some(pane.activity_secs) {
+        return false;
+    }
+    let has_conv = spec
+        .conversation_id
+        .as_deref()
+        .or_else(|| manifest_entry.and_then(|e| e.conversation_id.as_deref()))
+        .is_some_and(|c| !c.trim().is_empty());
+    has_conv
+}
+
 pub async fn run_supervisor_pass(state: &AppState) {
-    let live_map = list_live_tmux_sessions().await;
     let Ok(sessions) = state.store.list_agent_sessions() else {
         return;
     };
+    if sessions.is_empty() {
+        if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+            guard.clear();
+        }
+        return;
+    }
+    let live_map = list_live_tmux_sessions().await;
 
     let manifest = {
         let state_bg = state.clone();
@@ -1856,6 +1893,8 @@ pub async fn run_supervisor_pass(state: &AppState) {
     let policy = CrashRecoveryPolicy::default();
     let now = now_secs();
     let mut pending_patches: Vec<SupervisorManifestPatch> = Vec::new();
+    let live_entity_ids: HashSet<String> =
+        sessions.iter().map(|s| s.entity_id.clone()).collect();
 
     for mut spec in sessions {
         // ACP-transport sessions run over direct structured stdio (never tmux); never spawn or
@@ -1880,12 +1919,29 @@ pub async fn run_supervisor_pass(state: &AppState) {
             if !snap.pane_dead && is_bare_shell_command(&snap.current_command) {
                 snap.is_unauth_shell = tmux_session_is_unauth_shell(&sess_name).await;
                 if !snap.is_unauth_shell {
-                    has_descendant = has_live_agent_descendant(snap.pane_pid, &spec.runtime);
+                    let pane_pid = snap.pane_pid;
+                    let runtime = spec.runtime.clone();
+                    has_descendant = tokio::task::spawn_blocking(move || {
+                        has_live_agent_descendant(pane_pid, &runtime)
+                    })
+                    .await
+                    .unwrap_or(false);
                 }
             }
         }
 
         let health = classify_pane_health(&spec.runtime, live_snap.as_ref(), has_descendant);
+        let prev_idle_activity = last_idle_reconcile_activity_map()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&spec.entity_id).copied());
+        let skip_unchanged_idle = health == PaneHealth::Healthy
+            && should_skip_unchanged_idle_tmux_work(
+                &spec,
+                manifest_entry,
+                live_snap.as_ref(),
+                prev_idle_activity,
+            );
 
         if health == PaneHealth::Healthy {
             // Reset crash streak after sustained healthy runtime; heal Degraded back to Idle.
@@ -1905,10 +1961,12 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     json!({ "status": EntityStatus::Idle, "reason": "crash_streak_cleared" }),
                 );
             }
-            // Always harvest latest conversation ID & mode while tmux is healthy, batching the
-            // manifest flush to a single atomic write at the end of the supervisor pass.
-            if let Some(patch) = harvest_live_session_patch(state, &spec, &sess_name).await {
-                pending_patches.push(patch);
+            // Harvest latest conversation ID & mode whenever the pane is non-idle, missing a
+            // persisted conversation ID, or has observed new tmux activity since the last pass.
+            if !skip_unchanged_idle {
+                if let Some(patch) = harvest_live_session_patch(state, &spec, &sess_name).await {
+                    pending_patches.push(patch);
+                }
             }
         } else {
             // Inspect whether this crashed / missing / exited-to-shell session should auto-recover.
@@ -2059,12 +2117,26 @@ pub async fn run_supervisor_pass(state: &AppState) {
             }
         }
 
-        // Reconcile live healthy tmux sessions (including `Idle` sessions that woke up reactively
-        // or survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
+        // Reconcile live healthy tmux sessions (skipping unchanged idle panes that already have a
+        // durable conversation ID) and self-heal stale `Working` / `WaitingOnSubagents` /
         // `NeedsInput` sessions even if their tmux session already exited/became dormant.
-        if health == PaneHealth::Healthy || spec.status.heals_when_stale()
+        if (health == PaneHealth::Healthy && !skip_unchanged_idle)
+            || spec.status.heals_when_stale()
         {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
+        }
+
+        if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+            if health == PaneHealth::Healthy
+                && spec.status == EntityStatus::Idle
+                && live_snap.as_ref().is_some_and(|p| p.activity_secs > 0)
+            {
+                if let Some(ref p) = live_snap {
+                    guard.insert(spec.entity_id.clone(), p.activity_secs);
+                }
+            } else {
+                guard.remove(&spec.entity_id);
+            }
         }
 
         let Some(live) = live_snap.filter(|_| health == PaneHealth::Healthy) else {
@@ -2117,6 +2189,10 @@ pub async fn run_supervisor_pass(state: &AppState) {
                 }
             }
         }
+    }
+
+    if let Ok(mut guard) = last_idle_reconcile_activity_map().lock() {
+        guard.retain(|id, _| live_entity_ids.contains(id));
     }
 
     flush_supervisor_manifest_patches(state, pending_patches).await;
@@ -3648,5 +3724,58 @@ for raw in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unchanged_idle_tmux_session_skips_redundant_capture_and_harvest() {
+        let mut spec = dummy_spec("agt-idle", AgentRuntime::Claude, EntityStatus::Idle);
+        spec.conversation_id = Some("conv-123".into());
+        let pane = LivePaneSnapshot {
+            pane_pid: 1234,
+            pane_dead: false,
+            current_command: "claude".into(),
+            attached: 0,
+            activity_secs: 1_700_000_100,
+            is_unauth_shell: false,
+        };
+
+        // First observation (no cached timestamp) must still run harvest + reconcile.
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            None
+        ));
+        // Unchanged activity_secs on an idle session with persisted conversation_id skips work.
+        assert!(should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
+        // Any new tmux pane activity immediately wakes harvest + reconcile.
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_090)
+        ));
+        // Missing conversation_id must still harvest even when idle.
+        spec.conversation_id = None;
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
+        // Working sessions never skip reconcile.
+        spec.conversation_id = Some("conv-123".into());
+        spec.status = EntityStatus::Working;
+        assert!(!should_skip_unchanged_idle_tmux_work(
+            &spec,
+            None,
+            Some(&pane),
+            Some(1_700_000_100)
+        ));
     }
 }

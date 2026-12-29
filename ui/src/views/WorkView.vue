@@ -72,7 +72,11 @@ import {
   browserScrollWorkTiming,
   createScrollWorkScheduler,
 } from '@/utils/scrollWorkScheduler';
-import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
+import {
+  backgroundPillCompactLabel,
+  backgroundPillLabel,
+  splitBackgroundActivity,
+} from '@/utils/backgroundActivity';
 import { sendProgress } from '@/utils/sendProgress';
 import {
   computeProgressRingMetrics,
@@ -6552,9 +6556,14 @@ function scheduleTranscriptPoll() {
       await fetchLiveTranscript(entityId, false, false, 'background');
     }
     const now = Date.now();
+    // During an active chat turn with the panel closed, `bgDuringTurnTimer` already polls with
+    // adaptive backoff & in-flight dedup — avoid firing a second parallel `/background` poll here.
+    const handledByTurnBgTimer =
+      workMode.value === 'chat' && isSessionActivelyWorking.value && !showBgPanel.value;
     const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
     if (
       entityId &&
+      !handledByTurnBgTimer &&
       bgDue &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
@@ -13151,9 +13160,21 @@ async function quickApproveSessionReview(approvalId: string) {
                 type="button"
                 class="rail-mini-btn"
                 title="New session in this project"
+                aria-label="New session in this project"
                 @click="openSpawnModal()"
               >
                 +
+              </button>
+              <button
+                type="button"
+                class="rail-mini-btn stage-mobile-only"
+                title="Close sessions drawer"
+                aria-label="Close sessions drawer"
+                @click="railOpen = false"
+              >
+                <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                  <path d="M3 3l6 6M9 3 3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
               </button>
             </div>
           </div>
@@ -13817,15 +13838,17 @@ async function quickApproveSessionReview(approvalId: string) {
 
           <!-- Live Background Shells & Subagents Pill (visible immediately when active) -->
           <button
-            v-if="activeSession?.entityId && activeBgActivity.active_count > 0"
+            v-if="activeSession?.entityId && activeBgSplit.activeCount > 0"
             type="button"
             class="stage-bg-pill"
             :class="{ 'stage-bg-pill--open': showBgPanel }"
-            title="Show active background shells, tasks & subagents"
+            :title="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks & subagents`"
+            :aria-label="`${backgroundPillLabel(activeBgSplit)} — show active background shells, tasks and subagents`"
             @click="toggleBgPanel"
           >
             <span class="stage-bg-pill__dot" aria-hidden="true" />
-            <span class="mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__full mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
+            <span class="stage-bg-pill__compact mono">{{ backgroundPillCompactLabel(activeBgSplit) }}</span>
           </button>
 
           <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
@@ -13893,11 +13916,11 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-worktree-pill__branch">{{ activeSessionWorktreeInfo.branch }}</span>
           </span>
 
-          <!-- Compact MCPs quick-manage button for active session -->
+          <!-- Compact MCPs quick-manage button for active session (Desktop; Mobile accesses via overflow menu) -->
           <button
             v-if="activeSession?.entityId"
             type="button"
-            class="stage-mcp-btn"
+            class="stage-mcp-btn stage-desktop-only"
             :class="{ 'stage-mcp-btn--active': activeSessionMcpCount > 0 }"
             title="Manage external MCP servers for this session"
             @click="showSessionMcpsModal = true"
@@ -14180,9 +14203,14 @@ async function quickApproveSessionReview(approvalId: string) {
           <button
             type="button"
             class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn stage-mobile-only"
+            title="New session"
+            aria-label="New session"
             @click="openSpawnModal()"
           >
-            + Session
+            <svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span class="stage-session-btn__label">Session</span>
           </button>
         </div>
       </div>
@@ -14785,7 +14813,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 title="Interrupt current turn (Esc)"
                 @click="interruptActiveSession()"
               >
-                {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+                <span class="t3-interrupt-link__full">{{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}</span>
+                <span class="t3-interrupt-link__short">{{ interrupting ? 'Stopping…' : 'Stop' }}</span>
               </button>
               <button
                 v-else-if="activeSession.entityId"
@@ -15361,13 +15390,11 @@ async function quickApproveSessionReview(approvalId: string) {
                         <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                       </svg>
                       <span>
-                        {{
-                          sendingQueueIds.has(qItem.id)
-                            ? 'Sending…'
-                            : qItem.outboxStatus === 'failed'
-                              ? 'Retry'
-                              : 'Send now (Ctrl+Enter sends the newest)'
-                        }}
+                        <template v-if="sendingQueueIds.has(qItem.id)">Sending…</template>
+                        <template v-else-if="qItem.outboxStatus === 'failed'">Retry</template>
+                        <template v-else>
+                          Send now<span class="t3-queue-send-hint"> (Ctrl+Enter sends the newest)</span>
+                        </template>
                       </span>
                     </button>
                     <button
@@ -19138,7 +19165,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row__name {
   flex: 1 1 auto;
-  min-width: 0;
+  min-width: 56px;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -19621,6 +19648,10 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
+.stage-bg-pill__compact {
+  display: none;
+}
+
 .stage-bg-pill__dot {
   width: 6px;
   height: 6px;
@@ -20082,13 +20113,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .skel-bar {
   display: block;
   border-radius: 8px;
-  background: linear-gradient(
-    90deg,
-    var(--ae-bg-surface) 0%,
-    var(--ae-bg-hover) 50%,
-    var(--ae-bg-surface) 100%
-  );
-  background-size: 200% 100%;
+  background: var(--ae-bg-hover);
+  will-change: opacity;
   animation: ae-skel-shimmer 1.4s ease-in-out infinite;
 }
 
@@ -20134,12 +20160,13 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 }
 
+/* GPU-composited opacity pulse (avoids 60Hz main-thread RecalcStyle on mobile WebViews). */
 @keyframes ae-skel-shimmer {
-  0% {
-    background-position: 200% 0;
+  0%, 100% {
+    opacity: 0.4;
   }
-  100% {
-    background-position: -200% 0;
+  50% {
+    opacity: 0.92;
   }
 }
 
@@ -20352,6 +20379,10 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.t3-interrupt-link__short {
+  display: none;
 }
 
 .t3-interrupt-link:hover {
@@ -22715,6 +22746,21 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 12px;
 }
 
+@media (max-width: 820px), (hover: none), (pointer: coarse) {
+  .ws-vm-folder__actions {
+    display: inline-flex;
+  }
+
+  .ws-vm-folder__row:hover .ws-vm-folder__count {
+    display: inline;
+  }
+
+  .ws-vm-folder__act-btn {
+    width: 30px;
+    height: 30px;
+  }
+}
+
 @media (max-width: 820px) {
   .mobile-rail-scrim {
     display: block;
@@ -22737,8 +22783,33 @@ async function quickApproveSessionReview(approvalId: string) {
     box-shadow: var(--ae-shadow-popover);
   }
 
-  .session-rail__resizer {
+  .session-rail__resizer,
+  .stage-split-resizer {
     display: none;
+  }
+
+  .stage-side-dock {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    max-width: 100%;
+    min-width: 0;
+    z-index: 35;
+  }
+
+  .side-dock-icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .rail-mini-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .session-row {
+    padding: 9px 10px;
+    min-height: 48px;
   }
 
   .stage-mobile-only {
@@ -22747,10 +22818,12 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .stage-mode-swap-btn {
     display: inline-flex;
+    height: 32px;
+    padding: 0 8px;
   }
 
   .stage-bar {
-    height: 46px;
+    height: 48px;
     padding: 0 10px;
     gap: 6px;
     overflow: visible;
@@ -22797,34 +22870,76 @@ async function quickApproveSessionReview(approvalId: string) {
     justify-content: center;
   }
 
+  .t3-qa-opt-btn {
+    min-height: 38px;
+    padding: 7px 10px;
+  }
+
+  .t3-qa-input {
+    min-height: 38px;
+    font-size: 16px;
+  }
+
   .stage-bar__left {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 0;
+    min-width: 112px;
+    gap: 6px;
     overflow: hidden;
+  }
+
+  .stage-session-trigger {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 36px;
+    padding: 4px 8px 4px 6px;
   }
 
   .stage-bar__right {
     flex: 0 0 auto;
-    gap: 6px;
+    gap: 5px;
   }
 
-  .stage-desktop-only {
+  .stage-desktop-only,
+  .stage-rt,
+  .stage-status,
+  .stage-info-btn,
+  .ws-term-stage__hint {
     display: none !important;
   }
 
-  /* On narrow mobile bars, keep Background compact (icon + count only when active/open;
-     always reachable from the session long-press menu). */
-  .stage-bg-btn:not(.stage-bg-btn--active):not(.stage-bg-btn--open) {
+  /* Compact subagent/background pill on mobile so it never crowds out the session name */
+  .stage-bg-pill {
+    height: 32px;
+    min-width: 34px;
+    padding: 0 8px;
+    gap: 5px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-bg-pill__full {
     display: none;
   }
 
-  .stage-bg-btn {
-    padding: 0 7px;
-    gap: 4px;
+  .stage-bg-pill__compact {
+    display: inline;
   }
 
-  .stage-bg-label {
-    display: none;
+  .stage-acp-pill {
+    height: 32px;
+    padding: 0 8px;
+  }
+
+  .stage-sync-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
+
+  .stage-notified-pill {
+    max-width: 96px;
+    padding: 2px 6px;
+    flex-shrink: 1;
   }
 
   .stage-notes-btn {
@@ -22840,12 +22955,25 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .stage-compact-btn,
-  .stage-session-btn {
+  .stage-compact-btn {
     white-space: nowrap;
     flex-shrink: 0;
     padding-left: 10px;
     padding-right: 10px;
+  }
+
+  .stage-session-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px !important;
+    padding: 0 !important;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .stage-session-btn__label {
+    display: none;
   }
 
   .stage-icon-btn {
@@ -22858,8 +22986,41 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .composer-input {
+  .composer-input,
+  .t3-composer-textarea {
     font-size: 16px;
+  }
+
+  .t3-working-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 2px 6px;
+  }
+
+  .t3-bg-badge {
+    max-width: 100%;
+  }
+
+  .t3-interrupt-link__full {
+    display: none;
+  }
+
+  .t3-interrupt-link__short {
+    display: inline;
+  }
+
+  .t3-queue-send-hint {
+    display: none;
+  }
+
+  .t3-queue-send-btn {
+    height: 30px;
+    padding: 0 10px;
+  }
+
+  .t3-queue-icon-btn {
+    width: 30px;
+    height: 30px;
   }
 
   .t3-composer-bar {
@@ -22875,11 +23036,22 @@ async function quickApproveSessionReview(approvalId: string) {
     gap: 5px;
   }
 
+  .t3-dock-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .t3-send-btn {
+    width: 34px;
+    height: 34px;
+  }
+
   .t3-hotkey-pill {
     display: none !important;
   }
 
   .t3-model-pill {
+    height: 30px;
     max-width: 148px;
   }
 
@@ -22893,14 +23065,16 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 
   .t3-stop-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
   .t3-quick-send-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
   }
 
@@ -22925,10 +23099,30 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 @media (max-width: 560px) {
-  .stage-rt,
-  .stage-status,
-  .stage-info-btn {
+  .stage-sync-pill > span {
     display: none;
+  }
+
+  .stage-notified-pill {
+    padding: 3px 6px;
+  }
+
+  .stage-notified-pill__text,
+  .stage-notified-pill__close {
+    display: none;
+  }
+
+  .t3-queue-tray__hint {
+    display: none;
+  }
+
+  .t3-queue-item {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .t3-queue-actions {
+    margin-left: auto;
   }
 }
 </style>

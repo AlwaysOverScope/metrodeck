@@ -2430,13 +2430,14 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
             }
 
             let now = Instant::now();
+            let mut all_connected = true;
             for peer in peers {
                 if !live_ids.contains(&peer.infra_id) {
                     continue;
                 }
-                // Periodically drain any locally-queued `waiting_for_infra` prompts whenever a peer
-                // is healthy — spawned asynchronously so slow drains never block the 3s relay loop.
-                {
+                // Only spawn an infra-prompt drain task when prompts are actually parked waiting
+                // for this peer — avoids O(P) no-op task spawns every tick when queues are empty.
+                if crate::engine::has_any_waiting_for_infra_prompts(&peer.infra_id) {
                     let drain_state = state.clone();
                     let drain_infra = peer.infra_id.clone();
                     tokio::spawn(async move {
@@ -2448,6 +2449,7 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
                 if active_tasks.contains_key(&peer.infra_id) {
                     continue;
                 }
+                all_connected = false;
                 let in_backoff = backoffs
                     .lock()
                     .ok()
@@ -2473,7 +2475,16 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
                 active_tasks.insert(infra_id, handle);
             }
 
-            tokio::time::sleep(poll_every).await;
+            // When no peers are configured or every live peer already has an active SSE stream,
+            // widen the steady-state sweep interval (unless explicitly overridden for tests).
+            let sleep_for = if std::env::var_os("AE_PEER_RELAY_POLL_MS").is_none()
+                && (configured_ids.is_empty() || all_connected)
+            {
+                poll_every.max(Duration::from_secs(12))
+            } else {
+                poll_every
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     })
 }

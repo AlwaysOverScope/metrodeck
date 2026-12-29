@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { CollabPresenceEntry } from '@/types/protocol';
 import { formatCollaboratorLabel } from '@/utils/collabReconcile';
 import {
@@ -83,6 +83,7 @@ function syncIdleTimer(hasVisiblePeer: boolean) {
   if (hasVisiblePeer) {
     if (!idleTimer && typeof window !== 'undefined') {
       idleTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         scheduleRecompute();
       }, 1000);
     }
@@ -292,6 +293,18 @@ watch(
 
 onMounted(() => {
   scheduleRecompute();
+});
+
+onActivated(() => {
+  scheduleRecompute();
+});
+
+onDeactivated(() => {
+  if (rafId !== null && typeof window !== 'undefined') {
+    window.cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  syncIdleTimer(false);
 });
 
 onUnmounted(() => {

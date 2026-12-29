@@ -2588,7 +2588,12 @@ pub async fn build_compute_catalog(
         } else {
             let (accepting, avail_reason) = policy.availability();
             if opts.include_paused || accepting || opts.operator_mode {
-                let mut caps = state.compute.probe_local_capabilities();
+                let compute_bg = state.compute.clone();
+                let mut caps = tokio::task::spawn_blocking(move || {
+                    compute_bg.probe_local_capabilities()
+                })
+                .await
+                .unwrap_or_else(|_| state.compute.probe_local_capabilities());
                 if !policy.allowed_toolchains.is_empty() {
                     caps.toolchains
                         .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));

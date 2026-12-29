@@ -24,9 +24,10 @@
 //!   and trips a hard `stalled` breaker after 2 consecutive zero-progress heartbeats, coordinator
 //!   death, or heartbeat/time cap.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -2318,8 +2319,52 @@ fn is_session_actively_working(status: &EntityStatus) -> bool {
     )
 }
 
+type IdleSpecFlowFileSig = Option<(Option<SystemTime>, u64)>;
+
+fn idle_specflow_state_cache() -> &'static Mutex<HashMap<String, IdleSpecFlowFileSig>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, IdleSpecFlowFileSig>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 async fn supervise_project_specflow_queue(state: &AppState, project_id: &str) {
-    let Ok((notes_root, sf)) = load_specflow_state(state, Some(project_id)) else {
+    let state_bg = state.clone();
+    let project_id_owned = project_id.to_string();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let notes_root = resolve_notes_root(&state_bg, Some(&project_id_owned)).ok()?;
+        let state_path = notes_root.join(".specflow").join("state.json");
+        let sig: IdleSpecFlowFileSig = std::fs::metadata(&state_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Ok(cache) = idle_specflow_state_cache().lock() {
+            if cache.get(&project_id_owned) == Some(&sig) {
+                return None;
+            }
+        }
+        let Ok((root, sf)) = load_specflow_state(&state_bg, Some(&project_id_owned)) else {
+            return None;
+        };
+        let has_work = sf
+            .tasks
+            .iter()
+            .any(|t| t.is_active_in_queue() || t.status == "queued");
+        if let Ok(mut cache) = idle_specflow_state_cache().lock() {
+            if has_work {
+                cache.remove(&project_id_owned);
+            } else {
+                cache.insert(project_id_owned, sig);
+            }
+        }
+        if has_work {
+            Some((root, sf))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((notes_root, sf)) = loaded else {
         return;
     };
 
