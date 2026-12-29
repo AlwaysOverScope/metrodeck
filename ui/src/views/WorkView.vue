@@ -9125,6 +9125,12 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      // If a Stop/Esc interrupt is still in flight for this session, wait for it before firing
+      // Send Now so the lagging POST /interrupt cannot overtake and cancel the newly sent item.
+      const pendingInterrupt = inFlightInterruptByAgent.get(entityId);
+      if (pendingInterrupt) {
+        await pendingInterrupt;
+      }
       const previousQueue = [...(app.agentQueues[entityId] ?? [])];
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {

@@ -1701,7 +1701,7 @@ pub(crate) fn push_front_queued_prompt_with_command_id(
     (item, snapshot)
 }
 
-fn agent_prompt_dispatch_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn agent_prompt_dispatch_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -2866,7 +2866,9 @@ pub async fn prompt_agent_with_command_id(
 
     // If sending immediately (e.g. "Send now" on an optimistic queue item before SSE replaced its ID),
     // strip any matching recently-queued copy so the same prompt isn't sent now AND left in the queue.
-    if immediate {
+    // Skip when `from_queue_id` is set because `deliver_queued_prompt_now` already removed the exact
+    // queue item by ID (stripping again would delete a second legitimate identical queued prompt).
+    if immediate && !req.metadata.contains_key("from_queue_id") {
         if let Some(remaining) =
             remove_matching_recent_queued_prompt(state, agent_id, req.prompt.trim(), 30)
         {
@@ -4837,7 +4839,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                                 return;
                             }
                             if let Some((next_item, remaining)) =
-                                pop_next_runnable_queued_prompt(&state, &agent_id)
+                                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
                             {
                                 let _ = emit_queue_updated(
                                     &state,
@@ -4889,14 +4891,17 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                             }
                         };
                         if let Some((next_item, ev_seq)) = next_dispatch {
-                            // Keep `_guard` held across the handoff into `run_unified_agent_turn`
-                            // so there is zero gap where `is_turn_watcher_active` drops to 0.
-                            run_unified_agent_turn(
+                            // Keep `_guard` held across the handoff into `run_unified_agent_turn_with_checkpoint`
+                            // so there is zero gap where `is_turn_watcher_active` drops to 0 and the
+                            // SQLite checkpoint stays durable until delivery succeeds.
+                            run_unified_agent_turn_with_checkpoint(
                                 state,
                                 agent_id,
                                 next_item.prompt,
                                 next_item.command_id,
                                 ev_seq,
+                                Some(next_item.id),
+                                None,
                             )
                             .await;
                         }
@@ -5435,9 +5440,8 @@ async fn run_acp_agent_turn_inner(
         };
 
         // BEFORE flipping SQLite/entity/live status to `Idle` or `WaitingOnSubagents`, pop any
-        // next runnable queued prompt. Even when background subagents remain active, the parent
-        // ACP turn has finished and can answer the next queued message immediately without
-        // cancelling its running subagents.
+        // next runnable queued prompt under `agent_prompt_dispatch_lock` + `watcher_gen` check
+        // so tail-drain can never race `interrupt_agent` or a concurrent Force Send and lose an item.
         if ok
             && stop_reason != "cancelled"
             && matches!(
@@ -5445,8 +5449,15 @@ async fn run_acp_agent_turn_inner(
                 EntityStatus::Idle | EntityStatus::WaitingOnSubagents
             )
         {
-            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id)
-            {
+            let next_queued = {
+                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                let _dispatch_guard = dispatch_lock.lock().await;
+                if current_watcher_gen(&agent_id) != gen_id {
+                    return;
+                }
+                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+            };
+            if let Some((next_item, remaining)) = next_queued {
                 let _ = state.store.append_event(
                     "agent.transcript_updated",
                     Some(agent_id.clone()),
@@ -5505,6 +5516,14 @@ async fn run_acp_agent_turn_inner(
                     &next_item.prompt,
                     ev_seq,
                 );
+                // Persist ACP in-flight checkpoint before releasing the deferred queue checkpoint.
+                save_acp_inflight_checkpoint(
+                    &state,
+                    &agent_id,
+                    &next_item.prompt,
+                    0,
+                );
+                ack_inflight_delivery_checkpoint(&state, Some(&next_item.id));
                 prompt = next_item.prompt.clone();
                 original_prompt = next_item.prompt;
                 command_id = next_item.command_id;
@@ -5932,6 +5951,30 @@ async fn run_unified_agent_turn_with_checkpoint(
                                 spec.project_id.clone(),
                                 prompted_seq,
                             );
+                            ack_inflight_delivery_checkpoint(
+                                &state,
+                                inflight_checkpoint_id.take().as_deref(),
+                            );
+                            let is_stopped = state
+                                .store
+                                .get_agent_session(&agent_id)
+                                .map(|s| s.status == EntityStatus::Stopped)
+                                .unwrap_or(true);
+                            if !is_stopped {
+                                let (_, items) = push_front_queued_prompt_with_command_id(
+                                    &state,
+                                    &agent_id,
+                                    prompt,
+                                    "retry_deferred".into(),
+                                    command_id,
+                                );
+                                let _ = emit_queue_updated(
+                                    &state,
+                                    &agent_id,
+                                    spec.project_id.clone(),
+                                    &items,
+                                );
+                            }
                             return;
                         }
                         ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
@@ -6023,15 +6066,30 @@ async fn run_unified_agent_turn_with_checkpoint(
                 tracing::error!(
                     agent_id = %agent_id,
                     error = %err_msg,
-                    "tmux prompt delivery failed after retry"
+                    "tmux prompt delivery failed after retry; preserving prompt at front of queue"
                 );
-                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 emit_prompt_retracted(
                     &state,
                     &agent_id,
                     spec.project_id.clone(),
                     prompted_seq,
                 );
+                let is_stopped = state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Stopped)
+                    .unwrap_or(true);
+                if !is_stopped {
+                    let (_, items) = push_front_queued_prompt_with_command_id(
+                        &state,
+                        &agent_id,
+                        prompt.clone(),
+                        "delivery_failed".into(),
+                        command_id,
+                    );
+                    let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+                }
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 let _ = state
                     .store
                     .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
@@ -6044,7 +6102,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                     spec.project_id.clone(),
                     json!({
                         "agent_id": agent_id,
-                        "output": format!("Failed to deliver prompt to live tmux session: {err_msg}"),
+                        "output": format!("Failed to deliver prompt to live tmux session (preserved in queue): {err_msg}"),
                         "ok": false,
                         "mode": "tmux",
                     }),
@@ -6316,6 +6374,26 @@ async fn run_unified_agent_turn_with_checkpoint(
                             spec.project_id.clone(),
                             prompted_seq,
                         );
+                        let is_stopped = state
+                            .store
+                            .get_agent_session(&agent_id)
+                            .map(|s| s.status == EntityStatus::Stopped)
+                            .unwrap_or(true);
+                        if !is_stopped {
+                            let (_, items) = push_front_queued_prompt_with_command_id(
+                                &state,
+                                &agent_id,
+                                prompt,
+                                "retry_deferred".into(),
+                                command_id,
+                            );
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &items,
+                            );
+                        }
                         return;
                     }
                     ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
@@ -6517,9 +6595,18 @@ async fn run_unified_agent_turn_with_checkpoint(
         );
 
         // If the turn completed cleanly (not awaiting permission), automatically pop and run
-        // the next user-queued prompt in FIFO order!
+        // the next user-queued prompt in FIFO order under `agent_prompt_dispatch_lock` +
+        // `watcher_gen` verification, keeping its SQLite checkpoint durable until delivered!
         if !needs_input {
-            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
+            let next_queued = {
+                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                let _dispatch_guard = dispatch_lock.lock().await;
+                if current_watcher_gen(&agent_id) != gen_id {
+                    return;
+                }
+                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+            };
+            if let Some((next_item, remaining)) = next_queued {
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
                 // Give AGY's executor a brief inter-turn cooldown after finishing the previous
                 // turn BEFORE emitting `agent.prompted` or pasting, so a supersede during the
@@ -6527,6 +6614,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                 if matches!(spec.runtime, AgentRuntime::Agy) {
                     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                     if current_watcher_gen(&agent_id) != gen_id {
+                        ack_inflight_delivery_checkpoint(&state, Some(&next_item.id));
                         let (_, restored) = push_front_queued_prompt_with_command_id(
                             &state,
                             &agent_id,
@@ -6569,6 +6657,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                     &next_item.prompt,
                     ev_seq,
                 );
+                inflight_checkpoint_id = Some(next_item.id);
                 prompt = next_item.prompt;
                 command_id = next_item.command_id;
                 prompted_seq = ev_seq;
@@ -6628,12 +6717,15 @@ async fn run_unified_agent_turn_with_checkpoint(
                         let mut dequeued_user_item: Option<QueuedPromptItem> = None;
                         for _ in 0..slices {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            if current_watcher_gen(&agent_id) != gen_id {
-                                return;
-                            }
-                            if let Some((next_item, remaining)) =
-                                pop_next_runnable_queued_prompt(&state, &agent_id)
-                            {
+                            let next_goal_queued = {
+                                let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                                let _dispatch_guard = dispatch_lock.lock().await;
+                                if current_watcher_gen(&agent_id) != gen_id {
+                                    return;
+                                }
+                                pop_next_runnable_queued_prompt_deferred_ack(&state, &agent_id)
+                            };
+                            if let Some((next_item, remaining)) = next_goal_queued {
                                 let _ = emit_queue_updated(
                                     &state,
                                     &agent_id,
@@ -6641,6 +6733,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                                     &remaining,
                                 );
                                 record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                                inflight_checkpoint_id = Some(next_item.id.clone());
                                 dequeued_user_item = Some(next_item);
                                 break;
                             }

@@ -3676,6 +3676,9 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return Ok(Json(res));
     }
+    let dispatch_lock = engine::agent_prompt_dispatch_lock(&id);
+    let _dispatch_guard = dispatch_lock.lock().await;
+
     let mut spec = state
         .store
         .get_agent_session(&id)
