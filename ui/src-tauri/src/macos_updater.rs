@@ -25,32 +25,52 @@ use std::process::{Command, Stdio};
 pub const SWAP_HELPER_SCRIPT: &str = r#"#!/bin/sh
 # MetroDeck in-place updater helper (written by the app; safe to delete).
 set -u
+trap 'rm -f -- "$0"' EXIT
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; LAUNCHER="${6:-/usr/bin/open}"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
-running() { pgrep -f "$TARGET/Contents/MacOS/" >/dev/null 2>&1; }
+matching_pids() {
+  MD_MATCH_PREFIX="$TARGET/Contents/MacOS/" \
+  /bin/ps -eo pid=,ppid=,command= | /usr/bin/awk -v self="$$" '
+    BEGIN { p = ENVIRON["MD_MATCH_PREFIX"] }
+    {
+      pid = $1
+      ppid = $2
+      cmd = $0
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", cmd)
+      if (pid != self && ppid != self && p != "" && index(cmd, p) > 0) print pid
+    }
+  '
+}
+running() { [ -n "$(matching_pids)" ]; }
 
 log "waiting for MetroDeck (pid $PID) to quit"
 i=0
-while kill -0 "$PID" 2>/dev/null; do
+while /bin/kill -0 "$PID" 2>/dev/null; do
   i=$((i + 1))
   if [ "$i" -gt 240 ]; then
     log "MetroDeck did not quit; update cancelled, nothing changed"
-    rm -rf "$STAGED"
+    rm -rf -- "$STAGED"
     exit 1
   fi
   sleep 0.5
 done
 
-rm -rf "$BACKUP"
-if ! mv "$TARGET" "$BACKUP"; then
+if ! /usr/bin/codesign --verify --deep --strict -- "$STAGED" >/dev/null 2>&1; then
+  log "staged bundle failed pre-swap codesign verification; update cancelled, nothing changed"
+  rm -rf -- "$STAGED"
+  exit 1
+fi
+
+rm -rf -- "$BACKUP"
+if ! mv -- "$TARGET" "$BACKUP"; then
   log "could not move the old app aside; update cancelled"
-  rm -rf "$STAGED"
+  rm -rf -- "$STAGED"
   "$LAUNCHER" "$TARGET"
   exit 1
 fi
-if ! mv "$STAGED" "$TARGET"; then
+if ! mv -- "$STAGED" "$TARGET"; then
   log "could not move the new app into place; restoring the old app"
-  mv "$BACKUP" "$TARGET"
+  mv -- "$BACKUP" "$TARGET"
   "$LAUNCHER" "$TARGET"
   exit 1
 fi
@@ -65,17 +85,19 @@ until running; do
 done
 sleep 3
 if running; then
-  rm -rf "$BACKUP"
+  rm -rf -- "$BACKUP"
   log "update complete"
   exit 0
 fi
 
 log "new version did not stay running; rolling back"
-pkill -f "$TARGET/Contents/MacOS/" 2>/dev/null
-rm -rf "$TARGET.failed"
-mv "$TARGET" "$TARGET.failed" 2>/dev/null
-mv "$BACKUP" "$TARGET"
-rm -rf "$TARGET.failed"
+for p in $(matching_pids); do
+  /bin/kill -TERM "$p" 2>/dev/null || true
+done
+rm -rf -- "$TARGET.failed"
+mv -- "$TARGET" "$TARGET.failed" 2>/dev/null
+mv -- "$BACKUP" "$TARGET"
+rm -rf -- "$TARGET.failed"
 "$LAUNCHER" "$TARGET"
 exit 1
 "#;
@@ -150,13 +172,38 @@ fn plist_value(bundle: &Path, key: &str) -> Option<String> {
 
 /// Code-signing team of a bundle; `None` when ad-hoc signed or unsigned.
 fn signing_team(bundle: &Path) -> Option<String> {
-    let out = Command::new("/usr/bin/codesign").arg("-dv").arg(bundle).output().ok()?;
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--"])
+        .arg(bundle)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stderr);
     text.lines()
         .find_map(|l| l.strip_prefix("TeamIdentifier="))
         .map(str::trim)
         .filter(|t| !t.is_empty() && *t != "not set")
         .map(String::from)
+}
+
+/// Returns true iff `bundle` is signed by an Apple `Developer ID Application:` certificate.
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn has_developer_id_authority(bundle: &Path) -> bool {
+    let Ok(out) = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2", "--"])
+        .arg(bundle)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|l| l.trim().starts_with("Authority=Developer ID Application:"))
 }
 
 fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
@@ -221,13 +268,6 @@ pub fn prepare(dmg: &Path, target: &Path, expected_version: &str, nonce: &str) -
         )?;
         drop(mounted);
 
-        // Downloads can carry the quarantine flag, which makes macOS run the app from a
-        // temporary read-only copy (App Translocation) and breaks the next update.
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(&staged)
-            .output();
-
         let want_id = plist_value(target, "CFBundleIdentifier");
         let got_id = plist_value(&staged, "CFBundleIdentifier");
         if want_id.is_none() || want_id != got_id {
@@ -239,15 +279,53 @@ pub fn prepare(dmg: &Path, target: &Path, expected_version: &str, nonce: &str) -
         }
         run(
             Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
+                .args(["--verify", "--deep", "--strict", "--"])
                 .arg(&staged),
             "Verifying the new version's signature",
         )?;
-        if let Some(team) = signing_team(target) {
-            if signing_team(&staged).as_deref() != Some(team.as_str()) {
+
+        let target_team = signing_team(target);
+        let staged_team = signing_team(&staged);
+        #[cfg(not(debug_assertions))]
+        {
+            let Some(team) = target_team else {
+                return Err(
+                    "Installed app has no Apple Developer TeamIdentifier; refusing unverified in-place update"
+                        .into(),
+                );
+            };
+            if staged_team.as_deref() != Some(team.as_str()) {
                 return Err("The update is signed by a different developer; refusing to install it".into());
             }
+            if !has_developer_id_authority(&staged) {
+                return Err(
+                    "The update is not signed with an Apple Developer ID Application certificate; refusing to install it"
+                        .into(),
+                );
+            }
+            run(
+                Command::new("/usr/sbin/spctl")
+                    .args(["--assess", "--type", "execute"])
+                    .arg(&staged),
+                "Verifying Gatekeeper assessment for the new version",
+            )?;
         }
+        #[cfg(debug_assertions)]
+        {
+            if let Some(team) = target_team {
+                if staged_team.as_deref() != Some(team.as_str()) {
+                    return Err("The update is signed by a different developer; refusing to install it".into());
+                }
+            }
+        }
+
+        // Only strip quarantine strictly after bundle ID, version, codesign, Developer ID,
+        // team-ID, and Gatekeeper checks have all passed (prevents App Translocation on relaunch).
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine", "--"])
+            .arg(&staged)
+            .output();
+
         Ok(())
     })();
 
@@ -369,8 +447,20 @@ mod tests {
         plist_value(app, "CFBundleShortVersionString")
     }
 
+    fn sign_fake_app(app: &Path) {
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-", "--"])
+            .arg(app)
+            .status()
+            .expect("codesign must be available on macOS");
+        assert!(status.success(), "ad-hoc codesign failed for {}", app.display());
+    }
+
     fn kill_bundle(app: &Path) {
-        let _ = Command::new("pkill").arg("-f").arg(format!("{}/Contents/MacOS/", app.display())).status();
+        let _ = Command::new("/usr/bin/pkill")
+            .arg("-f")
+            .arg(format!("{}/Contents/MacOS/", app.display()))
+            .status();
     }
 
     #[test]
@@ -399,6 +489,7 @@ mod tests {
         let dir = tmp("swap");
         let target = fake_app(&dir, "MetroDeck", "1.0.0", "sleep 30");
         let staged = fake_app(&dir, ".MetroDeck-update", "1.1.0", "sleep 30");
+        sign_fake_app(&staged);
         let backup = dir.join(".MetroDeck-previous.app");
         let log = dir.join("update.log");
         // Stands in for the running app: the helper must wait until it exits.
@@ -415,6 +506,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(900), "swapped before the app quit");
         assert_eq!(version_of(&target).as_deref(), Some("1.1.0"));
         assert!(!staged.exists() && !backup.exists(), "temporary bundles cleaned up");
+        assert!(!dir.join("helper.sh").exists(), "swap helper script must unlink itself on exit");
         assert!(log_text.contains("update complete"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -424,12 +516,13 @@ mod tests {
         let dir = tmp("rollback");
         let target = fake_app(&dir, "MetroDeck", "1.0.0", "sleep 30");
         let staged = fake_app(&dir, ".MetroDeck-update", "1.1.0", "exit 1");
+        sign_fake_app(&staged);
         let backup = dir.join(".MetroDeck-previous.app");
         let log = dir.join("update.log");
         let ok = run_helper(999_999, &target, &staged, &backup, &log, &launcher(&dir));
         let log_text = fs::read_to_string(&log).unwrap_or_default();
         std::thread::sleep(Duration::from_millis(300));
-        let old_running = Command::new("pgrep")
+        let old_running = Command::new("/usr/bin/pgrep")
             .arg("-f")
             .arg(format!("{}/Contents/MacOS/", target.display()))
             .status()
@@ -440,6 +533,24 @@ mod tests {
         assert_eq!(version_of(&target).as_deref(), Some("1.0.0"), "old app restored: {log_text}");
         assert!(old_running, "old app relaunched after rollback");
         assert!(log_text.contains("rolling back"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn swap_rejects_unsigned_or_tampered_staged_bundle_before_swap() {
+        let dir = tmp("tampered");
+        let target = fake_app(&dir, "MetroDeck", "1.0.0", "sleep 30");
+        let staged = fake_app(&dir, ".MetroDeck-update", "1.1.0", "sleep 30");
+        // Intentionally left unsigned to simulate pre-swap tampering
+        let backup = dir.join(".MetroDeck-previous.app");
+        let log = dir.join("update.log");
+        let ok = run_helper(999_999, &target, &staged, &backup, &log, &launcher(&dir));
+        let log_text = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!ok, "unsigned staged bundle must fail pre-swap codesign re-verification");
+        assert_eq!(version_of(&target).as_deref(), Some("1.0.0"), "installed app must remain untouched");
+        assert!(!staged.exists(), "rejected staged bundle must be removed");
+        assert!(!dir.join("helper.sh").exists(), "swap helper script must unlink itself on exit");
+        assert!(log_text.contains("pre-swap codesign verification"));
         let _ = fs::remove_dir_all(dir);
     }
 
