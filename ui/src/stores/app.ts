@@ -1422,7 +1422,7 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return;
     if (refreshDebounce) clearTimeout(refreshDebounce);
     refreshDebounce = setTimeout(() => {
-      void refreshAll(true);
+      void refreshAll(true, { allowSecondaryCooldown: true });
     }, 220);
   }
 
@@ -3347,7 +3347,15 @@ export const useAppStore = defineStore('app', () => {
     cachedCloudBundle: SetupSyncBundle | null,
     forceAll = false
   ): Promise<void> {
-    if (inFlightSecondaryRefresh) return inFlightSecondaryRefresh;
+    if (forceAll) {
+      lastTier2AAt = 0;
+      lastTier2BAt = 0;
+    }
+    if (inFlightSecondaryRefresh) {
+      if (!forceAll) return inFlightSecondaryRefresh;
+      await inFlightSecondaryRefresh.catch(() => {});
+      if (myEpoch !== refreshEpoch) return;
+    }
     const nowSec = Date.now();
     const curUrl = settings.serverUrl;
     const skipTier2A = !forceAll && lastTier2AServerUrl === curUrl && nowSec - lastTier2AAt < 20_000;
@@ -3588,7 +3596,10 @@ export const useAppStore = defineStore('app', () => {
     return run;
   }
 
-  async function refreshAll(silent = false): Promise<boolean> {
+  async function refreshAll(
+    silent = false,
+    options?: { allowSecondaryCooldown?: boolean }
+  ): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (hasNoDaemonBackend.value) {
       return false;
@@ -3766,7 +3777,8 @@ export const useAppStore = defineStore('app', () => {
         syncEngine.notifyDaemonReachable();
 
         // Tier 2 (non-blocking background hydration of interactive workspace + deferred settings)
-        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle, !silent);
+        const forceSecondary = !(options?.allowSecondaryCooldown ?? false);
+        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle, forceSecondary);
         return true;
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -5328,6 +5340,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function registerTool(tool: ToolDefinition): Promise<ToolDefinition> {
     const { tool: saved } = await api.registerTool(tool);
+    tools.value = [saved, ...tools.value.filter((t) => t.name !== saved.name)];
     await refreshAll(true);
     addToast('success', `Tool "${saved.name}" registered`, saved.enabled ? 'Enabled' : 'Pending opt-in approval');
     return saved;
@@ -5335,6 +5348,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function upsertPermission(rule: PermissionRule): Promise<PermissionRule> {
     const { rule: saved } = await api.upsertPermission(rule);
+    permissions.value = [saved, ...permissions.value.filter((r) => r.id !== saved.id)];
     await refreshAll(true);
     addToast('success', `Policy rule saved`, `${saved.subject} → ${saved.capability} (${saved.effect})`);
     return saved;
@@ -7194,6 +7208,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deleteTool(name: string) {
     const res = await api.deleteTool(name);
+    tools.value = tools.value.filter((t) => t.name !== name);
     addToast('info', 'Removed tool', name);
     await refreshAll(true);
     return res;
@@ -7201,6 +7216,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deletePermission(id: string) {
     const res = await api.deletePermission(id);
+    permissions.value = permissions.value.filter((r) => r.id !== id);
     addToast('info', 'Removed policy rule', id);
     await refreshAll(true);
     return res;
