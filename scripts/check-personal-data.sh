@@ -29,8 +29,7 @@ scan 'Home directory of an unknown user (use alice or dev)' \
   '(/home/|/Users/|Users\\+)[a-z0-9_][a-z0-9_-]*' "(/home/|/Users/|Users\\\\+)($USERS)"
 scan 'Consumer email address (use someone@example.com)' \
   "[a-z0-9._%+-]+@($PROVIDERS)\\.(com|me)" "($MAILBOXES)@($PROVIDERS)\\.(com|me)"
-scan 'Machine-specific path (use /srv/alice)' '/storage[0-9]+/[a-z0-9_-]+' \
-  '/storage[0-9]+/(devuser|repo|not-on-this-machine)'
+scan 'Machine-specific path (use /srv/alice or /mnt/data)' '/storage[0-9]+' 'none-allowed'
 
 if [ "$failed" -ne 0 ]; then
   echo 'Personal data check failed.'
