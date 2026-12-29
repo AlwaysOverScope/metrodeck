@@ -6274,7 +6274,7 @@ pub fn count_outstanding_background_work(
 /// bare input prompt (`>` / `❯`) and summarized in the footer (`N subagent(s)`, `N task(s)`,
 /// `N background task(s)`, `N local shell(s)`).
 /// How far up from the bottom of the pane the CLI's status bar / agent dock can reach.
-const BOTTOM_SCAN_LINES: usize = 12;
+const BOTTOM_SCAN_LINES: usize = 18;
 
 /// `❯ ` / `› ` / `> ` — the CLI's interactive input prompt.
 fn starts_with_tui_prompt(line: &str) -> bool {
@@ -6384,28 +6384,10 @@ pub fn parse_tui_background_dock(
         0
     };
 
-    // 1. Check bottom 4 non-rule lines for AGY/Claude footer counts (`N subagent(s)`, `N task(s)`,
-    //    `N background task(s)`, `N local shell(s)`).
-    let mut footer_subagents: usize = 0;
-    let mut footer_tasks: usize = 0;
-    for line in non_empty
-        .iter()
-        .rev()
-        .filter(|l| !is_tui_rule_line(l.trim()))
-        .take(4)
-    {
-        let lower = line.to_ascii_lowercase();
-        footer_subagents = footer_subagents.max(parse_count_before(&lower, "subagent(s)"));
-        footer_tasks = footer_tasks
-            .max(parse_count_before(&lower, "background task(s)"))
-            .max(parse_count_before(&lower, "background task"))
-            .max(parse_count_before(&lower, "local shell(s)"))
-            .max(parse_count_before(&lower, "task(s)"));
-    }
-
-    // 2. Only inspect dock rows BELOW the last bare TUI input prompt (`>` / `❯`) so scrolled-up
-    //    chat history never false-positives as live background shells or subagents.
-    let tail_window = &non_empty[non_empty.len().saturating_sub(24)..];
+    // 1. Locate the last bare TUI input prompt (`>` / `❯` / `›` / `»`) in the bottom tail first
+    //    so footer counts and dock rows are scanned below it even when Claude Code's expanded
+    //    `↓ to manage` background-tasks drawer pushes the footer bar > 4 lines above the bottom.
+    let tail_window = &non_empty[non_empty.len().saturating_sub(28)..];
     let prompt_pos = tail_window.iter().rposition(|l| {
         let t = l
             .trim()
@@ -6416,6 +6398,62 @@ pub fn parse_tui_background_dock(
             .trim_matches('\u{00a0}');
         matches!(t, ">" | "❯" | "›" | "»")
     });
+
+    // 2. Scan footer chrome lines for AGY/Claude background counts (`N subagent(s)`, `N subagent`,
+    //    `N task(s)`, `N background task(s)`, `N background tasks`, `N local shell(s)`,
+    //    `N shells` / `1 shell` on Claude's `bypass permissions on · ... · ↓ to manage` bar).
+    let mut footer_subagents: usize = 0;
+    let mut footer_tasks: usize = 0;
+    let footer_candidates: Vec<&str> = if let Some(pidx) = prompt_pos {
+        tail_window[(pidx + 1)..]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l.trim()))
+            .collect()
+    } else {
+        non_empty
+            .iter()
+            .rev()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l.trim()))
+            .take(6)
+            .collect()
+    };
+    for line in footer_candidates {
+        let trimmed = line.trim();
+        // Skip individual dock rows (`◯ ...`, `● Agent(...)`, `● [HH:MM:SS] ...`, `● main`) so
+        // phrases like `waiting on 7 shells, 2 subagents` or `Waiting for 1 background task`
+        // inside a single agent's description are never double-counted as footer totals.
+        if trimmed.starts_with('\u{25ef}')
+            || trimmed.starts_with("● ")
+            || trimmed.starts_with("• ")
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_footer_bar = lower.contains("bypass permissions")
+            || lower.contains("↓ to manage")
+            || lower.contains("? for shortcuts")
+            || lower.contains("shift+tab")
+            || lower.contains("/agents")
+            || lower.contains("/tasks");
+        footer_subagents = footer_subagents.max(parse_count_before(&lower, "subagent(s)"));
+        if is_footer_bar {
+            footer_subagents = footer_subagents
+                .max(parse_count_before(&lower, "subagents"))
+                .max(parse_count_before(&lower, "subagent"));
+        }
+        footer_tasks = footer_tasks
+            .max(parse_count_before(&lower, "background task(s)"))
+            .max(parse_count_before(&lower, "background task"))
+            .max(parse_count_before(&lower, "local shell(s)"))
+            .max(parse_count_before(&lower, "task(s)"));
+        if is_footer_bar {
+            footer_tasks = footer_tasks
+                .max(parse_count_before(&lower, "shells"))
+                .max(parse_count_before(&lower, "shell"));
+        }
+    }
 
     let mut shells = Vec::new();
     let mut subagents = Vec::new();
@@ -6428,6 +6466,38 @@ pub fn parse_tui_background_dock(
             if is_tui_rule_line(trimmed) {
                 continue;
             }
+            if let Some(claude_row) = trimmed.strip_prefix('\u{25ef}').map(str::trim) {
+                if claude_row.is_empty() {
+                    continue;
+                }
+                let mut parts = claude_row.splitn(2, char::is_whitespace);
+                let agent_kind = parts.next().unwrap_or("subagent").trim();
+                let desc = parts.next().unwrap_or("").trim();
+                let name = if desc.is_empty() {
+                    agent_kind.to_string()
+                } else {
+                    desc.chars().take(80).collect()
+                };
+                if !seen_sub_names.insert(name.clone()) {
+                    continue;
+                }
+                let idx = subagents.len() + 1;
+                subagents.push(AgentSubagentInfo {
+                    id: format!("claude-subagent-{idx}"),
+                    name,
+                    kind: format!("claude:{agent_kind}"),
+                    status: "running".to_string(),
+                    summary: if desc.is_empty() {
+                        None
+                    } else {
+                        Some(desc.to_string())
+                    },
+                    updated_at: None,
+                    last_stop_reason: None,
+                    outstanding: false,
+                });
+                continue;
+            }
             let after_bullet = trimmed
                 .strip_prefix("● ")
                 .or_else(|| trimmed.strip_prefix("• "))
@@ -6435,6 +6505,10 @@ pub fn parse_tui_background_dock(
             let Some(rest) = after_bullet else {
                 continue;
             };
+            if rest.eq_ignore_ascii_case("main") {
+                // Claude Code's expanded `↓ to manage` drawer labels the main thread `● main`.
+                continue;
+            }
             if let Some(after_agent) = rest.strip_prefix("Agent(") {
                 let Some(close_idx) = after_agent.find(')') else {
                     continue;
@@ -8554,6 +8628,57 @@ mod running_subagent_tests {
         assert_eq!(shells.len(), 64);
         assert_eq!(subagents.len(), 64);
         assert_eq!(total_active, 128);
+    }
+
+    #[test]
+    fn parse_tui_background_dock_handles_claude_expanded_drawer_shells_and_agy_singular_subagent() {
+        let claude_drawer = "\
+✻ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ◯ general-purpose  waiting on 7 shells, 2 subagents · Run the landing line · since Monday 5:51 PM
+  ◯ general-purpose  waiting on 2 shells · Crew: run steps in your image · since Monday 6:38 PM
+  ◯ general-purpose  waiting on 1 shell, 3 subagents · Use ore to develop ore itself · since Sunday 6:08 PM
+  ◯ general-purpose  waiting on 1 shell, 2 subagents · Trial: ordinary git push · since Sunday 6:08 PM
+  ↓ 14 more";
+        let (shells, subagents, total_active) = super::parse_tui_background_dock(claude_drawer);
+        assert_eq!(subagents.len(), 5);
+        assert!(
+            !shells.iter().any(|s| s.command.eq_ignore_ascii_case("main")),
+            "Claude Code `● main` indicator must not be parsed as a background shell"
+        );
+        assert!(total_active >= 34, "expected >= 34 active tasks, got {total_active}");
+        assert!(super::pane_has_running_subagents(claude_drawer));
+
+        let claude_shells = "\
+✻ Baked for 17s · done 12:55 AM · 2 shells still running
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage";
+        let (shells2, subagents2, total2) = super::parse_tui_background_dock(claude_shells);
+        assert_eq!(shells2.len(), 2);
+        assert!(subagents2.is_empty());
+        assert_eq!(total2, 2);
+
+        let agy_singular = "\
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m33s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        let (agy_shells, agy_subs, agy_total) = super::parse_tui_background_dock(agy_singular);
+        assert!(
+            agy_shells.is_empty(),
+            "Agent row text `Waiting for 1 background task` must not be double-counted as a shell: {agy_shells:?}"
+        );
+        assert_eq!(agy_subs.len(), 1);
+        assert_eq!(agy_total, 1);
     }
 
     #[test]

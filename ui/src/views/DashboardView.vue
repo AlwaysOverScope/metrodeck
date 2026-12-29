@@ -680,9 +680,24 @@ function summarizeTranscript(
   };
 }
 
+const lastFetchedSnippetVersion: Record<string, number> = {};
+
 async function fetchAgentSnippet(entityId: string, force = false) {
   const existing = snippets[entityId];
-  if (!force && existing && Date.now() - existing.fetchedAt < 10_000) return;
+  const currentVersion = app.transcriptVersions[entityId] ?? 0;
+  if (!force && existing) {
+    const age = Date.now() - existing.fetchedAt;
+    if (age < 10_000) return;
+    const liveSse = app.syncState === 'live_sse' && app.syncTransportMode === 'sse';
+    const agent = app.agents.find((a) => a.entity_id === entityId);
+    const isBusy =
+      agent?.status === 'working' ||
+      agent?.status === 'provisioning' ||
+      agent?.status === 'waiting_on_subagents';
+    if (liveSse && !isBusy && lastFetchedSnippetVersion[entityId] === currentVersion && age < 120_000) {
+      return;
+    }
+  }
   snippets[entityId] = {
     ...(existing ?? {
       messages: [],
@@ -700,6 +715,7 @@ async function fetchAgentSnippet(entityId: string, force = false) {
       app.setAgentQueue(entityId, res.queued_prompts);
     }
     const summary = summarizeTranscript(res.messages ?? []);
+    lastFetchedSnippetVersion[entityId] = app.transcriptVersions[entityId] ?? currentVersion;
     snippets[entityId] = { ...summary, loading: false, fetchedAt: Date.now() };
   } catch {
     snippets[entityId] = {

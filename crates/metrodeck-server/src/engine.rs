@@ -1428,6 +1428,25 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
     Vec::new()
 }
 
+/// Fast lock-only check for whether ANY agent currently has a runnable queued prompt
+/// (`waiting_for_infra.is_none()`), avoiding periodic SQLite session scans when all queues are empty.
+pub fn has_any_runnable_queued_prompts() -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .values()
+        .any(|items| items.iter().any(|item| item.waiting_for_infra.is_none()))
+}
+
+/// Fast lock-only check for whether ANY agent has a queued prompt parked waiting for `infra_id`.
+pub fn has_any_waiting_for_infra_prompts(infra_id: &str) -> bool {
+    let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.values().any(|items| {
+        items
+            .iter()
+            .any(|item| item.waiting_for_infra.as_deref() == Some(infra_id))
+    })
+}
+
 pub fn clear_prompt_queue(agent_id: &str) {
     {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -3488,16 +3507,127 @@ fn is_box_divider_line(line: &str) -> bool {
         })
 }
 
+fn starts_with_prompt_glyph(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '❯' | '›' | '>') {
+        return false;
+    }
+    match chars.next() {
+        None => true,
+        Some(next) => next.is_whitespace() || matches!(next, '│' | '┃'),
+    }
+}
+
 fn is_tui_prompt_line(line: &str) -> bool {
-    line == "❯"
-        || line.starts_with("❯ ")
-        || line == "›"
-        || line.starts_with("› ")
-        || line == ">"
-        || line.starts_with("> ")
-        || line.starts_with("│ ❯")
-        || line.starts_with("│ ›")
-        || line.starts_with("│ >")
+    if starts_with_prompt_glyph(line) {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix('│').or_else(|| line.strip_prefix('┃')) {
+        return starts_with_prompt_glyph(rest.trim_start());
+    }
+    false
+}
+
+/// Claude Code's `✻ Waiting for N background agents to finish` status line (with optional
+/// `(120s · esc to interrupt)` or token counter suffix).
+///
+/// Anchored to a leading spinner/status glyph and `waiting for ... background agent` so normal
+/// assistant prose mentioning background agents never matches.
+fn is_waiting_for_bg_agents_status_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let has_status_glyph = trimmed.chars().next().is_some_and(|c| {
+        ('\u{2801}'..='\u{28FF}').contains(&c)
+            || matches!(
+                c,
+                '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '•' | '○' | '◐' | '◓' | '◑' | '◒' | '⏳'
+                    | '⟳'
+            )
+    });
+    if !has_status_glyph {
+        return false;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start()
+        .to_ascii_lowercase();
+    stripped.starts_with("waiting for") && stripped.contains("background agent")
+}
+
+/// Rows belonging to a CLI's expanded background-tasks drawer rendered below the input prompt:
+/// - Claude Code: `● main`, `◯ general-purpose ...`, `◯ bash ...`, `↓ 14 more`
+/// - AGY: `● Agent(...) ...`, `● [HH:MM:SS] ...`
+fn line_is_bg_drawer_row(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with('\u{25ef}') {
+        return true;
+    }
+    if t == "● main" || t == "• main" {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("↓ ") {
+        if rest.trim_end().ends_with(" more") {
+            return true;
+        }
+    }
+    if t.starts_with("● Agent(") || t.starts_with("• Agent(") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("● [").or_else(|| t.strip_prefix("• [")) {
+        if rest.len() >= 9
+            && rest.as_bytes()[2] == b':'
+            && rest.as_bytes()[5] == b':'
+            && rest.as_bytes()[8] == b']'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_is_bg_dock_chrome(line: &str) -> bool {
+    if line_is_bg_drawer_row(line) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("↓ to manage")
+        || lower.contains("to see subagents")
+        || lower.contains("background task")
+        || lower.contains("subagent(s)")
+        || lower.contains("local shell(s)")
+        || (lower.contains("bypass permissions on")
+            && (lower.contains("shell") || lower.contains("task") || lower.contains("agent")))
+}
+
+/// Locate the active TUI input prompt (`❯` / `›` / `>`) in `bottom_up` (non-empty trimmed lines
+/// from bottom to top).
+///
+/// Normally the prompt sits within the bottom 12 non-empty lines. When Claude Code or AGY opens
+/// an expanded background-tasks drawer below the prompt (`● main` + `◯ general-purpose ...` +
+/// `↓ N more`), the prompt is pushed higher up the pane; in that case scan up to 24 lines as
+/// long as the lines below the prompt contain background-dock chrome.
+fn find_active_tui_prompt_index(bottom_up: &[&str]) -> Option<usize> {
+    if let Some(idx) = bottom_up
+        .iter()
+        .take(12)
+        .position(|l| is_tui_prompt_line(l))
+    {
+        return Some(idx);
+    }
+    if let Some(offset) = bottom_up
+        .iter()
+        .skip(12)
+        .take(12)
+        .position(|l| is_tui_prompt_line(l))
+    {
+        let idx = 12 + offset;
+        if bottom_up[..idx].iter().any(|l| line_is_bg_dock_chrome(l)) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Busy signals the CLI only ever draws while a turn is actually in flight.
@@ -3541,6 +3671,9 @@ fn line_is_background_subagent_line(line: &str, lower: &str) -> bool {
 }
 
 fn line_looks_busy_chrome(line: &str) -> bool {
+    if is_waiting_for_bg_agents_status_line(line) {
+        return false;
+    }
     let lower = line.to_lowercase();
     if line_has_hard_busy_signal(line, &lower) {
         return true;
@@ -3651,37 +3784,56 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
     // The pane then looks busy for as long as it stays on screen, and nothing else demotes a
     // session whose pane is capturable and busy-looking.
     if bottom_up.iter().take(12).any(|l| line_is_user_interrupt_notice(l))
-        && !bottom_up
-            .iter()
-            .any(|l| line_has_hard_busy_signal(l, &l.to_lowercase()))
+        && !bottom_up.iter().any(|l| {
+            !is_waiting_for_bg_agents_status_line(l)
+                && line_has_hard_busy_signal(l, &l.to_lowercase())
+        })
     {
         return false;
     }
 
-    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, inspect:
-    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.).
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom (including above an
+    // expanded background-tasks drawer), inspect:
+    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.), ignoring
+    //      expanded background-task drawer rows (`◯ ...`, `● main`, `● Agent(...)`, `↓ N more`)
+    //      and `esc to interrupt` on a background-tasks footer when the parent status slot right
+    //      above the prompt explicitly reads `Waiting for N background agents to finish`.
     //   2. Any live AGY steps checklist block immediately above the prompt (up to 16 lines),
     //      detecting active/in-progress steps AND walking past the checklist so spinners/tool
     //      chrome sitting above a multi-step checklist are never hidden.
     //   3. At most 2 non-divider lines immediately above the prompt (or above the checklist).
     // This keeps AGY live steps accurately detected while preventing completed assistant prose
     // higher up the pane from keeping the session stuck in Working.
-    if let Some(prompt_idx) = bottom_up
-        .iter()
-        .take(12)
-        .position(|l| is_tui_prompt_line(l))
-    {
-        if bottom_up[..=prompt_idx]
-            .iter()
-            .any(|l| line_looks_busy_chrome(l))
-        {
-            return true;
-        }
+    if let Some(prompt_idx) = find_active_tui_prompt_index(&bottom_up) {
         let non_dividers_above: Vec<&str> = bottom_up[(prompt_idx + 1)..]
             .iter()
             .copied()
             .filter(|l| !is_box_divider_line(l))
             .collect();
+        let waiting_on_bg_above = non_dividers_above
+            .first()
+            .is_some_and(|l| is_waiting_for_bg_agents_status_line(l));
+
+        if bottom_up[..=prompt_idx].iter().any(|l| {
+            if line_is_bg_drawer_row(l) {
+                return false;
+            }
+            if waiting_on_bg_above {
+                let lower = l.to_ascii_lowercase();
+                let has_braille = l.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c));
+                if !has_braille
+                    && lower.contains("esc to interrupt")
+                    && (lower.contains("background task")
+                        || lower.contains("↓ to manage")
+                        || lower.contains("to see subagents"))
+                {
+                    return false;
+                }
+            }
+            line_looks_busy_chrome(l)
+        }) {
+            return true;
+        }
 
         // Detect an AGY live steps checklist block sitting immediately above the prompt.
         let mut checklist_len = 0usize;
@@ -3739,20 +3891,28 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     if pane_looks_busy(pane) {
         return false;
     }
-    let tail: Vec<&str> = pane
+    let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(8)
+        .take(32)
         .collect();
-    tail.iter().any(|line| {
+    if find_active_tui_prompt_index(&bottom_up).is_some() {
+        return true;
+    }
+    bottom_up.iter().take(12).any(|line| {
         let lower = line.to_ascii_lowercase();
-        is_tui_prompt_line(line)
-            || lower.contains("shift+tab to cycle")
+        lower.contains("shift+tab to cycle")
             || lower.contains("? for shortcuts")
             || lower.contains("type your message")
             || lower.contains("ask anything")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || (lower.contains("bypass permissions on")
+                && (line.contains('⏵')
+                    || lower.contains("background")
+                    || lower.contains("shell")))
     })
 }
 
@@ -4473,11 +4633,46 @@ pub(crate) fn arm_bg_completion_watcher(state: AppState, agent_id: String) {
     spawn_bg_completion_watcher(state, agent_id, gen_id);
 }
 
+fn bg_watcher_active_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct BgWatcherGuard(String);
+
+impl BgWatcherGuard {
+    fn try_acquire(agent_id: &str) -> Option<Self> {
+        let mut guard = bg_watcher_active_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.insert(agent_id.to_string()) {
+            Some(Self(agent_id.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for BgWatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = bg_watcher_active_set().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Poll an agent in `EntityStatus::WaitingOnSubagents` every few seconds until its background
 /// shells / direct child subagents exit, then automatically heal its status back to `Idle`
 /// (or `NeedsInput`). Stops immediately if superseded by a new prompt/interrupt (`gen_id`).
+/// Deduplicated per `agent_id` so repeated triggers never stack parallel 3s polling loops.
 fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: u64) {
+    let Some(_guard) = BgWatcherGuard::try_acquire(&agent_id) else {
+        return;
+    };
     tokio::spawn(async move {
+        let _guard = _guard;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -4502,11 +4697,48 @@ fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: 
 }
 
 /// Normalize pane snapshots for stability comparison while preserving elapsed timers and token
-/// counters so active progress in Claude / AGY / Codex is never masked away.
+/// counters for active parent turns, while ignoring background-subagent drawer ticks (below
+/// the input prompt) and animating `Waiting for N background agents to finish` status glyphs
+/// once the parent turn itself is no longer busy.
 fn normalize_pane_for_stability(pane: &str) -> String {
+    let busy = pane_looks_busy(pane);
+    let raw_lines: Vec<&str> = pane.lines().map(str::trim_end).collect();
+    let keep_end = if !busy {
+        let bottom_up: Vec<&str> = raw_lines
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .take(32)
+            .collect();
+        if let Some(prompt_idx_from_bottom) = find_active_tui_prompt_index(&bottom_up) {
+            let mut seen_non_empty = 0usize;
+            let mut cut = raw_lines.len();
+            for (i, line) in raw_lines.iter().enumerate().rev() {
+                if !line.trim().is_empty() {
+                    if seen_non_empty == prompt_idx_from_bottom {
+                        cut = i + 1;
+                        break;
+                    }
+                    seen_non_empty += 1;
+                }
+            }
+            cut
+        } else {
+            raw_lines.len()
+        }
+    } else {
+        raw_lines.len()
+    };
+
     let mut out = String::with_capacity(pane.len());
-    for line in pane.lines() {
-        out.push_str(line.trim_end());
+    for line in &raw_lines[..keep_end] {
+        let trimmed = line.trim();
+        if !busy && is_waiting_for_bg_agents_status_line(trimmed) {
+            out.push_str("__waiting_for_bg_agents__");
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
     }
     out
@@ -5878,9 +6110,9 @@ async fn run_unified_agent_turn_with_checkpoint(
             }
 
             let pane_changed = cur_norm != last_norm;
+            last_snapshot = cur;
             if pane_changed || jsonl_grew {
                 if pane_changed {
-                    last_snapshot = cur;
                     last_norm = cur_norm;
                     saw_change = true;
                     stable_ticks = 0;
@@ -6513,9 +6745,14 @@ async fn run_unified_agent_turn_with_checkpoint(
             None
         };
 
+        let has_pane_bg = !needs_input
+            && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+            && (crate::tmux::parse_tui_background_dock(&last_snapshot).2 > 0
+                || crate::tmux::pane_has_running_subagents(&last_snapshot));
+
         let next_status = if needs_input {
             EntityStatus::NeedsInput
-        } else if bg_activity.is_some() {
+        } else if bg_activity.is_some() || has_pane_bg {
             EntityStatus::WaitingOnSubagents
         } else {
             EntityStatus::Idle
@@ -12093,6 +12330,165 @@ Background task started; I will report back when it finishes.
             "AGY sitting at its idle input box with background tasks running in footer must not look busy"
         );
         assert!(pane_looks_idle_prompt(agy_bg_dock_idle));
+    }
+
+    #[test]
+    fn claude_expanded_bg_drawer_waiting_on_agents_is_idle_prompt_ready() {
+        // Real layout captured from a Claude Code session waiting on background agents with its
+        // expanded `↓ to manage` drawer open below `❯\u{a0}` (pushing `❯` to index 9 from bottom,
+        // past the old `.take(8)` window, and dropping `(shift+tab to cycle)` from the footer).
+        let claude_expanded_drawer = "\
+● Before accounts can go live, the live database has to be changed too.
+✻ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ◯ general-purpose  waiting on 7 shells, 2 subagents · Run the landing line · since Monday 5:51 PM
+  ◯ general-purpose  waiting on 2 shells · Crew: run steps in your image · since Monday 6:38 PM
+  ◯ general-purpose  waiting on 1 shell, 3 subagents · Use ore to develop ore itself · since Sunday 6:08 PM
+  ◯ general-purpose  waiting on 1 shell, 2 subagents · Trial: ordinary git push · since Sunday 6:08 PM
+  ↓ 14 more";
+        assert!(
+            !pane_looks_busy(claude_expanded_drawer),
+            "expanded background-tasks drawer while waiting on background agents must not look busy"
+        );
+        assert!(
+            pane_looks_idle_prompt(claude_expanded_drawer),
+            "expanded background-tasks drawer with ❯ at index 9 must still read as idle prompt"
+        );
+
+        // Even a 12-row expanded drawer pushing `❯` past index 12 must still read as prompt-ready,
+        // and a background row containing `Running…` must not false-positive as parent busy chrome.
+        let mut tall_drawer = String::from(
+            "✻ Waiting for 4 background agents to finish\n\
+             ──────────────────────────────────────────────\n\
+             ❯\u{00a0}\n\
+             ──────────────────────────────────────────────\n\
+               ⏵⏵ bypass permissions on · 35 background tasks · /tasks to see subagents · ↓ to manage\n\
+               ● main\n\
+               ◯ general-purpose  Running tests… · 12m\n",
+        );
+        for i in 1..=11 {
+            tall_drawer.push_str(&format!(
+                "  ◯ general-purpose  waiting on worker {i} · since Monday 6:00 PM\n"
+            ));
+        }
+        tall_drawer.push_str("  ↓ 20 more\n");
+        assert!(!pane_looks_busy(&tall_drawer));
+        assert!(pane_looks_idle_prompt(&tall_drawer));
+
+        // Claude Code sometimes renders `(120s · esc to interrupt)` on the waiting line itself OR
+        // `· esc to interrupt · ↓ to manage` on the background-tasks footer while the parent status
+        // line explicitly reads `Waiting for N background agents to finish`.
+        let waiting_line_with_esc = "\
+● Kicked off background checks.
+✳ Waiting for 3 background agents to finish (120s · esc to interrupt)
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 36 background tasks · esc to interrupt · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 48m · ↓ 285.2k tokens
+  ↓ 16 more";
+        assert!(
+            !pane_looks_busy(waiting_line_with_esc),
+            "Waiting-for-background-agents line + bg-tasks footer esc hint must not block queue draining"
+        );
+        assert!(pane_looks_idle_prompt(waiting_line_with_esc));
+
+        // NBSP after `❯` with placeholder/edit hint must still be recognized as a TUI prompt line.
+        assert!(is_tui_prompt_line("❯\u{00a0}Press up to edit queued messages"));
+
+        // Negative guard: when the parent turn IS actively synthesizing (not waiting on bg agents),
+        // the exact same `· 36 background tasks · esc to interrupt · ↓ to manage` footer MUST keep
+        // `pane_looks_busy == true` so queued prompts wait for the active parent turn to finish!
+        let active_parent_with_bg_drawer = "\
+· Synthesizing…
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}Press up to edit queued messages
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 36 background tasks · esc to interrupt · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 48m · ↓ 285.2k tokens
+  ↓ 16 more";
+        assert!(
+            pane_looks_busy(active_parent_with_bg_drawer),
+            "active parent turn (Synthesizing…) with bg drawer must remain busy"
+        );
+        assert!(!pane_looks_idle_prompt(active_parent_with_bg_drawer));
+    }
+
+    #[test]
+    fn normalize_pane_for_stability_ignores_bg_dock_ticks_and_waiting_glyph_animation() {
+        // Claude Code animates the spinner glyph on `Waiting for N background agents to finish`
+        // AND streams subagent token counters below `❯`. Those ticks must NOT reset `stable_ticks`
+        // and trap the turn watcher for 30 minutes while queued messages pile up.
+        let claude_frame_1 = "\
+● Summary posted.
+✳ Waiting for 3 background agents to finish
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 34 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 51m · ↓ 297.2k tokens
+  ↓ 14 more";
+        let claude_frame_2 = "\
+● Summary posted.
+✻ Waiting for 3 background agents to finish (121s · esc to interrupt)
+──────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 35 background tasks · ↓ to manage
+  ● main
+  ◯ general-purpose  Polling chain.log for job j2               1d 9h 52m · ↓ 298.9k tokens
+  ↓ 15 more";
+        assert_eq!(
+            normalize_pane_for_stability(claude_frame_1),
+            normalize_pane_for_stability(claude_frame_2),
+            "waiting-glyph animation and below-prompt background-task ticks must stabilize"
+        );
+
+        // AGY ticks its below-prompt subagent clock (`7h3m33s` -> `7h3m34s`) every second.
+        let agy_frame_1 = "\
+Let me know what you think!
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m33s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        let agy_frame_2 = "\
+Let me know what you think!
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(self: Tutorial UX Engineer) · Gemini Neon  Waiting for 1 background task · 7h3m34s
+──────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                    auto · Gemini Neon · high · 1 subagent · /agents";
+        assert_eq!(
+            normalize_pane_for_stability(agy_frame_1),
+            normalize_pane_for_stability(agy_frame_2),
+            "AGY below-prompt subagent timer ticks must stabilize when parent turn is idle"
+        );
+
+        // Negative guard 1: active parent turn timers MUST still register as changes.
+        let busy_1 = "✽ Brewing… (esc to interrupt · 14s)\n──────────\n❯\n";
+        let busy_2 = "✽ Brewing… (esc to interrupt · 15s)\n──────────\n❯\n";
+        assert_ne!(
+            normalize_pane_for_stability(busy_1),
+            normalize_pane_for_stability(busy_2)
+        );
+
+        // Negative guard 2: real new assistant output above `❯` MUST still register as a change.
+        let claude_new_output = claude_frame_1.replace("● Summary posted.", "● New reply arrived.");
+        assert_ne!(
+            normalize_pane_for_stability(claude_frame_1),
+            normalize_pane_for_stability(&claude_new_output)
+        );
     }
 
     #[tokio::test]

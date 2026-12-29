@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -3189,21 +3189,43 @@ watch(
   { immediate: true }
 );
 
-onMounted(() => {
-  window.addEventListener('keydown', handleInfraKeydown);
-  void app.refreshHostEnvironments().catch(() => {});
-  void refreshComputeCatalog();
-  // Poll every 10s so the fleet resource utilization graph & sparklines stay responsive.
-  catalogTimer = setInterval(() => void refreshComputeCatalog(), 10_000);
-  applyInfraRouteAction();
-});
+function startCatalogPolling() {
+  if (catalogTimer !== null) return;
+  // Poll every 10s while Machines is active & visible so the fleet resource graph stays responsive.
+  catalogTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void refreshComputeCatalog();
+  }, 10_000);
+}
 
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleInfraKeydown);
+function stopCatalogPolling() {
   if (catalogTimer !== null) {
     clearInterval(catalogTimer);
     catalogTimer = null;
   }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleInfraKeydown);
+  void app.refreshHostEnvironments().catch(() => {});
+  void refreshComputeCatalog();
+  startCatalogPolling();
+  applyInfraRouteAction();
+});
+
+onActivated(() => {
+  void refreshComputeCatalog();
+  startCatalogPolling();
+  applyInfraRouteAction();
+});
+
+onDeactivated(() => {
+  stopCatalogPolling();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleInfraKeydown);
+  stopCatalogPolling();
 });
 </script>
 

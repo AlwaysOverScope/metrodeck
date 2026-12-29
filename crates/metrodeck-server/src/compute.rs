@@ -3019,7 +3019,7 @@ pub(crate) fn describe_isolation_details(
         }
         ComputeIsolationMode::SandboxDir => {
             let run_as = current_os_user_label();
-            if used_seatbelt {
+            let mut details = if used_seatbelt {
                 ComputeIsolationDetails {
                     mechanism: "sandbox_dir_seatbelt".into(),
                     run_as,
@@ -3068,7 +3068,13 @@ pub(crate) fn describe_isolation_details(
                         "network egress is not blocked".into(),
                     ],
                 }
+            };
+            if caps.is_some_and(|c| c.container_cli_installed && !c.container_engine_running) {
+                details.does_not_isolate.push(
+                    "Docker isn't running on this host (container isolation is unavailable until Docker is started)".into(),
+                );
             }
+            details
         }
         ComputeIsolationMode::DirectSsh => ComputeIsolationDetails {
             mechanism: "direct_ssh".into(),
@@ -3573,13 +3579,15 @@ fn score_catalog_entry(
     score.clamp(0, 100) as u8
 }
 
-async fn fetch_remote_capabilities(
+async fn fetch_remote_capabilities_inner(
     state: &AppState,
     infra: &ManagedInfraSpec,
-    _http: &reqwest::Client,
+    force_refresh: bool,
 ) -> Option<ComputeCapabilities> {
-    if let Some(cached) = state.compute.cached_remote_capabilities(&infra.id) {
-        return Some(cached);
+    if !force_refresh {
+        if let Some(cached) = state.compute.cached_remote_capabilities(&infra.id) {
+            return Some(cached);
+        }
     }
     let base = resolve_active_infra_base_url(state, infra).await;
     let base = base.trim().trim_end_matches('/');
@@ -3630,6 +3638,24 @@ async fn fetch_remote_capabilities(
     Some(caps)
 }
 
+async fn fetch_remote_capabilities(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    _http: &reqwest::Client,
+) -> Option<ComputeCapabilities> {
+    fetch_remote_capabilities_inner(state, infra, false).await
+}
+
+fn detect_docker_not_running_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("dockerdesktoplinuxengine")
+        || lower.contains("cannot connect to the docker daemon")
+        || lower.contains("docker: error during connect")
+        || lower.contains("is the docker daemon running")
+        || (lower.contains("open //./pipe/") && lower.contains("docker"))
+        || (lower.contains("podman") && lower.contains("cannot connect"))
+}
+
 pub async fn build_compute_catalog(
     state: &AppState,
     opts: &CatalogQueryOptions,
@@ -3660,6 +3686,7 @@ pub async fn build_compute_catalog(
     let http = crate::net_security::build_lan_http_client(Duration::from_secs(3), false).ok();
 
     // Helper to check if caller can inspect a specific host in the catalog.
+    let mut has_any_host_authorization = false;
     let can_view_host = |infra_id: &str, policy: &ComputeHostPolicy, strict_mode: bool| -> bool {
         if opts.operator_mode {
             return true;
@@ -3673,21 +3700,37 @@ pub async fn build_compute_catalog(
         if global_catalog_decision.effect == PolicyEffect::Allow {
             return true;
         }
-        check_compute_authorization(
-            state,
-            opts.requester_entity_id.as_deref(),
-            opts.project_id.as_deref(),
+        // A caller that already holds an active execution or container-engine grant for this host
+        // is authorized to inspect it in `operator_fleet_catalog` without a separate catalog grant.
+        for tier in [
             ComputeAccessTier::Catalog,
-            Some(infra_id),
-        )
-        .effect
-            == PolicyEffect::Allow
+            ComputeAccessTier::IsolatedBuild,
+            ComputeAccessTier::ContainerEngineSetup,
+            ComputeAccessTier::DirectSsh,
+        ] {
+            if check_compute_authorization(
+                state,
+                opts.requester_entity_id.as_deref(),
+                opts.project_id.as_deref(),
+                tier,
+                Some(infra_id),
+            )
+            .effect
+                == PolicyEffect::Allow
+            {
+                return true;
+            }
+        }
+        false
     };
 
     // 1. Local PC Station (`local-pc`)
     {
         let policy = &local_cfg.compute_policy;
         let visible = can_view_host("local-pc", policy, false);
+        if visible {
+            has_any_host_authorization = true;
+        }
         if !visible {
             if policy.catalog_visible {
                 gated_station_count += 1;
@@ -3695,7 +3738,12 @@ pub async fn build_compute_catalog(
         } else {
             let (accepting, avail_reason) = policy.availability();
             if opts.include_paused || accepting || opts.operator_mode {
-                let mut caps = state.compute.probe_local_capabilities();
+                let compute_bg = state.compute.clone();
+                let mut caps = tokio::task::spawn_blocking(move || {
+                    compute_bg.probe_local_capabilities()
+                })
+                .await
+                .unwrap_or_else(|_| state.compute.probe_local_capabilities());
                 if !policy.allowed_toolchains.is_empty() {
                     caps.toolchains
                         .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));
@@ -3826,6 +3874,9 @@ pub async fn build_compute_catalog(
         }
         let policy = &infra.compute_policy;
         let visible = can_view_host(&infra.id, policy, infra.strict_mode);
+        if visible {
+            has_any_host_authorization = true;
+        }
         if !visible {
             if policy.catalog_visible {
                 gated_station_count += 1;
@@ -3891,6 +3942,15 @@ pub async fn build_compute_catalog(
             if !policy.allowed_toolchains.is_empty() {
                 c.toolchains
                     .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));
+            }
+            if c.container_cli_installed
+                && !c.container_engine_running
+                && c.container_engine_note.is_none()
+            {
+                c.container_engine_note = Some(format!(
+                    "Docker isn't running on '{}' — start Docker Desktop (or WSL 2 Docker) or call operator_fleet_container_engine(action='setup', infra_id='{}').",
+                    infra.name, infra.id
+                ));
             }
         }
 
@@ -4041,6 +4101,7 @@ pub async fn build_compute_catalog(
 
     let catalog_authorized = opts.operator_mode
         || global_catalog_decision.effect == PolicyEffect::Allow
+        || has_any_host_authorization
         || !entries.is_empty();
 
     let catalog_policy_reason = if opts.operator_mode {
@@ -6295,11 +6356,34 @@ async fn start_compute_job_inner(
                 // Only select Container when a container engine is actually running/reachable
                 // (or an explicit container_image was requested). Having the `docker` CLI binary
                 // installed without a running daemon must NOT lock the host out of `sandbox_dir`.
-                let container_engine_running = host_has_running_container_engine(state, &infra_id);
-                if container_engine_running || req.container_image.is_some() {
+                if is_local {
+                    let container_engine_running = host_has_running_container_engine(state, &infra_id);
+                    if container_engine_running || req.container_image.is_some() {
+                        ComputeIsolationMode::Container
+                    } else {
+                        ComputeIsolationMode::SandboxDir
+                    }
+                } else if req.container_image.is_some() {
                     ComputeIsolationMode::Container
                 } else {
-                    ComputeIsolationMode::SandboxDir
+                    // For remote hosts, resolve against fresh remote capabilities when uncached
+                    // so the initial reply never falsely claims `sandbox_dir` for a job that the
+                    // remote host actually executes inside a `container`.
+                    let remote_caps = match state.compute.cached_remote_capabilities(&infra_id) {
+                        Some(c) => Some(c),
+                        None => match remote_spec.as_ref() {
+                            Some(spec) => fetch_remote_capabilities_inner(state, spec, false).await,
+                            None => None,
+                        },
+                    };
+                    match remote_caps {
+                        Some(c) if c.docker_available => ComputeIsolationMode::Container,
+                        Some(_) => ComputeIsolationMode::SandboxDir,
+                        None if host_has_running_container_engine(state, &infra_id) => {
+                            ComputeIsolationMode::Container
+                        }
+                        None => ComputeIsolationMode::Auto,
+                    }
                 }
             }
             ComputeIsolationMode::SandboxDir => {
@@ -6320,11 +6404,41 @@ async fn start_compute_job_inner(
                     let local_caps = state.compute.probe_local_capabilities();
                     if !local_caps.docker_available {
                         let msg = if let Some(note) = local_caps.container_engine_note {
-                            format!("container isolation requested, but {note}")
+                            format!("Docker isn't running on '{}': {note}", local_caps.hostname)
                         } else {
-                            "container isolation requested, but neither docker nor podman is running on this host".into()
+                            format!(
+                                "Docker isn't running on '{}': neither docker nor podman is running on this host",
+                                local_caps.hostname
+                            )
                         };
                         return Err((StatusCode::BAD_REQUEST, msg));
+                    }
+                } else if let Some(ref spec) = remote_spec {
+                    // Check remote container engine availability upfront (refreshing live if the
+                    // cache is absent or reports Docker stopped) so callers get an immediate,
+                    // honest "Docker isn't running" reply instead of queuing a job that later
+                    // exits with code 127.
+                    let needs_refresh = state
+                        .compute
+                        .cached_remote_capabilities(&infra_id)
+                        .is_none_or(|c| !c.docker_available);
+                    let remote_caps = if needs_refresh {
+                        fetch_remote_capabilities_inner(state, spec, true).await
+                    } else {
+                        state.compute.cached_remote_capabilities(&infra_id)
+                    };
+                    if let Some(caps) = remote_caps {
+                        if !caps.docker_available {
+                            let note = caps.container_engine_note.unwrap_or_else(|| {
+                                format!(
+                                    "start Docker Desktop (or WSL 2 Docker) or call operator_fleet_container_engine(action='setup', infra_id='{infra_id}')"
+                                )
+                            });
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!("Docker isn't running on '{infra_name}': {note}"),
+                            ));
+                        }
                     }
                 }
                 ComputeIsolationMode::Container
@@ -7388,7 +7502,7 @@ async fn run_local_compute_job(
                         stderr: String::new(),
                         kill_reason: None,
                         error: Some(format!(
-                            "no reachable container engine on host '{}' (MetroDeck v{}): {note}",
+                            "Docker isn't running on '{}' (MetroDeck v{}): {note}",
                             local_caps.hostname,
                             env!("CARGO_PKG_VERSION")
                         )),
@@ -8115,6 +8229,19 @@ async fn run_remote_compute_job(
                                 j.host_version = remote_job.host_version;
                             }
                         });
+                        let resolved_error = remote_job.error.or_else(|| {
+                            if (remote_job.status == ComputeJobStatus::Failed
+                                || remote_job.exit_code == Some(127))
+                                && detect_docker_not_running_stderr(&remote_job.stderr_tail)
+                            {
+                                Some(format!(
+                                    "Docker isn't running on '{}' — start Docker Desktop (or WSL 2 Docker) or call operator_fleet_container_engine(action='setup', infra_id='{}').",
+                                    spec.name, spec.id
+                                ))
+                            } else {
+                                None
+                            }
+                        });
                         return (
                             ExecOutcome {
                                 status: remote_job.status,
@@ -8122,7 +8249,7 @@ async fn run_remote_compute_job(
                                 stdout: remote_job.stdout_tail,
                                 stderr: remote_job.stderr_tail,
                                 kill_reason: remote_job.kill_reason,
-                                error: remote_job.error,
+                                error: resolved_error,
                             },
                             fetched_local,
                         );
@@ -12622,6 +12749,323 @@ mod tests {
         assert_eq!(hydrated.exit_code, Some(0));
         assert_eq!(hydrated.stdout_tail, "all tests passed");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sorrer_feedback_catalog_authorized_docker_failfast_and_first_reply_isolation() {
+        use axum::{routing::get, Router};
+
+        // 1. Mock remote host where Docker CLI is installed but Docker Desktop is NOT running.
+        let docker_stopped_app = Router::new().route(
+            "/infra/v1/compute/capabilities",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "capabilities": {
+                        "hostname": "SORRER",
+                        "os": "windows",
+                        "arch": "x86_64",
+                        "cpu_cores": 32,
+                        "toolchains": ["rust"],
+                        "docker_available": false,
+                        "container_cli_installed": true,
+                        "container_engine_running": false,
+                        "container_runtime": null,
+                        "container_engine_note": null,
+                        "proxmox_available": false,
+                        "lockai_available": false,
+                        "probed_at": Utc::now().to_rfc3339()
+                    }
+                }))
+            }),
+        );
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let srv1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, docker_stopped_app).await;
+        });
+
+        // 2. Mock remote host where Docker IS running (cold coordinator cache).
+        let docker_running_app = Router::new()
+            .route(
+                "/infra/v1/compute/capabilities",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "capabilities": {
+                            "hostname": "SORRER-RUN",
+                            "os": "windows",
+                            "arch": "x86_64",
+                            "cpu_cores": 32,
+                            "toolchains": ["rust", "docker"],
+                            "docker_available": true,
+                            "container_cli_installed": true,
+                            "container_engine_running": true,
+                            "container_runtime": "docker",
+                            "proxmox_available": false,
+                            "lockai_available": false,
+                            "probed_at": Utc::now().to_rfc3339()
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/infra/v1/compute/exec",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Json(json!({ "ok": true }))
+                }),
+            );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, docker_running_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sorrer-fb-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        let mk_spec = |id: &str, name: &str, ep: String| ManagedInfraSpec {
+            id: id.into(),
+            name: name.into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: ep,
+            endpoints: vec![],
+            connectivity: Default::default(),
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.4.0".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy {
+                catalog_requires_approval: true,
+                ..ComputeHostPolicy::default()
+            },
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_managed_infra(mk_spec(
+                "host-sorrer-stopped",
+                "SORRER",
+                format!("http://{addr1}"),
+            ))
+            .unwrap();
+        state
+            .store
+            .upsert_managed_infra(mk_spec(
+                "host-sorrer-running",
+                "SORRER-RUN",
+                format!("http://{addr2}"),
+            ))
+            .unwrap();
+
+        // Grant ONLY `isolated_build` (no separate `catalog` rule!) to session `ore-2`
+        for iid in ["host-sorrer-stopped", "host-sorrer-running"] {
+            state
+                .store
+                .upsert_permission_rule(PermissionRule {
+                    id: format!("rule-{iid}"),
+                    subject: "entity:ore-2".into(),
+                    effect: PolicyEffect::Allow,
+                    capability: ComputeAccessTier::IsolatedBuild.capability_for(Some(iid)),
+                    reason: "approved isolated_build".into(),
+                    expires_at: Some(now + chrono::Duration::hours(2)),
+                })
+                .unwrap();
+        }
+
+        // Verify #5: `catalog_authorized` is TRUE and granted hosts appear even without a separate
+        // `compute.catalog.*` grant; AND #1: stopped Docker host surfaces "Docker isn't running".
+        let catalog = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: Some("ore-2".into()),
+                project_id: Some("ore-proj".into()),
+                toolchain: None,
+                min_memory_mb: None,
+                include_paused: true,
+                operator_mode: false,
+            },
+        )
+        .await;
+        assert!(
+            catalog.catalog_authorized,
+            "caller with approved isolated_build grant must get catalog_authorized=true"
+        );
+        let stopped_entry = catalog
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "host-sorrer-stopped")
+            .expect("granted host must appear in catalog");
+        let note = stopped_entry
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.container_engine_note.as_deref())
+            .unwrap_or("");
+        assert!(
+            note.contains("Docker isn't running"),
+            "catalog must clearly report Docker isn't running, got: {note}"
+        );
+        let posture_notes = stopped_entry
+            .isolation_posture
+            .as_ref()
+            .map(|p| p.does_not_isolate.join(" "))
+            .unwrap_or_default();
+        assert!(
+            posture_notes.contains("Docker isn't running"),
+            "isolation_posture must mention Docker isn't running, got: {posture_notes}"
+        );
+
+        // Verify #1: requesting `isolation: Container` against a remote host with Docker stopped
+        // fails IMMEDIATELY on the first reply with "Docker isn't running" (never exit code 127).
+        let err = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "host-sorrer-stopped".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::Container,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: Some("ore-proj".into()),
+                requester_entity_id: Some("ore-2".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("container job on host with stopped Docker must fail fast");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(
+            err.1.contains("Docker isn't running"),
+            "expected 'Docker isn't running' on first reply, got: {}",
+            err.1
+        );
+
+        // Verify #4: on a fresh coordinator with NO cached remote capabilities, `isolation: Auto`
+        // resolves live against the remote host and reports `Container` on the VERY FIRST reply
+        // instead of falsely reporting `SandboxDir`.
+        state.compute.invalidate_local_capabilities_cache();
+        let fresh_state = AppState::new(
+            crate::state::AppConfig {
+                credentials_dir: tmp.join("credentials2"),
+                workspaces_dir: tmp.join("workspaces2"),
+                db_path: tmp.join("test2.db"),
+                ..crate::state::AppConfig::default()
+            },
+            metrodeck_store::Store::open_in_memory().unwrap(),
+        );
+        fresh_state
+            .store
+            .upsert_managed_infra(mk_spec(
+                "host-sorrer-running",
+                "SORRER-RUN",
+                format!("http://{addr2}"),
+            ))
+            .unwrap();
+        fresh_state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule-running".into(),
+                subject: "entity:ore-2".into(),
+                effect: PolicyEffect::Allow,
+                capability: ComputeAccessTier::IsolatedBuild
+                    .capability_for(Some("host-sorrer-running")),
+                reason: "approved isolated_build".into(),
+                expires_at: Some(now + chrono::Duration::hours(2)),
+            })
+            .unwrap();
+        let first_reply = start_compute_job(
+            &fresh_state,
+            ComputeExecRequest {
+                infra_id: "host-sorrer-running".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::Auto,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: Some("ore-proj".into()),
+                requester_entity_id: Some("ore-2".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect("auto job on Docker-running remote host must start");
+        assert_eq!(
+            first_reply.isolation_used,
+            ComputeIsolationMode::Container,
+            "first reply must report Container (never SandboxDir) when remote host has Docker running"
+        );
+
+        // Verify stderr fallback detector catches Windows Docker Desktop pipe errors
+        assert!(detect_docker_not_running_stderr(
+            "docker: error during connect: Head \"http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/_ping\": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
+        ));
+        assert!(detect_docker_not_running_stderr(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(!detect_docker_not_running_stderr("error[E0425]: cannot find value"));
+
+        srv1.abort();
+        srv2.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

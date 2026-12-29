@@ -2487,7 +2487,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     scheduleSaveState();
   }
 
+  const inFlightTranscriptRefreshes = new Set<string>();
+  const lastSeenTranscriptVersion = new Map<string, number>();
+  let backgroundSyncActive = false;
+  let diskPollSseSkipCounter = 0;
+
   async function refreshAgentTranscript(agentId: string) {
+    if (inFlightTranscriptRefreshes.has(agentId)) return;
     const startQueueSeq = app.getQueueMutationSeq(agentId);
     if (isDaemonOfflineNow()) {
       const pre = app.prefetchedTranscripts[agentId] ?? (await durableStorage.loadTranscriptSnapshot(agentId));
@@ -2503,6 +2509,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       }
       return;
     }
+    inFlightTranscriptRefreshes.add(agentId);
     try {
       const res = await app.getAgentTranscript(agentId, { limit: 60 });
       transcriptsByAgent.value[agentId] = res;
@@ -2531,6 +2538,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           };
         }
       }
+    } finally {
+      inFlightTranscriptRefreshes.delete(agentId);
     }
   }
 
@@ -2665,6 +2674,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     versionCountByPath.value = {};
     baseContentByPath.value = {};
     transcriptsByAgent.value = {};
+    lastSeenTranscriptVersion.clear();
     quickAskHistory.value = [];
     lastRouteBySpec.value = {};
     pendingOutboxCount.value = 0;
@@ -2681,11 +2691,33 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   function startBackgroundSync() {
     bindGlobalEvents();
+    backgroundSyncActive = true;
+    diskPollSseSkipCounter = 0;
+    // Catch up any linked agent whose transcript bumped while SpecFlowView was inactive
+    const spec = activeSpecPath.value;
+    if (spec && !isDaemonOfflineNow()) {
+      const versions = app.transcriptVersions;
+      for (const ag of getLinkedAgentsForSpec(spec)) {
+        const v = versions[ag.entity_id] ?? 0;
+        if (v > 0 && lastSeenTranscriptVersion.get(ag.entity_id) !== v) {
+          lastSeenTranscriptVersion.set(ag.entity_id, v);
+          void refreshAgentTranscript(ag.entity_id);
+        }
+      }
+    }
     if (diskPollTimer) return;
     diskPollTimer = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (isOfflineNow()) return;
       if (!activeSpecPath.value) return;
+      // Live SSE already pushes `ae-notes-updated` and `ae-specflow-updated`; widen the fallback
+      // disk safety-net poll from 5s to ~45s while SSE is healthy.
+      if (app.syncState === 'live_sse' && app.syncTransportMode === 'sse') {
+        diskPollSseSkipCounter = (diskPollSseSkipCounter + 1) % 9;
+        if (diskPollSseSkipCounter !== 0) return;
+      } else {
+        diskPollSseSkipCounter = 0;
+      }
       try {
         await refreshStateFromServerIfIdle(projectId.value, false);
         if (!contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight() && activeSpecPath.value) {
@@ -2741,6 +2773,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   function stopBackgroundSync() {
+    backgroundSyncActive = false;
     if (diskPollTimer) {
       clearInterval(diskPollTimer);
       diskPollTimer = null;
@@ -2749,15 +2782,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   bindGlobalEvents();
 
-  // Watch SSE transcript version bumps to refresh transcripts live
+  // Watch SSE transcript version bumps to refresh ONLY linked agents whose version actually
+  // changed, and only while SpecFlowView is active & visible.
   watch(
     () => app.transcriptVersions,
     (versions) => {
+      if (!backgroundSyncActive) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       const spec = activeSpecPath.value;
       if (!spec) return;
       const linked = getLinkedAgentsForSpec(spec);
       for (const ag of linked) {
-        if (versions[ag.entity_id]) {
+        const nextVer = versions[ag.entity_id] ?? 0;
+        if (nextVer > 0 && lastSeenTranscriptVersion.get(ag.entity_id) !== nextVer) {
+          lastSeenTranscriptVersion.set(ag.entity_id, nextVer);
           void refreshAgentTranscript(ag.entity_id);
         }
       }
