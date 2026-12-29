@@ -20,6 +20,14 @@ pub fn router(state: AppState) -> Router {
             get(crate::interop::api_system_environments),
         )
         .route(
+            "/api/v1/system/terminal/status",
+            get(crate::pty_migration::api_terminal_status),
+        )
+        .route(
+            "/api/v1/system/terminal/migrate",
+            post(crate::pty_migration::api_terminal_migrate),
+        )
+        .route(
             "/api/v1/internal/git-credential",
             post(crate::integrations::api_internal_git_credential),
         )

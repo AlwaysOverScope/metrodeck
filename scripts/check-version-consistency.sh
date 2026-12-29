@@ -128,6 +128,7 @@ workspace_crates = [
     "metrodeck-host",
     "metrodeck-tools-bridge",
     "metrodeck-clawtree",
+    "metrodeck-pty",
     "metrodeck-server",
     "metrodeck-cli",
     "mdt-sdk",
