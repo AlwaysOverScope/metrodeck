@@ -8842,21 +8842,21 @@ mod tests {
         state
             .store
             .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
-                entity_id: "ore-2-44ddd920".into(),
-                name: "ore-2".into(),
+                entity_id: "test-agent-token-1".into(),
+                name: "test-agent".into(),
                 runtime: metrodeck_protocol::AgentRuntime::Claude,
                 transport: metrodeck_protocol::AgentTransport::Tmux,
                 role: "worker".into(),
                 host_id: "local".into(),
                 infra_id: None,
                 environment_id: None,
-                sandbox_id: "sbx_ore2".into(),
+                sandbox_id: "sbx_test1".into(),
                 lockai_session_id: None,
                 conversation_id: None,
-                project_id: Some("ore-de252e01".into()),
+                project_id: Some("test-proj-token-1".into()),
                 integration_id: None,
                 mcp_ids: vec![],
-                clawtree_session: Some("ore-2-44ddd920".into()),
+                clawtree_session: None,
                 worktree_mode: Default::default(),
                 worktree_path: None,
                 worktree_branch: None,
@@ -8876,9 +8876,9 @@ mod tests {
 
         let token = sign_mcp_session_token(
             &state,
-            Some("ore-2-44ddd920"),
-            Some("ore-de252e01"),
-            Some("ore-2"),
+            Some("test-agent-token-1"),
+            Some("test-proj-token-1"),
+            Some("test-agent"),
             "worker",
         );
 
@@ -8890,8 +8890,8 @@ mod tests {
         );
         let ctx = resolve_verified_mcp_context(&state, &headers, &McpHttpQuery::default())
             .expect("header-carried MCP token must verify");
-        assert_eq!(ctx.agent_id.as_deref(), Some("ore-2-44ddd920"));
-        assert_eq!(ctx.project_id.as_deref(), Some("ore-de252e01"));
+        assert_eq!(ctx.agent_id.as_deref(), Some("test-agent-token-1"));
+        assert_eq!(ctx.project_id.as_deref(), Some("test-proj-token-1"));
 
         // 2. Token passed via `Authorization: Bearer v1...` also authenticates
         let mut bearer_headers = axum::http::HeaderMap::new();
@@ -8901,11 +8901,11 @@ mod tests {
         );
         let ctx2 = resolve_verified_mcp_context(&state, &bearer_headers, &McpHttpQuery::default())
             .expect("bearer MCP token must verify");
-        assert_eq!(ctx2.agent_id.as_deref(), Some("ore-2-44ddd920"));
+        assert_eq!(ctx2.agent_id.as_deref(), Some("test-agent-token-1"));
 
         // 3. Error redaction strips both `?token=` query params and raw `v1.<b64>.<b64>` tokens
         let leaked = format!(
-            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=ore-2-44ddd920): connection refused"
+            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=test-agent-token-1): connection refused"
         );
         let redacted = redact_sensitive_error_text(&leaked);
         assert!(
@@ -8913,7 +8913,7 @@ mod tests {
             "signed token must NEVER appear in redacted error: {redacted}"
         );
         assert!(redacted.contains("token=[REDACTED]"));
-        assert!(redacted.contains("agent_id=ore-2-44ddd920"));
+        assert!(redacted.contains("agent_id=test-agent-token-1"));
 
         let standalone = format!("unexpected auth token {token} in log");
         let redacted2 = redact_sensitive_error_text(&standalone);
