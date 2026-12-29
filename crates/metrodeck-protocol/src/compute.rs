@@ -599,6 +599,9 @@ pub struct ComputeJobRecord {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Hard time limit in seconds enforced by the MetroDeck daemon (auto-kills process group & container on expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_cpus: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

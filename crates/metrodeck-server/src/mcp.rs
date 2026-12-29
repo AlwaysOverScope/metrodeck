@@ -157,22 +157,26 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_run",
-            "description": "Run an authorized command or workload (builds, tests, cross-arch tasks, or other operator-approved work) on a machine in the MetroDeck Operator Fleet (remote VM, homelab server, shared host, or isolated local sandbox) via MetroDeck's hardened broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). Only target MetroDeck Operator Fleet hosts — do not confuse these with a project's own runtime/data-center compute environment. If denied with permission_required, call operator_fleet_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
+            "description": "Run a command, build, or test suite on the MetroDeck Operator Fleet (the user's own brokered machines). Simple rule: you don't need to pick a machine — omit infra_id (or pass infra_id='auto') and MetroDeck automatically picks an open slot on the highest-priority authorized PC (balancing across equal-priority machines) or queues the job FIFO until a slot opens. For long builds or full test suites (>60s), pass workload_kind='long_build' so MetroDeck routes away from local-pc and busy hosts onto a dedicated build PC. Enforces least-privilege authorization, availability modes, Kill Switch, resource limits, and Vault-brokered SSH.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "infra_id": {
                         "type": "string",
-                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc'), OR 'auto' to automatically route to the highest-priority authorized available machine (especially useful with workload_kind='long_build' to offload long builds onto another PC)."
+                        "description": "Optional target machine ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc'). Omit or pass 'auto' (default) to let MetroDeck automatically pick an open slot on the highest-priority authorized machine or queue until one opens."
                     },
                     "workload_kind": {
                         "type": "string",
                         "enum": ["quick", "long_build"],
-                        "description": "Optional workload hint ('quick' or 'long_build'). When infra_id='auto' and workload_kind='long_build' (or timeout_secs >= 180), MetroDeck picks the highest-priority available offload PC with free slots instead of local-pc or a machine already chewing on a long build."
+                        "description": "Optional hint ('quick' or 'long_build'). Pass 'long_build' for compiles or tests expected to take >60s so MetroDeck spawns the job on a higher-priority / dedicated PC instead of local-pc or a busy machine."
+                    },
+                    "queue_if_busy": {
+                        "type": "boolean",
+                        "description": "When true (default), if all eligible machines are at max_concurrent_jobs, hold the job in the FIFO queue and automatically start it on the next open slot instead of failing immediately."
                     },
                     "toolchain": {
                         "type": "string",
-                        "description": "Optional preferred toolchain when infra_id='auto' (e.g. 'rust', 'node', 'docker')."
+                        "description": "Optional preferred toolchain when infra_id is omitted/'auto' (e.g. 'rust', 'node', 'docker')."
                     },
                     "command": {
                         "type": "string",
@@ -224,7 +228,11 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Max execution timeout in seconds (5..=3600, default 600)."
+                        "description": "Hard time limit in seconds (5..=3600, default 600; alias: time_limit_secs). Always set this to the expected runtime plus headroom (e.g. 60 for quick checks, 300-900 for builds): if the job runs past this limit, the MetroDeck daemon automatically SIGKILLs its process group and stops its container with status='timed_out' and frees the slot."
+                    },
+                    "time_limit_secs": {
+                        "type": "integer",
+                        "description": "Alias for timeout_secs: hard time limit in seconds (5..=3600) after which the MetroDeck daemon automatically kills the job."
                     },
                     "max_cpus": {
                         "type": "number",
@@ -262,7 +270,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "project_id": { "type": "string" }
                 },
-                "required": ["infra_id", "command"]
+                "required": ["command"]
             }
         }),
         json!({
@@ -1653,7 +1661,7 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
         "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
     };
     let instructions = format!(
-        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. Before running a long build, full test suite, or heavy compile (expected >60s or heavy CPU/RAM), call `operator_fleet_catalog(workload_kind='long_build')` to check operator-configured machine priorities (`job_priority`, `routing_guidance`, and `recommended_for_long_builds_infra_id`) and spawn the work on the highest-priority available offload PC (or pass `infra_id='auto'` with `workload_kind='long_build'` to `operator_fleet_run`) instead of hogging a lower-priority or local machine. When running authorized workloads on the Operator Fleet, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated pool of personal PCs, homelab servers, and remote VMs — NOT a project's own deployment/data-center infrastructure. To offload a build or command when you don't care which machine runs it, simply call `operator_fleet_run(command='...', timeout_secs=<limit>)` (omit `infra_id` or pass `infra_id='auto'`): MetroDeck automatically picks an open slot on the highest-priority authorized machine (balancing across equal-priority PCs) or queues it FIFO until a slot opens. Always set `timeout_secs` to the expected runtime plus headroom so runaway jobs are automatically killed by the MetroDeck daemon. For long builds or full test suites (>60s), pass `workload_kind='long_build'` (or check `operator_fleet_catalog(workload_kind='long_build')` -> `recommended_for_long_builds_infra_id`) so the work runs on a dedicated/higher-priority PC instead of hogging a local or busy machine. If a machine needs approval, call `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` when genuinely needed with short TTL), never extract SSH keys, and respect kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -5569,7 +5577,8 @@ async fn execute_mcp_tool_direct(
                 .get("infra_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .unwrap_or("")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto")
                 .to_string();
             let command = args
                 .get("command")
@@ -5577,8 +5586,8 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            if raw_infra_id.is_empty() || command.is_empty() {
-                return mcp_tool_err("infra_id and command are required (pass infra_id='auto' to route by machine priority)");
+            if command.is_empty() {
+                return mcp_tool_err("command is required (infra_id is optional and defaults to 'auto')");
             }
             let access_tier = match args
                 .get("access_tier")
@@ -5588,7 +5597,10 @@ async fn execute_mcp_tool_direct(
                 "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
                 _ => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
             };
-            let timeout_secs_hint = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let timeout_secs_hint = args
+                .get("timeout_secs")
+                .or_else(|| args.get("time_limit_secs"))
+                .and_then(|v| v.as_u64());
             let workload_kind_arg = args
                 .get("workload_kind")
                 .and_then(|v| v.as_str())
@@ -5608,69 +5620,11 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-
-            let infra_id = if raw_infra_id.eq_ignore_ascii_case("auto") {
-                let pid_auto = resolve_pid().ok();
-                let auto_cat = crate::compute::build_compute_catalog(
-                    state,
-                    &crate::compute::CatalogQueryOptions {
-                        requester_entity_id: ctx.agent_id.clone(),
-                        project_id: pid_auto,
-                        toolchain: toolchain_arg,
-                        min_memory_mb: args.get("max_memory_mb").and_then(|v| v.as_u64()),
-                        workload_kind: workload_kind_arg.clone(),
-                        include_paused: false,
-                        operator_mode: false,
-                    },
-                )
-                .await;
-                let prefer_long = workload_kind_arg
-                    .as_deref()
-                    .map(|w| matches!(w.to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
-                    .unwrap_or(false);
-                let chosen = if prefer_long {
-                    auto_cat
-                        .recommended_for_long_builds_infra_id
-                        .as_deref()
-                        .and_then(|id| {
-                            auto_cat.entries.iter().find(|e| {
-                                e.infra_id == id
-                                    && e.accepting_jobs
-                                    && e.authorized_tiers.contains(&access_tier)
-                            })
-                        })
-                        .or_else(|| {
-                            auto_cat.entries.iter().find(|e| {
-                                e.accepting_jobs && e.authorized_tiers.contains(&access_tier)
-                            })
-                        })
-                } else {
-                    auto_cat.entries.iter().find(|e| {
-                        e.accepting_jobs && e.authorized_tiers.contains(&access_tier)
-                    })
-                };
-                if let Some(entry) = chosen {
-                    entry.infra_id.clone()
-                } else if let Some(best) = auto_cat
-                    .recommended_for_long_builds_infra_id
-                    .as_deref()
-                    .or(auto_cat.recommended_infra_id.as_deref())
-                {
-                    return mcp_tool_err(format!(
-                        "permission_required: highest-priority available machine '{best}' requires operator approval for '{}' — call operator_fleet_request_access(access_tier='{}', infra_id='{best}', reason='...') first. {}",
-                        access_tier.as_str(),
-                        access_tier.as_str(),
-                        auto_cat.routing_guidance
-                    ));
-                } else {
-                    return mcp_tool_err(format!(
-                        "no available Operator Fleet machine is currently accepting jobs for infra_id='auto'. {}",
-                        auto_cat.routing_guidance
-                    ));
-                }
-            } else {
-                raw_infra_id
-            };
+            let queue_if_busy = args
+                .get("queue_if_busy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let infra_id = raw_infra_id;
             let isolation = args
                 .get("isolation")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeIsolationMode>(v.clone()).ok())
@@ -5738,7 +5692,10 @@ async fn execute_mcp_tool_direct(
                 .get("cleanup_image")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let timeout_secs = args
+                .get("timeout_secs")
+                .or_else(|| args.get("time_limit_secs"))
+                .and_then(|v| v.as_u64());
             let max_cpus = args.get("max_cpus").and_then(|v| v.as_f64());
             let max_memory_mb = args.get("max_memory_mb").and_then(|v| v.as_u64());
             let max_disk_mb = args.get("max_disk_mb").and_then(|v| v.as_u64());
@@ -5814,10 +5771,17 @@ async fn execute_mcp_tool_direct(
                     Err(e) => mcp_tool_err(format!("workspace sync dry-run failed: {e}")),
                 };
             }
-            match crate::compute::start_compute_job_with_wait_cap(state, req, false, max_sync_wait)
-                .await
+            match crate::compute::submit_auto_or_queued_compute_job(
+                state,
+                req,
+                workload_kind_arg,
+                toolchain_arg,
+                queue_if_busy,
+                max_sync_wait,
+            )
+            .await
             {
-                Ok(job) => {
+                Ok((job, was_queued)) => {
                     let still_running = matches!(
                         job.status,
                         metrodeck_protocol::ComputeJobStatus::Queued
@@ -5825,27 +5789,36 @@ async fn execute_mcp_tool_direct(
                             | metrodeck_protocol::ComputeJobStatus::Running
                     );
                     if wait && still_running {
+                        let note = if job.status == metrodeck_protocol::ComputeJobStatus::Queued {
+                            format!(
+                                "All eligible machines are currently busy; job '{}' is queued FIFO and will start automatically on the next open slot. Poll operator_fleet_job_status(job_id='{}') or cancel anytime.",
+                                job.job_id, job.job_id
+                            )
+                        } else {
+                            format!(
+                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
+                                job.job_id, wait_timeout_secs, job.job_id
+                            )
+                        };
                         mcp_tool_ok(json!({
                             "ok": true,
                             "still_running": true,
+                            "queued": was_queued || job.status == metrodeck_protocol::ComputeJobStatus::Queued,
                             "job": job,
-                            "note": format!(
-                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
-                                job.job_id, wait_timeout_secs, job.job_id
-                            ),
+                            "note": note,
                         }))
                     } else {
                         mcp_tool_ok(json!({
                             "ok": true,
+                            "queued": was_queued,
                             "job": job,
                         }))
                     }
                 }
-                Err((status, err)) => mcp_tool_ok(json!({
-                    "ok": false,
-                    "status_code": status.as_u16(),
-                    "error": err,
-                })),
+                Err((status, err)) => mcp_tool_err(format!(
+                    "HTTP {}: {err}",
+                    status.as_u16()
+                )),
             }
         }
         "operator_fleet_job_status" | "compute_job_status" => {
@@ -8035,6 +8008,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(10),
+            timeout_secs: Some(600),
             effective_cpus: None,
             effective_memory_mb: None,
             effective_disk_mb: None,
@@ -9969,14 +9943,13 @@ mod tests {
             .unwrap_or("")
             .contains("FastBuildPC"));
 
-        // 2. operator_fleet_run with infra_id='auto' and workload_kind='long_build' before approval
-        // prompts with permission_required naming the highest-priority host ('host-fast-build')!
+        // 2. operator_fleet_run with OMITTED infra_id and workload_kind='long_build' before approval
+        // defaults to 'auto' and prompts with permission_required naming the highest-priority host!
         let run_res = execute_mcp_tool_direct(
             &state,
             &ctx,
             "operator_fleet_run",
             &json!({
-                "infra_id": "auto",
                 "workload_kind": "long_build",
                 "command": "cargo test --workspace"
             }),
@@ -9986,14 +9959,14 @@ mod tests {
         let err_text = run_res["content"][0]["text"].as_str().unwrap();
         assert!(
             err_text.contains("permission_required") && err_text.contains("host-fast-build"),
-            "auto routing should name highest-priority host 'host-fast-build': {err_text}"
+            "auto routing with omitted infra_id should name highest-priority host 'host-fast-build': {err_text}"
         );
 
-        // 3. Initialize instructions teach agents to route long builds onto higher-priority PCs
+        // 3. Initialize instructions clearly teach agents they can omit infra_id & use workload_kind='long_build'
         let init = initialize_result(None);
         let instr = init["instructions"].as_str().unwrap();
         assert!(instr.contains("workload_kind='long_build'"));
-        assert!(instr.contains("recommended_for_long_builds_infra_id"));
+        assert!(instr.contains("omit `infra_id`"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

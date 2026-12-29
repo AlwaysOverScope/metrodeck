@@ -137,6 +137,13 @@ struct ActiveJobEntry {
     cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
 }
 
+struct QueuedJobCancelEntry {
+    /// Target `infra_id` (`None` when queued in fleet-wide `"auto"` mode).
+    target_infra_id: Option<String>,
+    requester_entity_id: Option<String>,
+    cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedRevokedDelegatedGrants {
     #[serde(default)]
@@ -150,6 +157,8 @@ struct PersistedRevokedDelegatedGrants {
 #[derive(Clone, Default)]
 pub struct ComputeManager {
     active: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
+    queued_cancels: Arc<Mutex<HashMap<String, QueuedJobCancelEntry>>>,
+    slot_notify: Arc<tokio::sync::Notify>,
     jobs: Arc<Mutex<VecDeque<ComputeJobRecord>>>,
     fetched_jobs: Arc<Mutex<HashSet<String>>>,
     persisted_jobs_loaded: Arc<AtomicBool>,
@@ -470,6 +479,11 @@ impl ComputeManager {
         guard.insert(infra_id.to_string(), (Utc::now(), caps));
     }
 
+    pub(crate) fn invalidate_remote_capabilities(&self, infra_id: &str) {
+        let mut guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(infra_id);
+    }
+
     pub fn list_jobs(
         &self,
         infra_id: Option<&str>,
@@ -620,6 +634,10 @@ impl ComputeManager {
 
     pub(crate) fn insert_job(&self, record: ComputeJobRecord) {
         let mut guard = self.jobs.lock().unwrap();
+        if let Some(existing) = guard.iter_mut().find(|j| j.job_id == record.job_id) {
+            *existing = record;
+            return;
+        }
         guard.push_front(record);
         if guard.len() > MAX_RETAINED_JOBS {
             let fetched = self
@@ -688,7 +706,40 @@ impl ComputeManager {
     }
 
     fn unregister_active(&self, job_id: &str) {
-        let mut guard = self.active.lock().unwrap();
+        {
+            let mut guard = self.active.lock().unwrap();
+            guard.remove(job_id);
+        }
+        self.notify_slots_changed();
+    }
+
+    /// Wake any jobs waiting in the fleet spillover queue because a job finished or an operator
+    /// updated machine limits, availability, or kill-switch state.
+    pub fn notify_slots_changed(&self) {
+        self.slot_notify.notify_waiters();
+    }
+
+    fn register_queued(
+        &self,
+        job_id: &str,
+        target_infra_id: Option<String>,
+        requester_entity_id: Option<String>,
+    ) -> watch::Receiver<Option<(ComputeJobStatus, String)>> {
+        let (tx, rx) = watch::channel(None);
+        let mut guard = self.queued_cancels.lock().unwrap();
+        guard.insert(
+            job_id.to_string(),
+            QueuedJobCancelEntry {
+                target_infra_id,
+                requester_entity_id,
+                cancel_tx: tx,
+            },
+        );
+        rx
+    }
+
+    fn unregister_queued(&self, job_id: &str) {
+        let mut guard = self.queued_cancels.lock().unwrap();
         guard.remove(job_id);
     }
 
@@ -721,12 +772,22 @@ impl ComputeManager {
         reason: &str,
     ) -> usize {
         let targets: Vec<watch::Sender<Option<(ComputeJobStatus, String)>>> = {
-            let guard = self.active.lock().unwrap();
-            guard
-                .values()
-                .filter(|e| e.infra_id == infra_id)
-                .map(|e| e.cancel_tx.clone())
-                .collect()
+            let mut list: Vec<_> = {
+                let guard = self.active.lock().unwrap();
+                guard
+                    .values()
+                    .filter(|e| e.infra_id == infra_id)
+                    .map(|e| e.cancel_tx.clone())
+                    .collect()
+            };
+            let q_guard = self.queued_cancels.lock().unwrap();
+            list.extend(
+                q_guard
+                    .values()
+                    .filter(|e| e.target_infra_id.as_deref() == Some(infra_id))
+                    .map(|e| e.cancel_tx.clone()),
+            );
+            list
         };
         let mut count = 0;
         for tx in targets {
@@ -736,7 +797,7 @@ impl ComputeManager {
         count
     }
 
-    /// Cancel a single active compute job. If `requester_entity_id` is supplied (agent caller),
+    /// Cancel a single active or queued compute job. If `requester_entity_id` is supplied (agent caller),
     /// only allows cancelling jobs started by that same agent.
     pub fn cancel_job(
         &self,
@@ -744,8 +805,26 @@ impl ComputeManager {
         requester_entity_id: Option<&str>,
         reason: &str,
     ) -> Result<bool, String> {
-        let tx = {
+        let active_tx = {
             let guard = self.active.lock().unwrap();
+            if let Some(entry) = guard.get(job_id) {
+                if let Some(req_id) = requester_entity_id {
+                    if entry.requester_entity_id.as_deref() != Some(req_id) {
+                        return Err("cannot cancel a compute job started by another session".into());
+                    }
+                }
+                Some(entry.cancel_tx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = active_tx {
+            let _ = tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
+            return Ok(true);
+        }
+
+        let queued_tx = {
+            let guard = self.queued_cancels.lock().unwrap();
             let Some(entry) = guard.get(job_id) else {
                 return Ok(false);
             };
@@ -756,7 +835,7 @@ impl ComputeManager {
             }
             entry.cancel_tx.clone()
         };
-        let _ = tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
+        let _ = queued_tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
         Ok(true)
     }
 
@@ -3420,6 +3499,7 @@ pub fn update_local_compute_policy(
             .compute
             .kill_all_for_infra("local-pc", ComputeJobStatus::KilledBySwitch, reason);
     }
+    state.compute.notify_slots_changed();
 
     let _ = state.store.append_event(
         "compute.policy_updated",
@@ -3564,6 +3644,10 @@ pub async fn set_host_kill_switch(
             "remote_notified": remote_notified,
         }),
     );
+
+    if !req.engage {
+        state.compute.notify_slots_changed();
+    }
 
     Ok(KillSwitchResponse {
         ok: true,
@@ -6321,7 +6405,7 @@ pub async fn start_compute_job(
     req: ComputeExecRequest,
     operator_bypass: bool,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
-    start_compute_job_inner(state, req, operator_bypass, None, None, None).await
+    start_compute_job_inner(state, req, operator_bypass, None, None, None, None).await
 }
 
 /// Start a compute job with an optional cap on how long a synchronous (`wait: true`) caller waits
@@ -6334,7 +6418,393 @@ pub async fn start_compute_job_with_wait_cap(
     operator_bypass: bool,
     max_sync_wait: Option<Duration>,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
-    start_compute_job_inner(state, req, operator_bypass, None, None, max_sync_wait).await
+    start_compute_job_inner(state, req, operator_bypass, None, None, max_sync_wait, None).await
+}
+
+/// Choose an open slot from the catalog for an auto-routed job:
+/// 1. Only considers machines that are currently accepting jobs AND authorized for `access_tier`.
+/// 2. Ranks by machine `job_priority`, `recommendation_score`, long-build offload preference, and
+///    lowest slot utilization (`active_jobs / max_concurrent_jobs`).
+/// 3. Among tied top-tier machines (same `job_priority`, within 4 score points, same utilization
+///    bucket), picks one randomly so concurrent jobs fan out naturally across free PCs.
+pub fn pick_best_open_slot_host<'a>(
+    catalog: &'a ComputeCatalogResponse,
+    access_tier: ComputeAccessTier,
+    prefer_long_build: bool,
+) -> Option<&'a ComputeCatalogEntry> {
+    let candidates: Vec<&ComputeCatalogEntry> = catalog
+        .entries
+        .iter()
+        .filter(|e| e.accepting_jobs && e.authorized_tiers.contains(&access_tier))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let rank_entry = |e: &ComputeCatalogEntry| -> (i32, i32) {
+        let remote_bonus: i32 = if prefer_long_build && !e.is_local { 20 } else { 0 };
+        let free_long_bonus: i32 = if prefer_long_build {
+            if e.active_long_jobs == 0 {
+                15
+            } else {
+                -15 * (e.active_long_jobs as i32)
+            }
+        } else {
+            0
+        };
+        let total = (e.job_priority as i32) * 2
+            + (e.recommendation_score as i32)
+            + remote_bonus
+            + free_long_bonus;
+        let max_slots = e.max_concurrent_jobs.max(1) as i32;
+        let util_pct = ((e.active_jobs as i32) * 100) / max_slots;
+        (total, -util_pct)
+    };
+
+    let best = candidates
+        .iter()
+        .copied()
+        .max_by_key(|e| (rank_entry(e), e.job_priority))?;
+    let (best_score, best_neg_util) = rank_entry(best);
+
+    let tied: Vec<&ComputeCatalogEntry> = candidates
+        .into_iter()
+        .filter(|e| {
+            let (s, neg_u) = rank_entry(e);
+            e.job_priority == best.job_priority
+                && best_score - s <= 4
+                && (best_neg_util - neg_u).abs() <= 10
+        })
+        .collect();
+
+    if tied.len() <= 1 {
+        return Some(best);
+    }
+    let idx = (uuid::Uuid::new_v4().as_u128() as usize) % tied.len();
+    Some(tied[idx])
+}
+
+/// Returns true when `catalog` has at least one authorized machine that is enabled (not paused,
+/// not cut-off, not draining, not offline) and is only temporarily unavailable because all of its
+/// `max_concurrent_jobs` slots are currently full.
+fn has_busy_authorized_host(
+    catalog: &ComputeCatalogResponse,
+    access_tier: ComputeAccessTier,
+) -> bool {
+    catalog.entries.iter().any(|e| {
+        e.authorized_tiers.contains(&access_tier)
+            && e.health != HealthState::Offline
+            && !e.kill_switch_engaged
+            && e.compute_mode != HostComputeMode::Paused
+            && e.compute_mode != HostComputeMode::Draining
+            && !(e.compute_mode == HostComputeMode::IdleOnly && e.owner_present)
+            && e.active_jobs >= e.max_concurrent_jobs
+    })
+}
+
+/// Submit a compute job with optional auto-routing (`infra_id` omitted or `"auto"`) and automatic
+/// FIFO spillover queueing when all eligible authorized machines are temporarily at capacity.
+///
+/// Queued jobs appear immediately in `GET /api/v1/compute/jobs` (status `queued`), can be rejected
+/// anytime via `DELETE /api/v1/compute/jobs/{job_id}`, and wake up the moment a running job ends
+/// or the operator raises machine job limits live.
+pub async fn submit_auto_or_queued_compute_job(
+    state: &AppState,
+    mut req: ComputeExecRequest,
+    workload_kind: Option<String>,
+    toolchain: Option<String>,
+    queue_if_busy: bool,
+    max_sync_wait: Option<Duration>,
+) -> Result<(ComputeJobRecord, bool), (StatusCode, String)> {
+    let raw_id = req.infra_id.trim().to_string();
+    let is_auto = raw_id.is_empty() || raw_id.eq_ignore_ascii_case("auto");
+    let prefer_long = workload_kind
+        .as_deref()
+        .map(|w| matches!(w.trim().to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
+        .unwrap_or(false)
+        || req.timeout_secs.unwrap_or(0) >= 180;
+
+    let command_text = req.command.trim().to_string();
+    if command_text.is_empty() || command_text.len() > 16_384 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "command must be 1..=16384 characters".into(),
+        ));
+    }
+
+    // 1. Try immediate slot dispatch first.
+    let should_queue_target: Option<(String, String)> = if is_auto {
+        let cat = build_compute_catalog(
+            state,
+            &CatalogQueryOptions {
+                requester_entity_id: req.requester_entity_id.clone(),
+                project_id: req.project_id.clone(),
+                toolchain: toolchain.clone(),
+                min_memory_mb: req.max_memory_mb,
+                workload_kind: workload_kind.clone(),
+                include_paused: true,
+                operator_mode: false,
+            },
+        )
+        .await;
+
+        if let Some(chosen) = pick_best_open_slot_host(&cat, req.access_tier, prefer_long) {
+            req.infra_id = chosen.infra_id.clone();
+            match start_compute_job_inner(
+                state,
+                req.clone(),
+                false,
+                None,
+                None,
+                max_sync_wait,
+                None,
+            )
+            .await
+            {
+                Ok(job) => return Ok((job, false)),
+                Err((StatusCode::TOO_MANY_REQUESTS, _)) if queue_if_busy => {
+                    Some(("auto".into(), "Any Available Machine (Auto Queue)".into()))
+                }
+                Err(e) => return Err(e),
+            }
+        } else if queue_if_busy && has_busy_authorized_host(&cat, req.access_tier) {
+            Some(("auto".into(), "Any Available Machine (Auto Queue)".into()))
+        } else if let Some(best) = cat
+            .recommended_for_long_builds_infra_id
+            .as_deref()
+            .or(cat.recommended_infra_id.as_deref())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required: highest-priority available machine '{best}' requires operator approval for '{}' — call operator_fleet_request_access(access_tier='{}', infra_id='{best}', reason='...') first. {}",
+                    req.access_tier.as_str(),
+                    req.access_tier.as_str(),
+                    cat.routing_guidance
+                ),
+            ));
+        } else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "no available Operator Fleet machine is currently accepting jobs for auto-routing. {}",
+                    cat.routing_guidance
+                ),
+            ));
+        }
+    } else {
+        match start_compute_job_inner(
+            state,
+            req.clone(),
+            false,
+            None,
+            None,
+            max_sync_wait,
+            None,
+        )
+        .await
+        {
+            Ok(job) => return Ok((job, false)),
+            Err((StatusCode::TOO_MANY_REQUESTS, _)) if queue_if_busy => {
+                let host_name = if raw_id == "local-pc" {
+                    "Local Host (This Machine)".to_string()
+                } else {
+                    state
+                        .store
+                        .get_managed_infra(&raw_id)
+                        .map(|s| s.name)
+                        .unwrap_or_else(|_| raw_id.clone())
+                };
+                Some((raw_id.clone(), host_name))
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    // 2. All eligible slots are full -> enqueue FIFO and dispatch as soon as a slot opens!
+    let (queue_infra_id, queue_infra_name) = should_queue_target.unwrap();
+    let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
+    let now = Utc::now();
+    let orig_wait = req.wait;
+    let effective_timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    let queue_record = ComputeJobRecord {
+        job_id: job_id.clone(),
+        infra_id: queue_infra_id.clone(),
+        infra_name: queue_infra_name.clone(),
+        project_id: req.project_id.clone(),
+        requester_entity_id: req.requester_entity_id.clone(),
+        access_tier: req.access_tier,
+        isolation_used: req.isolation,
+        command: command_text.clone(),
+        workdir: req.workdir.clone(),
+        status: ComputeJobStatus::Queued,
+        exit_code: None,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        artifacts_fetched: Vec::new(),
+        artifacts_archive_b64: None,
+        error: None,
+        kill_reason: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+        duration_ms: None,
+        timeout_secs: Some(effective_timeout_secs),
+        effective_cpus: req.max_cpus,
+        effective_memory_mb: req.max_memory_mb,
+        effective_disk_mb: req.max_disk_mb,
+        priority: req.priority,
+        cache_volume: req.cache_volume.clone(),
+        limits_enforcement: None,
+        isolation_details: None,
+        sync_manifest: None,
+        container_runtime: None,
+        host_version: None,
+    };
+    state.compute.insert_job(queue_record.clone());
+    let mut cancel_rx = state.compute.register_queued(
+        &job_id,
+        if is_auto { None } else { Some(raw_id.clone()) },
+        req.requester_entity_id.clone(),
+    );
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<ComputeJobRecord>();
+    let st = state.clone();
+    let jid_bg = job_id.clone();
+    let bg_req = req;
+    let bg_workload = workload_kind;
+    let bg_toolchain = toolchain;
+    let queue_timeout = Duration::from_secs(
+        bg_req
+            .timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
+    );
+
+    let bg_queue_record = queue_record.clone();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + queue_timeout;
+        let finish_queued = |status: ComputeJobStatus, err: Option<String>, kill: Option<String>| {
+            st.compute.unregister_queued(&jid_bg);
+            let done_at = Utc::now();
+            let final_rec = st
+                .compute
+                .update_job(&jid_bg, |j| {
+                    j.status = status;
+                    j.error = err.clone();
+                    j.kill_reason = kill.clone();
+                    j.finished_at = Some(done_at);
+                    j.duration_ms = Some((done_at - j.created_at).num_milliseconds().max(0) as u64);
+                })
+                .unwrap_or_else(|| bg_queue_record.clone());
+            st.compute.persist_recent_jobs_to_store(&st);
+            final_rec
+        };
+
+        loop {
+            // Check cancellation first
+            if let Some((c_status, c_reason)) = cancel_rx.borrow().clone() {
+                let rec = finish_queued(c_status, None, Some(c_reason));
+                let _ = done_tx.send(rec);
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let rec = finish_queued(
+                    ComputeJobStatus::TimedOut,
+                    Some("timed out waiting in compute queue for an open slot".into()),
+                    None,
+                );
+                let _ = done_tx.send(rec);
+                return;
+            }
+
+            // Try to claim an open slot
+            let candidate_id: Option<String> = if is_auto {
+                let cat = build_compute_catalog(
+                    &st,
+                    &CatalogQueryOptions {
+                        requester_entity_id: bg_req.requester_entity_id.clone(),
+                        project_id: bg_req.project_id.clone(),
+                        toolchain: bg_toolchain.clone(),
+                        min_memory_mb: bg_req.max_memory_mb,
+                        workload_kind: bg_workload.clone(),
+                        include_paused: true,
+                        operator_mode: false,
+                    },
+                )
+                .await;
+                pick_best_open_slot_host(&cat, bg_req.access_tier, prefer_long)
+                    .map(|e| e.infra_id.clone())
+            } else {
+                Some(raw_id.clone())
+            };
+
+            if let Some(chosen_id) = candidate_id {
+                let mut dispatch_req = bg_req.clone();
+                dispatch_req.infra_id = chosen_id;
+                dispatch_req.wait = true;
+                match start_compute_job_inner(
+                    &st,
+                    dispatch_req,
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(jid_bg.clone()),
+                )
+                .await
+                {
+                    Ok(completed_job) => {
+                        st.compute.unregister_queued(&jid_bg);
+                        let _ = done_tx.send(completed_job);
+                        return;
+                    }
+                    Err((StatusCode::TOO_MANY_REQUESTS, _)) => {
+                        // Still full — keep waiting until notified
+                    }
+                    Err((StatusCode::SERVICE_UNAVAILABLE, _)) if is_auto => {
+                        // Host went away mid-dispatch in auto mode — retry on another available host
+                    }
+                    Err((_, msg)) => {
+                        let st_kind = if msg.contains("host_paused_or_cut_off") {
+                            ComputeJobStatus::KilledBySwitch
+                        } else {
+                            ComputeJobStatus::Failed
+                        };
+                        let rec = finish_queued(st_kind, Some(msg), None);
+                        let _ = done_tx.send(rec);
+                        return;
+                    }
+                }
+            }
+
+            let notified = st.compute.slot_notify.notified();
+            tokio::select! {
+                _ = cancel_rx.changed() => {}
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
+        }
+    });
+
+    if !orig_wait {
+        return Ok((
+            state.compute.get_job(&job_id).unwrap_or(queue_record),
+            true,
+        ));
+    }
+
+    let wait_budget = max_sync_wait.unwrap_or(queue_timeout);
+    match tokio::time::timeout(wait_budget, done_rx).await {
+        Ok(Ok(final_job)) => Ok((final_job, true)),
+        _ => Ok((
+            state.compute.get_job(&job_id).unwrap_or(queue_record),
+            true,
+        )),
+    }
 }
 
 async fn start_compute_job_inner(
@@ -6344,6 +6814,7 @@ async fn start_compute_job_inner(
     verified_delegated: Option<ComputeDelegatedGrant>,
     remote_caller_host_label: Option<String>,
     max_sync_wait: Option<Duration>,
+    reuse_job_id: Option<String>,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
     let infra_id = validate_infra_id(&req.infra_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
@@ -6737,7 +7208,9 @@ async fn start_compute_job_inner(
         }
     }
 
-    let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
+    let job_id = reuse_job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("cjob_{}", &crate::short_id::random_hex(12)));
     let now = Utc::now();
 
     // Jobs that run here share this machine's combined budget: take this job's share now (it is
@@ -6923,6 +7396,7 @@ async fn start_compute_job_inner(
         started_at: None,
         finished_at: None,
         duration_ms: None,
+        timeout_secs: Some(timeout_secs),
         effective_cpus: Some((effective_cpus * 100.0).round() / 100.0),
         effective_memory_mb: Some(effective_memory_mb),
         effective_disk_mb: Some(effective_disk_mb),
@@ -8327,6 +8801,9 @@ async fn run_remote_compute_job(
             }
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
+            // Always forward the effective hard time limit so the remote MetroDeck daemon
+            // automatically kills runaway processes/containers when `timeout_secs` expires.
+            forwarded.timeout_secs = Some(timeout.as_secs());
             // `run_remote_compute_job` already runs inside the coordinator's background task
             // (the caller returned immediately if `req.wait == false`). Always wait for the
             // remote host's terminal job result here so async (`wait=false`) remote jobs never
@@ -8621,18 +9098,34 @@ async fn run_remote_compute_job(
                     );
                 }
                 Some(Err(e)) => {
+                    let is_timeout = e.is_timeout();
                     let clean_err =
                         crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
                     return (
                         ExecOutcome {
-                            status: ComputeJobStatus::Failed,
+                            status: if is_timeout {
+                                ComputeJobStatus::TimedOut
+                            } else {
+                                ComputeJobStatus::Failed
+                            },
                             exit_code: None,
                             stdout: String::new(),
                             stderr: String::new(),
-                            kill_reason: None,
-                            error: Some(format!(
-                                "remote /infra/v1/compute/exec transport error: {clean_err}"
-                            )),
+                            kill_reason: if is_timeout {
+                                Some(format!(
+                                    "remote compute job exceeded {}s timeout",
+                                    timeout.as_secs()
+                                ))
+                            } else {
+                                None
+                            },
+                            error: Some(if is_timeout {
+                                format!("timed out after {}s on '{}'", timeout.as_secs(), spec.name)
+                            } else {
+                                format!(
+                                    "remote /infra/v1/compute/exec transport error: {clean_err}"
+                                )
+                            }),
                         },
                         Vec::new(),
                     );
@@ -8996,6 +9489,8 @@ pub async fn api_update_local_compute_policy(
         )
     })?;
     let (accepting, reason) = policy.availability();
+    let caps = state.compute.probe_local_capabilities();
+    let budget = HostJobBudget::from_policy(&policy, caps.cpu_cores as f64);
     Ok(Json(json!({
         "ok": true,
         "infra_id": "local-pc",
@@ -9003,6 +9498,8 @@ pub async fn api_update_local_compute_policy(
         "accepting_jobs": accepting,
         "availability_reason": reason,
         "jobs_terminated": terminated,
+        "job_budget": budget,
+        "job_budget_in_use": state.compute.budget_in_use("local-pc"),
     })))
 }
 
@@ -9082,6 +9579,10 @@ pub async fn api_update_infra_compute_policy(
             &reason,
         );
     }
+    if req.preferred_container_runtime.is_some() {
+        state.compute.invalidate_remote_capabilities(&saved.id);
+    }
+    state.compute.notify_slots_changed();
 
     let _ = state.store.append_event(
         "compute.policy_updated",
@@ -9094,8 +9595,8 @@ pub async fn api_update_infra_compute_policy(
         }),
     );
 
-    // Best-effort propagate updated compute policy (e.g. preferred_container_runtime, max_cache_mb,
-    // allow_container_network) to the remote MetroDeck station so it takes effect immediately.
+    // Best-effort propagate updated compute policy (limits, priority, preferred_container_runtime,
+    // max_cache_mb, allow_container_network, etc.) to the remote MetroDeck station immediately.
     let mut remote_synced = false;
     let base = resolve_active_infra_base_url(&state, &saved).await;
     if !base.is_empty() {
@@ -9103,15 +9604,34 @@ pub async fn api_update_infra_compute_policy(
             if let Ok(client) =
                 crate::net_security::build_lan_http_client(Duration::from_secs(5), false)
             {
-                let mut http_req = client
-                    .put(format!("{base}/infra/v1/compute/policy"))
-                    .json(&req);
-                if let Some(tok) =
-                    resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, false).await
-                {
-                    http_req = http_req.bearer_auth(tok);
-                }
-                if let Ok(resp) = http_req.send().await {
+                let send_policy = |tok: Option<String>| {
+                    let mut http_req = client
+                        .put(format!("{base}/infra/v1/compute/policy"))
+                        .json(&req);
+                    if let Some(t) = tok {
+                        if !t.is_empty() {
+                            http_req = http_req.bearer_auth(t);
+                        }
+                    }
+                    http_req.send()
+                };
+                let tok =
+                    resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, false).await;
+                if let Ok(mut resp) = send_policy(tok).await {
+                    if !resp.status().is_success()
+                        && effective_infra_auth_mode(&saved) == InfraAuthMode::Oidc
+                    {
+                        if let Ok(Some(fresh)) = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, true),
+                        )
+                        .await
+                        {
+                            if let Ok(retry_resp) = send_policy(Some(fresh)).await {
+                                resp = retry_resp;
+                            }
+                        }
+                    }
                     remote_synced = resp.status().is_success();
                 }
             }
@@ -9487,6 +10007,8 @@ pub async fn infra_v1_compute_update_policy(
         )
     })?;
     let (accepting, reason) = policy.availability();
+    let caps = state.compute.probe_local_capabilities();
+    let budget = HostJobBudget::from_policy(&policy, caps.cpu_cores as f64);
     Ok(Json(json!({
         "ok": true,
         "infra_id": "local-pc",
@@ -9494,6 +10016,8 @@ pub async fn infra_v1_compute_update_policy(
         "accepting_jobs": accepting,
         "availability_reason": reason,
         "jobs_terminated": terminated,
+        "job_budget": budget,
+        "job_budget_in_use": state.compute.budget_in_use("local-pc"),
     })))
 }
 
@@ -9643,7 +10167,15 @@ pub async fn infra_v1_compute_exec(
     // (never blind operator_bypass).
     sanitize_remote_compute_exec_request(&mut req, &tenant);
     let host_label = local_host_display_name(&state);
-    match start_compute_job_inner(&state, req, false, verified_delegated, Some(host_label), None)
+    match start_compute_job_inner(
+        &state,
+        req,
+        false,
+        verified_delegated,
+        Some(host_label),
+        None,
+        None,
+    )
         .await
     {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
@@ -13334,6 +13866,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(1234),
+            timeout_secs: Some(600),
             effective_cpus: Some(4.0),
             effective_memory_mb: Some(16384),
             effective_disk_mb: Some(65536),
@@ -14190,6 +14723,7 @@ mod tests {
                 started_at: Some(now - chrono::Duration::seconds(175)),
                 finished_at: None,
                 duration_ms: None,
+                timeout_secs: Some(600),
                 effective_cpus: None,
                 effective_memory_mb: None,
                 effective_disk_mb: None,
@@ -14224,6 +14758,255 @@ mod tests {
             .find(|e| e.infra_id == "host-primary-pc")
             .unwrap();
         assert_eq!(primary_busy.active_long_jobs, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_queue_wakes_immediately_when_live_limits_increase_and_supports_reject() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-auto-queue-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Allow isolated builds without approval on local-pc with 1 concurrent slot, plus
+        // explicit sandbox_dir approval so the unit test runs quickly without pulling a Docker image.
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                catalog_requires_approval: Some(false),
+                allow_isolated_builds: Some(true),
+                isolated_builds_require_approval: Some(false),
+                max_concurrent_jobs: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_auto_queue_sbx".into(),
+                subject: "entity:agt-auto".into(),
+                capability: "compute.exec.sandbox_dir.local-pc".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "unit test explicit sandbox_dir grant".into(),
+            })
+            .unwrap();
+
+        // Occupy the single slot on local-pc with a dummy active job
+        let _active_rx = state
+            .compute
+            .register_active("cjob_blocker", "local-pc", Some("agt-auto".into()));
+
+        // 1. Submit an auto-routed job with omitted infra_id -> queues automatically (FIFO)
+        let (queued_job, was_queued) = submit_auto_or_queued_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: String::new(),
+                command: "echo auto-slot-ran".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-auto".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("auto-routed job should enqueue when all slots are busy");
+        assert!(was_queued);
+        assert_eq!(queued_job.status, ComputeJobStatus::Queued);
+
+        // 2. Submit a second auto-routed job and reject it while still queued
+        let (rejected_job, _) = submit_auto_or_queued_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "auto".into(),
+                command: "echo should-be-rejected".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-auto".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("second queued job should enqueue");
+        let cancelled = state
+            .compute
+            .cancel_job(&rejected_job.job_id, None, "Rejected from Kanban")
+            .unwrap();
+        assert!(cancelled, "cancel_job must cancel queued jobs too");
+
+        // Wait briefly for cancelled status to land
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let rej_state = state.compute.get_job(&rejected_job.job_id).unwrap();
+        assert_eq!(rej_state.status, ComputeJobStatus::Cancelled);
+
+        // 3. Raise max_concurrent_jobs live from 1 -> 2 -> queued_job wakes immediately and runs!
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                max_concurrent_jobs: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut finished = None;
+        for _ in 0..80 {
+            if let Some(j) = state.compute.get_job(&queued_job.job_id) {
+                if j.status.is_terminal() {
+                    finished = Some(j);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = finished.expect("queued job should wake immediately when max_concurrent_jobs rises live");
+        assert_eq!(done.infra_id, "local-pc");
+        assert_eq!(done.status, ComputeJobStatus::Succeeded);
+        assert!(done.stdout_tail.contains("auto-slot-ran"));
+
+        state.compute.unregister_active("cjob_blocker");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn job_exceeding_agent_timeout_secs_is_automatically_killed_by_daemon() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-timeout-kill-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                allow_isolated_builds: Some(true),
+                isolated_builds_require_approval: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_timeout_sbx".into(),
+                subject: "entity:agt-timeout".into(),
+                capability: "compute.exec.sandbox_dir.local-pc".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "unit test explicit sandbox_dir grant".into(),
+            })
+            .unwrap();
+
+        let job = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "local-pc".into(),
+                command: "sleep 30".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(5),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-timeout".into()),
+                workspace_patch: None,
+                wait: true,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            false,
+        )
+        .await
+        .expect("timed out job should return Completed record with TimedOut status");
+
+        assert_eq!(job.status, ComputeJobStatus::TimedOut);
+        assert_eq!(job.timeout_secs, Some(5));
+        assert!(
+            job.kill_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("exceeded 5s timeout"),
+            "expected timeout kill_reason, got: {:?}",
+            job.kill_reason
+        );
+        assert_eq!(
+            state.compute.active_count_for_infra("local-pc"),
+            0,
+            "timed out job must release its machine slot immediately"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

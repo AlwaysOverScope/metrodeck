@@ -1866,6 +1866,7 @@ export interface ComputeJobRecord {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  timeout_secs?: number | null;
   effective_cpus?: number | null;
   effective_memory_mb?: number | null;
   effective_disk_mb?: number | null;
