@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.4.1] - 2026-12-29
+
+- **Built-In `metrodeck-daemon --pty-server` (Zero-Install Persistent PTY Sidecar)**: `metrodeck-daemon` now embeds the detached `metrodeck-pty` (`mdpty/v1`) sidecar via `--pty-server --socket <path>` — so every self-updated homelab and every Windows/macOS/Linux Desktop installer automatically runs native persistent PTYs out of the box with zero separate binary required, and smoothly migrates idle legacy `tmux` sessions (#341).
+- **Regular Terminals on `metrodeck-pty` & Terminal UI Rename**: Local project/host terminals (`/api/v1/terminals`) now persist inside `metrodeck-pty` across Linux, macOS, and Windows (surviving daemon restarts without nested PTYs), and user-facing `"Tmux"` labels across the UI are updated to `"Terminal"` / `"Terminal (PTY)"` with `metrodeck attach` commands (#341).
+- **Operator Fleet Reliability & Upload Limits**: Fast-fail when Docker Engine is stopped, raised `/mcp` payload limit to 80 MiB for Operator Fleet uploads, isolated first-reply handling, and exposed `catalog_authorized` (#342).
+- **Mobile UX Pass & Idle Compute Spin Fix**: Refined mobile stage/rail layout and eliminated unnecessary idle compute polling spin (#328).
+- **Queued Prompt Drain While Waiting on Background Agents**: Ensures queued user prompts drain cleanly when an agent is waiting on background subagents (#340).
+- **Security Waves 5 & 6 Hardening**: Hardened peer terminals, terminal WS relay, ACP reaper, runtime hooks, peer federation, cloud sync, collab relay, net routes, peer listener, and self-updater (#337, #339).
+
 ## [v0.4.0] - 2026-12-29
 
 - **Native `metrodeck-pty` Persistent Sidecar & Binary Protocol (`mdpty/v1`)**: Replaces per-command `tmux` CLI polling with MetroDeck's own persistent, cross-platform PTY sidecar — **8.6× faster** session spawns, **157.7× faster** input delivery, **64× faster** pane captures, and **119.5× faster** session listings, with direct WebSocket streaming (zero nested `tmux attach-session` PTYs), `0600` Unix sockets on Linux/macOS, and 256-bit token-authenticated loopback TCP on Windows. Agent sessions survive `metrodeck-daemon` restarts and self-updates intact (#325).
