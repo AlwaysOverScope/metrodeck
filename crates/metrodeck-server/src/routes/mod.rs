@@ -487,11 +487,21 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/compute/jobs",
-            get(crate::compute::api_list_compute_jobs).post(crate::compute::api_start_compute_job),
+            get(crate::compute::api_list_compute_jobs)
+                .post(crate::compute::api_start_compute_job)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
         )
         .route(
             "/api/v1/compute/jobs/{id}",
             get(crate::compute::api_get_compute_job).delete(crate::compute::api_cancel_compute_job),
+        )
+        .route(
+            "/api/v1/compute/caches",
+            get(crate::compute::api_list_compute_caches),
+        )
+        .route(
+            "/api/v1/compute/caches/clear",
+            post(crate::compute::api_clear_compute_caches),
         )
         .route(
             "/api/v1/compute/audit",
@@ -603,7 +613,20 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/infra/v1/compute/exec",
-            post(crate::compute::infra_v1_compute_exec),
+            post(crate::compute::infra_v1_compute_exec)
+                .layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
+        .route(
+            "/infra/v1/compute/policy",
+            put(crate::compute::infra_v1_compute_update_policy),
+        )
+        .route(
+            "/infra/v1/compute/caches",
+            get(crate::compute::infra_v1_compute_caches),
+        )
+        .route(
+            "/infra/v1/compute/caches/clear",
+            post(crate::compute::infra_v1_compute_clear_caches),
         )
         .route(
             "/infra/v1/compute/kill-switch",
@@ -898,6 +921,10 @@ pub fn router(state: AppState) -> Router {
             get(api::list_permissions).post(api::upsert_permission),
         )
         .route("/api/v1/permissions/{id}", delete(api::delete_permission))
+        .route(
+            "/api/v1/permissions/{id}/extend",
+            post(api::extend_permission),
+        )
         .route(
             "/api/v1/tool-permissions",
             get(api::list_tool_permissions).post(api::create_tool_permission),

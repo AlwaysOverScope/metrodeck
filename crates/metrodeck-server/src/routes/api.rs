@@ -3912,6 +3912,58 @@ pub async fn delete_tool(
     Ok(Json(json!({ "ok": true, "deleted": name, "seq": seq })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ExtendPermissionBody {
+    /// Additional seconds to extend the rule's expiration by (clamped 300..=86400, default 7200).
+    #[serde(default = "default_extend_permission_secs")]
+    pub extend_secs: u64,
+}
+
+fn default_extend_permission_secs() -> u64 {
+    7200
+}
+
+/// `POST /api/v1/permissions/{id}/extend` — 1-tap extension of an active time-bounded permission rule
+/// (e.g. Operator Fleet `isolated_build` grant) without recreating the rule.
+pub async fn extend_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ExtendPermissionBody>,
+) -> ApiResult<Value> {
+    let rules = state
+        .store
+        .list_permission_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut rule = rules
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("permission rule '{id}' not found")))?;
+
+    let extend_secs = body.extend_secs.clamp(300, 86_400);
+    let now = chrono::Utc::now();
+    let base = rule.expires_at.filter(|exp| *exp > now).unwrap_or(now);
+    let max_horizon = now + chrono::Duration::days(7);
+    let new_expiry = (base + chrono::Duration::seconds(extend_secs as i64)).min(max_horizon);
+    rule.expires_at = Some(new_expiry);
+
+    let saved = state
+        .store
+        .upsert_permission_rule(rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.store.append_event(
+        "permission.extended",
+        None,
+        None,
+        json!({
+            "rule_id": saved.id,
+            "capability": saved.capability,
+            "extend_secs": extend_secs,
+            "expires_at": saved.expires_at,
+        }),
+    );
+    Ok(Json(json!({ "ok": true, "rule": saved })))
+}
+
 pub async fn delete_permission(
     State(state): State<AppState>,
     Path(id): Path<String>,

@@ -1739,7 +1739,18 @@ export interface ComputeHostPolicy {
   max_direct_ssh_ttl_secs: number;
   allowed_toolchains?: string[];
   default_container_image?: string | null;
+  preferred_container_runtime?: string | null;
+  max_cache_mb?: number | null;
   updated_at?: string | null;
+}
+
+export interface ComputeCacheEntry {
+  scope: string;
+  name: string;
+  size_bytes: number;
+  size_mb: number;
+  file_count: number;
+  modified_at?: string | null;
 }
 
 export interface ComputeCapabilities {
