@@ -570,8 +570,34 @@ pub async fn delete_project(
 pub async fn update_project_infras(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdateProjectInfrasRequest>,
+    Json(mut body): Json<UpdateProjectInfrasRequest>,
 ) -> ApiResult<Value> {
+    // Security (APP-R7-H3): validate every per-infra binding `workspace_path` against sensitive
+    // system/home/daemon directories and reject remote URLs.
+    for binding in &mut body.infra_bindings {
+        if let Some(raw_ws) = binding.workspace_path.as_deref() {
+            let trimmed = raw_ws.trim();
+            if trimmed.is_empty() {
+                binding.workspace_path = None;
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("ssh://")
+                    || lower.starts_with("git@")
+                    || lower.starts_with("git://")
+                {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "infra binding workspace_path must be a local filesystem path, not a remote URL",
+                    ));
+                }
+                let validated = validate_workspace_seed(&state, trimmed)
+                    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+                binding.workspace_path = Some(validated);
+            }
+        }
+    }
     let (saved, seq) = state
         .store
         .set_project_infras(&id, body.default_infra_id, body.infra_bindings)
@@ -2243,9 +2269,15 @@ pub async fn fork_agent(
             (metrodeck_protocol::WorktreeMode::Isolated, None, None, None)
         }
     } else {
+        let safe_wt = source
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && validate_workspace_seed(&state, p).is_ok())
+            .map(String::from);
         (
             metrodeck_protocol::WorktreeMode::Shared,
-            source.worktree_path.clone(),
+            safe_wt,
             source.worktree_branch.clone(),
             source.shared_worktree_agent_id.clone(),
         )
@@ -5660,6 +5692,94 @@ mod apply_sessions_target_tests {
             assert!(sym_res.is_err(), "symlinked agent_dir must be rejected");
             assert_eq!(sym_res.unwrap_err().0, StatusCode::FORBIDDEN);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h3_update_project_infras_rejects_sensitive_workspace_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-api-h3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let creds = tmp.join("credentials");
+        let valid_ws = tmp.join("workspaces/my-app");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::create_dir_all(&valid_ws).unwrap();
+        let state = AppState::new(
+            AppConfig {
+                credentials_dir: creds.clone(),
+                workspaces_dir: tmp.join("workspaces"),
+                db_path: tmp.join("test.db"),
+                ..AppConfig::default()
+            },
+            Store::open_in_memory().unwrap(),
+        );
+        let now = chrono::Utc::now();
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-api-h3".into(),
+                name: "API H3".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        for bad_path in [
+            "/etc".to_string(),
+            "~/.ssh".to_string(),
+            creds.to_string_lossy().into_owned(),
+            "https://github.com/org/repo.git".to_string(),
+        ] {
+            let res = update_project_infras(
+                State(state.clone()),
+                Path("proj-api-h3".into()),
+                Json(UpdateProjectInfrasRequest {
+                    default_infra_id: Some("infra-1".into()),
+                    infra_bindings: vec![metrodeck_protocol::ProjectInfraBinding {
+                        infra_id: "infra-1".into(),
+                        label: None,
+                        workspace_path: Some(bad_path.clone()),
+                        allocation_mode: None,
+                        tags: Vec::new(),
+                    }],
+                }),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "update_project_infras must reject bad workspace_path '{bad_path}'"
+            );
+        }
+
+        // Valid local workspace path succeeds
+        let ok_res = update_project_infras(
+            State(state.clone()),
+            Path("proj-api-h3".into()),
+            Json(UpdateProjectInfrasRequest {
+                default_infra_id: Some("infra-1".into()),
+                infra_bindings: vec![metrodeck_protocol::ProjectInfraBinding {
+                    infra_id: "infra-1".into(),
+                    label: None,
+                    workspace_path: Some(valid_ws.to_string_lossy().into_owned()),
+                    allocation_mode: None,
+                    tags: Vec::new(),
+                }],
+            }),
+        )
+        .await;
+        assert!(ok_res.is_ok(), "valid workspace_path should succeed");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

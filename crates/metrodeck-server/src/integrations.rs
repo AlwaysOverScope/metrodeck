@@ -956,6 +956,14 @@ impl IntegrationManager {
             let validated_host = validate_forge_hostname(&raw_host)?;
             metadata.insert("hostname".into(), validated_host);
         }
+        if let Some(raw_email) = metadata.get("git_user_email").cloned() {
+            if raw_email.is_empty() {
+                metadata.remove("git_user_email");
+            } else {
+                // Security (APP-R7-M1): reject whitespace/CR/LF/quotes/commas/control chars in git_user_email.
+                crate::git_signing::validate_git_user_email(&raw_email)?;
+            }
+        }
         if let Some(default_host) = req.provider.default_hostname() {
             metadata
                 .entry("hostname".into())
@@ -1171,15 +1179,14 @@ impl IntegrationManager {
                 .metadata
                 .insert("git_user_name".into(), name.to_string());
         }
-        if let Some(email) = req
-            .git_user_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            integration
-                .metadata
-                .insert("git_user_email".into(), email.to_string());
+        if let Some(raw_email) = req.git_user_email.as_deref() {
+            if !raw_email.is_empty() {
+                // Security (APP-R7-M1): validate git_user_email strictly before saving.
+                let validated = crate::git_signing::validate_git_user_email(raw_email)?;
+                integration
+                    .metadata
+                    .insert("git_user_email".into(), validated);
+            }
         }
 
         // For GitHub & GitLab PATs, validate against the forge REST API when reachable.
@@ -1204,10 +1211,12 @@ impl IntegrationManager {
                             .or_insert(n);
                     }
                     if let Some(e) = info.email {
-                        integration
-                            .metadata
-                            .entry("git_user_email".into())
-                            .or_insert(e);
+                        if let Ok(valid_email) = crate::git_signing::validate_git_user_email(&e) {
+                            integration
+                                .metadata
+                                .entry("git_user_email".into())
+                                .or_insert(valid_email);
+                        }
                     }
                 }
                 GitTokenProbe::Rejected(msg) => {
@@ -1900,10 +1909,14 @@ impl IntegrationManager {
                                     .or_insert(n);
                             }
                             if let Some(e) = info.email {
-                                integration
-                                    .metadata
-                                    .entry("git_user_email".into())
-                                    .or_insert(e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    integration
+                                        .metadata
+                                        .entry("git_user_email".into())
+                                        .or_insert(valid_email);
+                                }
                             }
                             integration.status = IntegrationStatus::Connected;
                             integration.last_error = None;
@@ -4016,7 +4029,11 @@ async fn probe_isolated_cli_auth(
                                 extra.insert("git_user_name".into(), n);
                             }
                             if let Some(e) = email {
-                                extra.insert("git_user_email".into(), e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    extra.insert("git_user_email".into(), valid_email);
+                                }
                             }
                         }
                     }
@@ -4092,7 +4109,11 @@ async fn probe_isolated_cli_auth(
                                 extra.insert("git_user_name".into(), n);
                             }
                             if let Some(e) = email {
-                                extra.insert("git_user_email".into(), e);
+                                if let Ok(valid_email) =
+                                    crate::git_signing::validate_git_user_email(&e)
+                                {
+                                    extra.insert("git_user_email".into(), valid_email);
+                                }
                             }
                         }
                     }
