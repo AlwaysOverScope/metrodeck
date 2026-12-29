@@ -418,7 +418,9 @@ async fn teardown_project_resources(
     }
 
     // 2. Kill and remove every live VM/SSH terminal session for this project
-    let closed_terms = state.vm_terminals.close_for_project(project_id);
+    let closed_terms = state
+        .vm_terminals
+        .close_for_project_with_store(state, project_id);
     summary.vm_terminals_closed = closed_terms.len();
     for term_id in closed_terms {
         let _ = state.store.append_event(
