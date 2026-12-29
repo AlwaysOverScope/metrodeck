@@ -310,6 +310,7 @@ jobs:
             -p metrodeck-host \
             -p metrodeck-tools-bridge \
             -p metrodeck-clawtree \
+            -p metrodeck-pty \
             -p metrodeck-server \
             -p metrodeck-cli
       - name: Print Subway & Responsiveness SLA Scorecard
@@ -460,15 +461,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build metrodeck-daemon & metrodeck release binaries
-        run: cargo build --release -p metrodeck-server -p metrodeck-cli
+      - name: Build metrodeck-daemon, metrodeck-pty & metrodeck release binaries
+        run: cargo build --release -p metrodeck-server -p metrodeck-cli -p metrodeck-pty
 
       - name: Package core binaries
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-core
-          for bin in metrodeck-daemon metrodeck; do
+          for bin in metrodeck-daemon metrodeck-pty metrodeck; do
             SRC="target/release/${bin}${{ matrix.ext }}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
@@ -1016,9 +1017,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --target "${{ matrix.triple }}" -p metrodeck-server -p metrodeck-cli
+          cargo build --release --target "${{ matrix.triple }}" -p metrodeck-server -p metrodeck-cli -p metrodeck-pty
           mkdir -p dist-core
-          for bin in metrodeck-daemon metrodeck; do
+          for bin in metrodeck-daemon metrodeck-pty metrodeck; do
             SRC="target/${{ matrix.triple }}/release/${bin}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}"
             cp "$SRC" "$OUT"
@@ -1444,11 +1445,15 @@ jobs:
             fi
           }
 
-          # Core daemon & CLI binaries (all 4 platforms)
+          # Core daemon, PTY sidecar & CLI binaries (all 4 platforms)
           require_file "core linux-x86_64 daemon"   "artifacts-raw/core-linux-x86_64/metrodeck-daemon-linux-x86_64"
           require_file "core linux-aarch64 daemon"  "artifacts-raw/core-linux-aarch64/metrodeck-daemon-linux-aarch64"
           require_file "core darwin-aarch64 daemon" "artifacts-raw/core-darwin-aarch64/metrodeck-daemon-darwin-aarch64"
           require_file "core windows-x86_64 daemon" "artifacts-raw/core-windows-x86_64/metrodeck-daemon-windows-x86_64.exe"
+          require_file "core linux-x86_64 pty"      "artifacts-raw/core-linux-x86_64/metrodeck-pty-linux-x86_64"
+          require_file "core linux-aarch64 pty"     "artifacts-raw/core-linux-aarch64/metrodeck-pty-linux-aarch64"
+          require_file "core darwin-aarch64 pty"    "artifacts-raw/core-darwin-aarch64/metrodeck-pty-darwin-aarch64"
+          require_file "core windows-x86_64 pty"    "artifacts-raw/core-windows-x86_64/metrodeck-pty-windows-x86_64.exe"
           require_file "core linux-x86_64 cli"      "artifacts-raw/core-linux-x86_64/metrodeck-linux-x86_64"
           require_file "core linux-aarch64 cli"     "artifacts-raw/core-linux-aarch64/metrodeck-linux-aarch64"
           require_file "core darwin-aarch64 cli"    "artifacts-raw/core-darwin-aarch64/metrodeck-darwin-aarch64"
@@ -1624,19 +1629,20 @@ jobs:
               else ""
           )
 
-          # 1. Core Server & CLI (vX.Y.Z)
+          # 1. Core Server, PTY Sidecar & CLI (vX.Y.Z)
           if "core" in built_groups:
               c_files = {p.name for p in built_groups["core"]}
               rows = []
-              for label, d_name, cli_name in [
-                  ("Linux (x86_64)", "metrodeck-daemon-linux-x86_64", "metrodeck-linux-x86_64"),
-                  ("Linux (ARM64)", "metrodeck-daemon-linux-aarch64", "metrodeck-linux-aarch64"),
-                  ("macOS (Apple Silicon)", "metrodeck-daemon-darwin-aarch64", "metrodeck-darwin-aarch64"),
-                  ("Windows (x64)", "metrodeck-daemon-windows-x86_64.exe", "metrodeck-windows-x86_64.exe"),
+              for label, d_name, pty_name, cli_name in [
+                  ("Linux (x86_64)", "metrodeck-daemon-linux-x86_64", "metrodeck-pty-linux-x86_64", "metrodeck-linux-x86_64"),
+                  ("Linux (ARM64)", "metrodeck-daemon-linux-aarch64", "metrodeck-pty-linux-aarch64", "metrodeck-linux-aarch64"),
+                  ("macOS (Apple Silicon)", "metrodeck-daemon-darwin-aarch64", "metrodeck-pty-darwin-aarch64", "metrodeck-darwin-aarch64"),
+                  ("Windows (x64)", "metrodeck-daemon-windows-x86_64.exe", "metrodeck-pty-windows-x86_64.exe", "metrodeck-windows-x86_64.exe"),
               ]:
                   d_cell = link(tag, d_name) if d_name in c_files else "—"
+                  pty_cell = link(tag, pty_name) if pty_name in c_files else "—"
                   cli_cell = link(tag, cli_name) if cli_name in c_files else "—"
-                  rows.append(f"| {label} | {d_cell} | {cli_cell} |")
+                  rows.append(f"| {label} | {d_cell} | {pty_cell} | {cli_cell} |")
               rows_md = "\n".join(rows)
               notes = whats_changed_block + textwrap.dedent(f"""\
                 ### Looking for another MetroDeck download?
@@ -1646,10 +1652,10 @@ jobs:
 
                 ---
 
-                ### Core Control Plane (`metrodeck-daemon`) & CLI (`metrodeck`)
+                ### Core Control Plane (`metrodeck-daemon`), PTY Sidecar (`metrodeck-pty`) & CLI (`metrodeck`)
 
-                | Platform | Daemon | CLI |
-                |---|---|---|
+                | Platform | Daemon | PTY Sidecar | CLI |
+                |---|---|---|---|
                 """).rstrip("\n") + "\n" + rows_md + "\n\n" + (
                   f"Checksums are in [`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt) "
                   f"and updater metadata in [`releases.json`](https://github.com/{repo}/releases/download/{tag}/releases.json).\n"

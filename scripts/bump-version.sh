@@ -174,7 +174,7 @@ PY
   fi
 }
 
-WORKSPACE_CRATES="metrodeck-protocol,metrodeck-vault,metrodeck-store,metrodeck-policy,metrodeck-host,metrodeck-tools-bridge,metrodeck-clawtree,metrodeck-server,metrodeck-cli,mdt-sdk,mdt-invoice,mdt-stt,mdt-ups-collector,mdt-cli"
+WORKSPACE_CRATES="metrodeck-protocol,metrodeck-vault,metrodeck-store,metrodeck-policy,metrodeck-host,metrodeck-tools-bridge,metrodeck-clawtree,metrodeck-pty,metrodeck-server,metrodeck-cli,mdt-sdk,mdt-invoice,mdt-stt,mdt-ups-collector,mdt-cli"
 
 update_file "$CARGO_TOML" "cargo_workspace"
 update_file "$ROOT_DIR/Cargo.lock" "cargo_lock:$WORKSPACE_CRATES"
