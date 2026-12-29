@@ -5378,6 +5378,7 @@ mod security_tests {
             hosts: vec![],
             auth_mode: metrodeck_protocol::InfraAuthMode::default(),
             configured_auth_mode: metrodeck_protocol::InfraAuthMode::default(),
+            oidc_issuer: None,
         };
         crate::peer_federation::record_remote_session_route(&remote_agent_id, &peer_daemon);
 

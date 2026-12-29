@@ -65,6 +65,10 @@ const VALUE_ENV_KEYS: &[&str] = &[
     "AE_PROJECT_ID",
     "AE_CONVERSATION_ID",
     "AE_GIT_PIPELINE_MODE",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "DISABLE_TELEMETRY",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_BUG_COMMAND",
     "TERM",
     "COLORTERM",
 ];
@@ -1185,6 +1189,21 @@ mod tests {
             parse_wsl_list_output(&utf16),
             vec!["Ubuntu-22.04".to_string(), "Debian".to_string()]
         );
+    }
+
+    #[test]
+    fn net_r7_m5_value_env_keys_forward_claude_telemetry_opt_out_flags() {
+        for key in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_BUG_COMMAND",
+        ] {
+            assert!(
+                VALUE_ENV_KEYS.contains(&key),
+                "VALUE_ENV_KEYS must include {key} so WSL/Windows interop preserves telemetry opt-outs"
+            );
+        }
     }
 
     #[test]

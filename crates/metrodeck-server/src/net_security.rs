@@ -1554,6 +1554,7 @@ mod tests {
             hosts: vec![],
             auth_mode: InfraAuthMode::Oidc,
             configured_auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: None,
         };
         let res = connect_hardened_peer_ws(
             &state,

@@ -3596,9 +3596,12 @@ pub async fn api_update_apply(
 pub const CLIENT_VERSION_HEADER: &str = "x-metrodeck-client-version";
 
 const CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS: u64 = 15 * 60;
+const CLIENT_VERSION_GLOBAL_COOLDOWN_SECS: u64 = 10 * 60;
 
 static HIGHEST_OBSERVED_CLIENT_VERSION: OnceLock<Mutex<Option<SemVer>>> = OnceLock::new();
 static SELF_AUTO_SYNC_LAST_ATTEMPT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+static SELF_AUTO_SYNC_GLOBAL_LAST_ATTEMPT: OnceLock<Mutex<Option<std::time::Instant>>> =
     OnceLock::new();
 
 fn highest_client_version_lock() -> &'static Mutex<Option<SemVer>> {
@@ -3607,6 +3610,41 @@ fn highest_client_version_lock() -> &'static Mutex<Option<SemVer>> {
 
 fn self_auto_sync_cooldown_lock() -> &'static Mutex<HashMap<String, std::time::Instant>> {
     SELF_AUTO_SYNC_LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn self_auto_sync_global_cooldown_lock() -> &'static Mutex<Option<std::time::Instant>> {
+    SELF_AUTO_SYNC_GLOBAL_LAST_ATTEMPT.get_or_init(|| Mutex::new(None))
+}
+
+/// Latch `HIGHEST_OBSERVED_CLIENT_VERSION` monotonically without ever exceeding a verified
+/// release ceiling (preventing permanent fleet target poisoning via spoofed version headers).
+fn latch_verified_client_version(observed: &SemVer, verified_ceiling: &SemVer) {
+    let capped = if observed > verified_ceiling {
+        verified_ceiling
+    } else {
+        observed
+    };
+    if let Ok(mut guard) = highest_client_version_lock().lock() {
+        let should_update = guard.as_ref().map_or(true, |prev| capped > prev);
+        if should_update {
+            *guard = Some(capped.clone());
+        }
+    }
+}
+
+/// Return the highest release version verified from GitHub Releases or custom manifest checks
+/// (never an unverified client header).
+fn last_verified_release_semver() -> Option<SemVer> {
+    runtime_state().lock().ok().and_then(|g| {
+        let check = g.last_check.as_ref()?;
+        if !matches!(check.source.as_str(), "github_releases" | "custom_manifest") {
+            return None;
+        }
+        check
+            .available_version
+            .as_deref()
+            .and_then(SemVer::parse)
+    })
 }
 
 pub fn highest_observed_client_version() -> Option<String> {
@@ -3704,30 +3742,50 @@ async fn has_active_acp_turn(state: &AppState) -> bool {
     false
 }
 
-/// Record an authenticated client's version (from `X-MetroDeck-Client-Version`) monotonically and,
-/// if this daemon is an older standalone server with `auto_sync_to_client_version` enabled,
-/// schedule a cooldown-guarded background self-update up to that client version.
-pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str) {
+/// Record an authenticated Owner/Admin client's version (from `X-MetroDeck-Client-Version`)
+/// and, if this daemon is an older standalone server with `auto_sync_to_client_version` enabled,
+/// schedule a globally cooldown-guarded background self-update up to that client version.
+///
+/// Security (FED-R8-M2):
+/// - Restricted strictly to Owner/Admin identities (Viewer and unauthenticated callers ignored).
+/// - Enforces a daemon-wide 10-minute global cooldown regardless of distinct version strings.
+/// - Never latches `HIGHEST_OBSERVED_CLIENT_VERSION` above a verified GitHub release version.
+pub fn observe_authenticated_client_version(
+    state: &AppState,
+    raw_version: &str,
+    oidc: Option<&crate::auth::VerifiedOidcIdentity>,
+    verified_op: Option<&crate::auth::VerifiedOperatorAuth>,
+) {
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return;
+    }
+    let collab_cfg = crate::collab::get_collab_config(state);
+    let scope = crate::collab::resolve_daemon_collab_scope(state, &collab_cfg);
+    let role = crate::collab::resolve_actor_role(state, &scope, oidc, verified_op);
+    if !matches!(
+        role,
+        metrodeck_protocol::CollabRole::Owner | metrodeck_protocol::CollabRole::Admin
+    ) {
+        return;
+    }
+
     let Some(parsed) = SemVer::parse(raw_version) else {
         return;
     };
-    let highest = {
-        let Ok(mut guard) = highest_client_version_lock().lock() else {
-            return;
-        };
-        let updated = match guard.as_ref() {
-            Some(prev) if &parsed > prev => {
-                *guard = Some(parsed.clone());
-                parsed
-            }
-            Some(prev) => prev.clone(),
-            None => {
-                *guard = Some(parsed.clone());
-                parsed
-            }
-        };
-        updated
+
+    // Only latch immediately up to an already-verified release ceiling (or local DAEMON_VERSION).
+    // Never latch an arbitrary unverified client header (e.g. `999.0.0`) before GitHub confirms it.
+    let known_ceiling = match (SemVer::parse(DAEMON_VERSION), last_verified_release_semver()) {
+        (Some(cur), Some(rel)) => Some(if rel > cur { rel } else { cur }),
+        (Some(cur), None) => Some(cur),
+        (None, Some(rel)) => Some(rel),
+        (None, None) => None,
     };
+    if let Some(ref ceiling) = known_ceiling {
+        latch_verified_client_version(&parsed, ceiling);
+    }
 
     let env_disabled = std::env::var("MDT_DISABLE_CLIENT_VERSION_AUTO_SYNC")
         .ok()
@@ -3735,7 +3793,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
     let cfg = load_update_config(state);
     let check = SelfAutoSyncCheck {
         current_version: DAEMON_VERSION.to_string(),
-        observed_client_version: highest.to_string(),
+        observed_client_version: parsed.to_string(),
         client_only: state.config.client_only,
         is_local_dev_binary: is_local_dev_binary(),
         auto_sync_enabled: cfg.auto_sync_to_client_version,
@@ -3746,27 +3804,38 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         return;
     }
 
-    let target_str = highest.to_string();
+    let target_str = parsed.to_string();
     let should_trigger = {
-        let Ok(mut cooldowns) = self_auto_sync_cooldown_lock().lock() else {
+        let Ok(mut global_last) = self_auto_sync_global_cooldown_lock().lock() else {
             return;
         };
         let now = std::time::Instant::now();
-        let in_cooldown = cooldowns.get(&target_str).is_some_and(|last| {
-            now.duration_since(*last)
-                < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
-        });
-        if in_cooldown {
+        if global_last.is_some_and(|last| {
+            now.duration_since(last)
+                < std::time::Duration::from_secs(CLIENT_VERSION_GLOBAL_COOLDOWN_SECS)
+        }) {
             false
         } else {
-            if cooldowns.len() > 32 {
-                cooldowns.retain(|_, last| {
-                    now.duration_since(*last)
-                        < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
-                });
+            let Ok(mut cooldowns) = self_auto_sync_cooldown_lock().lock() else {
+                return;
+            };
+            let in_target_cooldown = cooldowns.get(&target_str).is_some_and(|last| {
+                now.duration_since(*last)
+                    < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+            });
+            if in_target_cooldown {
+                false
+            } else {
+                if cooldowns.len() > 32 {
+                    cooldowns.retain(|_, last| {
+                        now.duration_since(*last)
+                            < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+                    });
+                }
+                cooldowns.insert(target_str.clone(), now);
+                *global_last = Some(now);
+                true
             }
-            cooldowns.insert(target_str.clone(), now);
-            true
         }
     };
     if !should_trigger {
@@ -3774,6 +3843,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
     }
 
     let bg_state = state.clone();
+    let parsed_target = parsed.clone();
     tokio::spawn(async move {
         // Wait briefly for any live streaming ACP turns to settle before swapping/restarting
         // (detached tmux sessions survive daemon restarts with zero interruption).
@@ -3786,7 +3856,7 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         tracing::info!(
             current_version = %DAEMON_VERSION,
             target_version = %target_str,
-            "Authenticated client reported newer MetroDeck version; auto-syncing daemon to match"
+            "Authenticated Owner/Admin client reported newer MetroDeck version; auto-syncing daemon to match"
         );
         match trigger_self_update_for_infra_target(
             &bg_state,
@@ -3798,6 +3868,16 @@ pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str)
         .await
         {
             Ok(val) => {
+                // Only latch HIGHEST_OBSERVED_CLIENT_VERSION up to the verified release returned
+                // by the update check (never the unverified header value if higher than published).
+                if let Some(verified_avail) = val
+                    .get("available_version")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(SemVer::parse)
+                    .or_else(last_verified_release_semver)
+                {
+                    latch_verified_client_version(&parsed_target, &verified_avail);
+                }
                 let status = val
                     .get("status")
                     .and_then(serde_json::Value::as_str)
@@ -4693,5 +4773,78 @@ mod tests {
         let found = super::locate_build_tool_in(name, dirs);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(bin.join(file)));
+    }
+
+    #[test]
+    fn fed_r8_m2_client_version_observer_blocks_viewer_unauth_and_unverified_version_poisoning() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-fed-r8-m2-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.primary_email = Some("owner@example.com".into());
+        crate::account_sync::save_profile(&state, &mut profile).unwrap();
+
+        // Reset global state for test isolation
+        *highest_client_version_lock().lock().unwrap() = None;
+        *self_auto_sync_global_cooldown_lock().lock().unwrap() = None;
+
+        // 1. Unauthenticated caller must NEVER latch HIGHEST_OBSERVED_CLIENT_VERSION
+        observe_authenticated_client_version(&state, "999.0.0", None, None);
+        assert!(highest_observed_client_version().is_none());
+
+        // 2. Viewer OIDC identity must NEVER latch HIGHEST_OBSERVED_CLIENT_VERSION
+        let viewer = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-viewer".into(),
+            email: Some("viewer@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        let op = crate::auth::VerifiedOperatorAuth { method: "oidc_jwt" };
+        observe_authenticated_client_version(&state, "999.0.0", Some(&viewer), Some(&op));
+        assert!(highest_observed_client_version().is_none());
+
+        // 3. Even Owner sending spoofed `999.0.0` must NOT poison HIGHEST_OBSERVED_CLIENT_VERSION
+        // above DAEMON_VERSION / verified GitHub release version!
+        let owner = crate::auth::VerifiedOidcIdentity {
+            sub: "sub-owner".into(),
+            email: Some("owner@example.com".into()),
+            expires_at: None,
+            from_device_session: false,
+            device_session_id: None,
+        };
+        observe_authenticated_client_version(&state, "999.0.0", Some(&owner), Some(&op));
+        assert_ne!(
+            highest_observed_client_version().as_deref(),
+            Some("999.0.0"),
+            "unverified header value 999.0.0 must NEVER poison HIGHEST_OBSERVED_CLIENT_VERSION"
+        );
+
+        // 4. latch_verified_client_version strictly caps at the verified release version
+        let spoofed = SemVer::parse("999.0.0").unwrap();
+        let verified_release = SemVer::parse("0.3.25").unwrap();
+        latch_verified_client_version(&spoofed, &verified_release);
+        let latched = highest_observed_client_version().unwrap();
+        let latched_sv = SemVer::parse(&latched).unwrap();
+        let max_allowed = std::cmp::max(
+            SemVer::parse(DAEMON_VERSION).unwrap(),
+            verified_release,
+        );
+        assert!(
+            latched_sv <= max_allowed,
+            "latched version {latched_sv} exceeded verified ceiling {max_allowed}"
+        );
+
+        *highest_client_version_lock().lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
