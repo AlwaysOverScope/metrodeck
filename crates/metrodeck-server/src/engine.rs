@@ -6427,11 +6427,14 @@ async fn run_unified_agent_turn_with_checkpoint(
 
         let detected_prompt = detected_interactive_prompt
             .or_else(|| crate::tmux::detect_interactive_prompt_in_pane(&last_snapshot));
-        let lower = delta.to_lowercase();
-        let fallback_needs_input = lower.contains("[y/n]")
-            || lower.contains("(y/n)")
-            || lower.contains("do you want to proceed")
-            || lower.contains("allow once");
+        let fallback_needs_input = !pane_looks_idle_prompt(&last_snapshot)
+            && delta
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .any(crate::tmux::line_ends_with_yn_prompt);
         let has_pending_question = has_pending_agent_question_or_access(&state, &agent_id);
         let needs_input = detected_prompt.is_some() || fallback_needs_input || has_pending_question;
 
