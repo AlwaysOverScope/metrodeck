@@ -2034,8 +2034,9 @@ pub fn usage_log_disk_read_count() -> u64 {
     USAGE_LOG_FILE_DISK_READS.load(Ordering::Relaxed)
 }
 
-fn usage_log_file_cache() -> &'static Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>>> = OnceLock::new();
+fn usage_log_file_cache() -> &'static Mutex<HashMap<(PathBuf, u8), std::sync::Arc<CachedUsageLogFile>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), std::sync::Arc<CachedUsageLogFile>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -2044,7 +2045,7 @@ fn cached_or_scan_usage_file<F>(
     provider_tag: u8,
     since: DateTime<Utc>,
     parse_fn: F,
-) -> Option<CachedUsageLogFile>
+) -> Option<std::sync::Arc<CachedUsageLogFile>>
 where
     F: FnOnce(&mut BufReader<std::fs::File>) -> (Vec<(Option<String>, ScannedTurn)>, Option<ProbedRateLimit>, Option<ProbedRateLimit>),
 {
@@ -2060,7 +2061,7 @@ where
     if let Ok(guard) = usage_log_file_cache().lock() {
         if let Some(hit) = guard.get(&key) {
             if hit.len == len && hit.mtime == mtime {
-                return Some(hit.clone());
+                return Some(std::sync::Arc::clone(hit));
             }
         }
     }
@@ -2069,18 +2070,25 @@ where
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let (turns, primary_rate_limit, secondary_rate_limit) = parse_fn(&mut reader);
-    let entry = CachedUsageLogFile {
+    let entry = std::sync::Arc::new(CachedUsageLogFile {
         len,
         mtime,
         turns,
         primary_rate_limit,
         secondary_rate_limit,
-    };
+    });
     if let Ok(mut guard) = usage_log_file_cache().lock() {
         if guard.len() >= 1024 && !guard.contains_key(&key) {
-            guard.clear();
+            // Evict oldest 25% of entries by mtime instead of wiping the entire cache at once.
+            let mut by_age: Vec<((PathBuf, u8), SystemTime)> =
+                guard.iter().map(|(k, v)| (k.clone(), v.mtime)).collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let evict_count = (by_age.len() / 4).max(1);
+            for (old_key, _) in by_age.into_iter().take(evict_count) {
+                guard.remove(&old_key);
+            }
         }
-        guard.insert(key, entry.clone());
+        guard.insert(key, std::sync::Arc::clone(&entry));
     }
     Some(entry)
 }
@@ -2187,16 +2195,16 @@ fn scan_claude_profile_logs(claude_dir: &Path, since: DateTime<Utc>) -> ScannedP
             continue;
         };
 
-        for (req_id, turn) in cached.turns {
+        for (req_id, turn) in &cached.turns {
             if turn.timestamp < since {
                 continue;
             }
             if let Some(rid) = req_id {
-                if !seen_ids.insert(rid) {
+                if !seen_ids.insert(rid.clone()) {
                     continue;
                 }
             }
-            out.turns.push(turn);
+            out.turns.push(turn.clone());
         }
     }
 
@@ -2305,7 +2313,7 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
             continue;
         };
 
-        if let Some(p) = cached.primary_rate_limit {
+        if let Some(p) = &cached.primary_rate_limit {
             if p.observed_at >= since
                 && out
                     .primary_rate_limit
@@ -2313,10 +2321,10 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
                     .map(|cur| p.observed_at >= cur.observed_at)
                     .unwrap_or(true)
             {
-                out.primary_rate_limit = Some(p);
+                out.primary_rate_limit = Some(p.clone());
             }
         }
-        if let Some(s) = cached.secondary_rate_limit {
+        if let Some(s) = &cached.secondary_rate_limit {
             if s.observed_at >= since
                 && out
                     .secondary_rate_limit
@@ -2324,12 +2332,12 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
                     .map(|cur| s.observed_at >= cur.observed_at)
                     .unwrap_or(true)
             {
-                out.secondary_rate_limit = Some(s);
+                out.secondary_rate_limit = Some(s.clone());
             }
         }
-        for (_, turn) in cached.turns {
+        for (_, turn) in &cached.turns {
             if turn.timestamp >= since {
-                out.turns.push(turn);
+                out.turns.push(turn.clone());
             }
         }
     }
@@ -2430,9 +2438,9 @@ fn scan_gemini_logs(dir: &Path, since: DateTime<Utc>, out: &mut ScannedProfileUs
         }) else {
             continue;
         };
-        for (_, turn) in cached.turns {
+        for (_, turn) in &cached.turns {
             if turn.timestamp >= since {
-                out.turns.push(turn);
+                out.turns.push(turn.clone());
             }
         }
     }

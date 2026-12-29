@@ -131,6 +131,15 @@ pub struct AcpLiveSnapshot {
     pub activity: Option<AgentActivityInfo>,
 }
 
+/// Lightweight live status/activity view of an ACP session without cloning `messages`.
+#[derive(Debug, Clone)]
+pub struct AcpLiveMeta {
+    pub session_id: Option<String>,
+    pub interactive_prompt: Option<InteractivePromptInfo>,
+    pub status: Option<EntityStatus>,
+    pub activity: Option<AgentActivityInfo>,
+}
+
 pub struct AcpSessionHandle {
     pub agent_id: String,
     pub project_id: Option<String>,
@@ -725,6 +734,29 @@ impl AcpManager {
         })
     }
 
+    /// Lightweight status/activity metadata without deep-cloning the full `messages` transcript.
+    pub async fn live_meta(&self, agent_id: &str) -> Option<AcpLiveMeta> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        if let Some(handle) = handle {
+            if !handle.closed.load(Ordering::Relaxed) {
+                let guard = handle.live.lock().await;
+                return Some(AcpLiveMeta {
+                    session_id: guard.acp_session_id.clone(),
+                    interactive_prompt: guard.pending_permission.as_ref().map(|p| p.info.clone()),
+                    status: guard.status,
+                    activity: guard.activity.clone(),
+                });
+            }
+        }
+        let retained = self.retained.read().await;
+        retained.get(agent_id).map(|r| AcpLiveMeta {
+            session_id: r.session_id.clone(),
+            interactive_prompt: None,
+            status: r.status,
+            activity: None,
+        })
+    }
+
     /// Whether a live (non-closed) child is still registered for this agent.
     ///
     /// Distinct from `live_snapshot`, which deliberately keeps serving the transcript after the
@@ -738,14 +770,21 @@ impl AcpManager {
             .unwrap_or(false)
     }
 
-    /// Keep an agent's transcript after its child exits.
+    /// Keep an agent's transcript after its child exits (bounded to 32 retained sessions).
     async fn retain_transcript(&self, handle: &Arc<AcpSessionHandle>) {
+        const MAX_RETAINED_SESSIONS: usize = 32;
         let guard = handle.live.lock().await;
         if guard.messages.is_empty() {
             return;
         }
         let start = guard.messages.len().saturating_sub(RETAINED_MESSAGE_LIMIT);
-        self.retained.write().await.insert(
+        let mut retained = self.retained.write().await;
+        if retained.len() >= MAX_RETAINED_SESSIONS && !retained.contains_key(&handle.agent_id) {
+            if let Some(evict_key) = retained.keys().next().cloned() {
+                retained.remove(&evict_key);
+            }
+        }
+        retained.insert(
             handle.agent_id.clone(),
             RetainedTranscript {
                 session_id: guard.acp_session_id.clone(),
@@ -1178,7 +1217,7 @@ impl AcpManager {
         };
         drop(pending_guard);
 
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.to_string()),
             handle.project_id.clone(),
@@ -2765,7 +2804,7 @@ async fn rollback_steered_user_message(
 }
 
 fn emit_steered_transcript_updated(state: &AppState, handle: &Arc<AcpSessionHandle>) {
-    let _ = state.store.append_event(
+    let _ = state.store.broadcast_ephemeral_event(
         "agent.transcript_updated",
         Some(handle.agent_id.clone()),
         handle.project_id.clone(),
@@ -3235,7 +3274,7 @@ async fn maybe_emit_stream_sse(
         *last_sse_emit = Instant::now();
         *last_emitted_activity = current_activity.clone();
         *handle.last_stream_emit.lock().await = Instant::now();
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
             handle.project_id.clone(),
@@ -3291,7 +3330,7 @@ async fn acp_turn_keepalive_loop(state: AppState, handle: Arc<AcpSessionHandle>)
             }
             *last = Instant::now();
         }
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
             handle.project_id.clone(),
@@ -5788,16 +5827,9 @@ for line in sys.stdin:
         let s1 = state.clone();
         let turn = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "go").await });
 
-        // Let the lead-in land, then watch the silent stretch.
+        // Let the lead-in land, then subscribe to live SSE events and watch the silent stretch.
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let baseline_seq = state
-            .store
-            .list_events_for_entity(agent_id, 2000)
-            .unwrap()
-            .iter()
-            .map(|e| e.seq)
-            .max()
-            .unwrap_or(0);
+        let mut live_rx = state.store.subscribe_events();
         tokio::time::sleep(Duration::from_secs(6)).await;
 
         // The turn is still running and must still say so.
@@ -5807,11 +5839,14 @@ for line in sys.stdin:
             Some(EntityStatus::Working),
             "a silent reasoning stretch is still a running turn"
         );
-        let during = state.store.list_events_for_entity(agent_id, 2000).unwrap();
-        let fresh: Vec<_> = during
-            .iter()
-            .filter(|e| e.seq > baseline_seq && e.event_type == "agent.transcript_updated")
-            .collect();
+        let mut fresh = Vec::new();
+        while let Ok(ev) = live_rx.try_recv() {
+            if ev.entity_id.as_deref() == Some(agent_id)
+                && ev.event_type == "agent.transcript_updated"
+            {
+                fresh.push(ev);
+            }
+        }
         assert!(
             !fresh.is_empty(),
             "a working session silent for >5s must re-announce itself; chat has no other \

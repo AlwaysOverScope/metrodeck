@@ -645,16 +645,18 @@ async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Op
             break;
         };
         if let Some(win) = maybe_win {
-            let is_preferred = (!needs_secure || win.3)
+            let is_secure = win.3;
+            let is_preferred = (!needs_secure || is_secure)
                 && !crate::net_routes::webview_blocks_plaintext(&win.1);
             let is_top_priority = win.0 == 0 && is_preferred;
             winners.push(win);
             if is_top_priority {
                 break;
             }
-            if grace_deadline.is_none() {
-                // Give faster/higher-priority or secure endpoints a brief window to finish,
-                // without waiting the full 1,500ms on dead routes.
+            // For OIDC peers, only arm the short grace cutoff once a *secure* candidate has
+            // responded — never let a 2ms plaintext LAN `/health` reply cut off a 400ms Tailscale
+            // reply and poison PEER_CACHE with an unusable LAN URL for 45s.
+            if (!needs_secure || is_secure) && grace_deadline.is_none() {
                 let grace_ms = if is_preferred { 180 } else { 350 };
                 grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(grace_ms));
             }
@@ -2874,12 +2876,21 @@ async fn run_single_peer_sse_relay(
                             Value::String(peer.infra_id.clone()),
                         );
                     }
-                    let _ = state.store.append_event(
-                        ev.event_type,
-                        entity_id,
-                        ev.project_id,
-                        payload,
-                    );
+                    if ev.event_type == "agent.transcript_updated" {
+                        state.store.broadcast_ephemeral_event(
+                            ev.event_type,
+                            entity_id,
+                            ev.project_id,
+                            payload,
+                        );
+                    } else {
+                        let _ = state.store.append_event(
+                            ev.event_type,
+                            entity_id,
+                            ev.project_id,
+                            payload,
+                        );
+                    }
                 }
             }
             // Stream closed, error, or keepalive silence > 35s -> exit task so supervisor reconnects.

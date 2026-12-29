@@ -2797,7 +2797,7 @@ pub async fn prompt_agent_with_command_id(
                 // reading once that window has passed — otherwise two turns race onto one child.
                 let acp_busy = state
                     .acp
-                    .live_snapshot(agent_id)
+                    .live_meta(agent_id)
                     .await
                     .and_then(|s| s.status)
                     .map(|st| matches!(st, EntityStatus::Working | EntityStatus::NeedsInput))
@@ -4088,7 +4088,7 @@ pub async fn reconcile_live_state_from_tmux(
     } else if is_acp {
         state
             .acp
-            .live_snapshot(&spec.entity_id)
+            .live_meta(&spec.entity_id)
             .await
             .and_then(|s| s.activity)
     } else {
@@ -4150,7 +4150,7 @@ async fn reconcile_status_and_prompt_with_pane(
     // liveness. Scraping tmux here would read "no pane" as "crashed" and heal a live streaming
     // turn (or a pending native permission request) straight to `Idle`.
     if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+        if let Some(snap) = state.acp.live_meta(&spec.entity_id).await {
             let live_status = snap.status.unwrap_or(spec.status);
             // Promotions (`Working` / `NeedsInput`) are always truthful — the manager only sets
             // them when a turn or permission request is genuinely live. A *demotion* to `Idle`
@@ -4783,7 +4783,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                 let has_turn = state.acp.has_active_turn(&spec.entity_id).await;
                 let acp_status = state
                     .acp
-                    .live_snapshot(&spec.entity_id)
+                    .live_meta(&spec.entity_id)
                     .await
                     .and_then(|s| s.status);
                 (
@@ -5443,7 +5443,7 @@ async fn run_acp_agent_turn_inner(
         {
             if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id)
             {
-                let _ = state.store.append_event(
+                let _ = state.store.broadcast_ephemeral_event(
                     "agent.transcript_updated",
                     Some(agent_id.clone()),
                     spec.project_id.clone(),
@@ -5536,7 +5536,7 @@ async fn run_acp_agent_turn_inner(
         if next_status == EntityStatus::WaitingOnSubagents {
             spawn_bg_completion_watcher(state.clone(), agent_id.clone(), gen_id);
         }
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.clone()),
             spec.project_id.clone(),
@@ -6144,7 +6144,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                     last_transcript_ping = std::time::Instant::now();
                     last_activity_emit = std::time::Instant::now();
                     last_emitted_activity = cur_activity.clone();
-                    let _ = state.store.append_event(
+                    let _ = state.store.broadcast_ephemeral_event(
                         "agent.transcript_updated",
                         Some(agent_id.clone()),
                         spec.project_id.clone(),
@@ -6204,7 +6204,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                     {
                         last_activity_emit = std::time::Instant::now();
                         last_emitted_activity = cur_activity.clone();
-                        let _ = state.store.append_event(
+                        let _ = state.store.broadcast_ephemeral_event(
                             "agent.transcript_updated",
                             Some(agent_id.clone()),
                             spec.project_id.clone(),
@@ -6495,7 +6495,7 @@ async fn run_unified_agent_turn_with_checkpoint(
             }
         }
 
-        let _ = state.store.append_event(
+        let _ = state.store.broadcast_ephemeral_event(
             "agent.transcript_updated",
             Some(agent_id.clone()),
             spec.project_id.clone(),
@@ -7128,7 +7128,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         }),
     );
 
-    let _ = state.store.append_event(
+    let _ = state.store.broadcast_ephemeral_event(
         "agent.transcript_updated",
         Some(agent_id.clone()),
         spec.project_id.clone(),

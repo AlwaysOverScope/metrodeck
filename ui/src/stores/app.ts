@@ -1428,9 +1428,29 @@ export const useAppStore = defineStore('app', () => {
 
   function mergeEvents(incoming: ServerEvent[]) {
     if (incoming.length === 0) return;
+    // Skip ephemeral live push events (`seq <= 0`, e.g. broadcast-only `agent.transcript_updated`)
+    // so streaming ticks never churn `eventLog` or trigger sidebar recomputes.
+    const durable = incoming.filter((ev) => typeof ev.seq === 'number' && ev.seq > 0);
+    if (durable.length === 0) return;
+    const current = eventLog.value;
+    const currentHeadSeq = current.length > 0 ? current[0].seq : 0;
+    let strictlyNewer = true;
+    let prevSeq = currentHeadSeq;
+    for (const ev of durable) {
+      if (ev.seq <= prevSeq) {
+        strictlyNewer = false;
+        break;
+      }
+      prevSeq = ev.seq;
+    }
+    if (strictlyNewer) {
+      const prepended = durable.length === 1 ? durable : [...durable].reverse();
+      eventLog.value = [...prepended, ...current].slice(0, 200);
+      return;
+    }
     const map = new Map<number, ServerEvent>();
-    for (const ev of eventLog.value) map.set(ev.seq, ev);
-    for (const ev of incoming) map.set(ev.seq, ev);
+    for (const ev of current) map.set(ev.seq, ev);
+    for (const ev of durable) map.set(ev.seq, ev);
     eventLog.value = Array.from(map.values())
       .sort((a, b) => b.seq - a.seq)
       .slice(0, 200);
@@ -1694,11 +1714,23 @@ export const useAppStore = defineStore('app', () => {
       }
     },
     onSyncSnapshot: (snap) => {
-      lastSeenSeq.value = snap.lastSeenSeq;
-      lastSyncedAt.value = snap.lastSyncedAt;
-      serverTime.value = snap.serverTime;
-      outbox.value = snap.outbox;
-      recentAcks.value = snap.recentAcks;
+      if (lastSeenSeq.value !== snap.lastSeenSeq) {
+        lastSeenSeq.value = snap.lastSeenSeq;
+      }
+      if (lastSyncedAt.value !== snap.lastSyncedAt) {
+        lastSyncedAt.value = snap.lastSyncedAt;
+      }
+      if (serverTime.value !== snap.serverTime) {
+        serverTime.value = snap.serverTime;
+      }
+      // Avoid replacing `outbox.value` with a fresh empty `[]` on every SSE tick, which would
+      // unnecessarily invalidate `feedItems` and bust `AeChatFeed` `v-memo` on every event.
+      if (outbox.value.length > 0 || snap.outbox.length > 0) {
+        outbox.value = snap.outbox;
+      }
+      if (recentAcks.value.length > 0 || snap.recentAcks.length > 0) {
+        recentAcks.value = snap.recentAcks;
+      }
       for (const ack of snap.recentAcks) {
         if (ack.ok && ack.command_id) {
           recordAckedCommandId(ack.command_id);
@@ -2097,12 +2129,20 @@ export const useAppStore = defineStore('app', () => {
               );
             }
           }
-          if (!payload.streaming) {
-            needsFullRefresh = true;
-          }
           continue;
         }
-        needsFullRefresh = true;
+        // Events already applied in-place below do not need a 25-request full refresh sweep.
+        const handledInPlace =
+          ev.event_type === 'agent.queue_updated' ||
+          ev.event_type === 'approval.created' ||
+          ev.event_type === 'approval.updated' ||
+          ev.event_type === 'agent.interactive_prompt' ||
+          ev.event_type === 'agent.approval_responded' ||
+          ev.event_type === 'agent.interactive_prompt_cleared' ||
+          ev.event_type === 'agent.prompted';
+        if (!handledInPlace) {
+          needsFullRefresh = true;
+        }
         if (
           ev.event_type === 'agent.queue_updated' &&
           ev.entity_id &&
@@ -3296,15 +3336,31 @@ export const useAppStore = defineStore('app', () => {
   }
   let inFlightSecondaryRefresh: Promise<void> | null = null;
   let deferredSettingsTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTier2AServerUrl = '';
+  let lastTier2AAt = 0;
+  let lastTier2BServerUrl = '';
+  let lastTier2BAt = 0;
 
   async function refreshSecondaryState(
     myEpoch: number,
     managedInfraList: ManagedInfraSpec[],
-    cachedCloudBundle: SetupSyncBundle | null
+    cachedCloudBundle: SetupSyncBundle | null,
+    forceAll = false
   ): Promise<void> {
     if (inFlightSecondaryRefresh) return inFlightSecondaryRefresh;
+    const nowSec = Date.now();
+    const curUrl = settings.serverUrl;
+    const skipTier2A = !forceAll && lastTier2AServerUrl === curUrl && nowSec - lastTier2AAt < 20_000;
+    const skipTier2B = !forceAll && lastTier2BServerUrl === curUrl && nowSec - lastTier2BAt < 90_000;
+    if (skipTier2A && skipTier2B) {
+      return;
+    }
     const run = (async () => {
       try {
+        if (!skipTier2A) {
+          lastTier2AServerUrl = curUrl;
+          lastTier2AAt = Date.now();
+        }
         // Tier 2A (interactive workspace needs): capped at concurrency 2 so active session
         // transcript + queue ALWAYS win the browser's 5 HTTP/1.1 connection slots!
         let intRes: Awaited<ReturnType<typeof api.listIntegrations>> | null = null;
@@ -3313,6 +3369,7 @@ export const useAppStore = defineStore('app', () => {
         let storageRes: StorageStatusResponse | null = null;
         let taskList: TaskItem[] | null = null;
 
+        if (!skipTier2A) {
         await runWithConcurrency(
           [
             async () => {
@@ -3399,8 +3456,9 @@ export const useAppStore = defineStore('app', () => {
         }
 
         scheduleOfflineSnapshotSave();
+        } // end !skipTier2A
 
-        if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
+        if (!skipTier2A && cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
           void ensureCloudAccountLinkedToDaemon()
             .then(() => {
               if (!daemonClientOnly.value && !isAndroidNativeApp()) {
@@ -3410,6 +3468,7 @@ export const useAppStore = defineStore('app', () => {
             .catch(() => null);
         }
         if (
+          !skipTier2A &&
           isTauriRuntime() &&
           isLocalhostUrl(settings.serverUrl) &&
           !settings.simulatedOffline
@@ -3426,8 +3485,13 @@ export const useAppStore = defineStore('app', () => {
           ).catch(() => null);
         }
 
-        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s and capped at
-        // concurrency 2 so initial chat transcript, queue, and interactive workspace render first.
+        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s, capped at
+        // concurrency 2, and rate-limited to 90s per server so background refreshes stay light.
+        if (skipTier2B) {
+          return;
+        }
+        lastTier2BServerUrl = curUrl;
+        lastTier2BAt = Date.now();
         if (deferredSettingsTimer) {
           clearTimeout(deferredSettingsTimer);
         }
@@ -3691,9 +3755,9 @@ export const useAppStore = defineStore('app', () => {
 
         lastFullRefreshCompletedAt = Date.now();
 
-        // Persist durable offline workspace snapshot so underground cold-starts are instant and
-        // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
-        persistWorkspaceOfflineSnapshotNow();
+        // Debounce offline workspace snapshot serialization so Tier 1 + Tier 2A + Tier 2B coalesce
+        // into a single IndexedDB write instead of 3 deep JSON clones per refresh.
+        scheduleOfflineSnapshotSave();
         // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
         if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
           void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
@@ -3702,7 +3766,7 @@ export const useAppStore = defineStore('app', () => {
         syncEngine.notifyDaemonReachable();
 
         // Tier 2 (non-blocking background hydration of interactive workspace + deferred settings)
-        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle);
+        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle, !silent);
         return true;
       } catch (err) {
         if (!controller.signal.aborted) {
