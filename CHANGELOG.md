@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.4.0] - 2026-12-29
+
+- **Native `metrodeck-pty` Persistent Sidecar & Binary Protocol (`mdpty/v1`)**: Replaces per-command `tmux` CLI polling with MetroDeck's own persistent, cross-platform PTY sidecar — **8.6× faster** session spawns, **157.7× faster** input delivery, **64× faster** pane captures, and **119.5× faster** session listings, with direct WebSocket streaming (zero nested `tmux attach-session` PTYs), `0600` Unix sockets on Linux/macOS, and 256-bit token-authenticated loopback TCP on Windows. Agent sessions survive `metrodeck-daemon` restarts and self-updates intact (#325).
+- **Idle-Safe Zero-Disruption `tmux` → `metrodeck-pty` Migration**: Existing legacy `tmux` agent sessions continue running seamlessly and are automatically transitioned into `metrodeck-pty` only when idle, unattached, and resumable — harvesting `conversation_id`, spawning & verifying the resumed `metrodeck-pty` session alive **first**, and only then retiring the old `tmux` session. Includes `GET /api/v1/system/terminal/status`, `POST /api/v1/system/terminal/migrate`, and `metrodeck attach` / `terminal-status` / `terminal-migrate` CLI commands (#325).
+- **Persistent Regular Terminals Across Daemon Restarts**: Persists regular project/host terminals in SQLite and backs Unix shells with detached `tmux` sessions so interactive terminal tabs survive daemon restarts and upgrades (#327).
+- **Operator Fleet Host Resource Budgets & Job Lifecycle Hardening**: Hosts can now enforce aggregate resource budgets across all concurrent compute jobs (`AeComputePolicyPanel`), jobs clean up all transient artifacts/containers cleanly and survive daemon update restarts, with audit logging fixes (#329, #330).
+- **Security Wave 2 Hardening**: Hardened Operator Fleet compute grants, sandbox isolation, container engine setup, and CLI auto-updater integrity checks (#332).
+
 ## [v0.3.29] - 2026-12-28
 
 - **Prevent Duplicate Concurrent ACP Sessions on Daemon Restart**: Added a 3-layer defense so restarting `metrodeck-daemon` (under `KillMode=process` or separate `systemd-run --user --scope` slices) never leaves an orphaned ACP agent running concurrently alongside a resumed copy: `SIGTERM`/`SIGINT` graceful shutdown (`AcpManager::close_all_sessions`), per-session process groups (`setpgid(0, 0)`) + Linux `PR_SET_PDEATHSIG(SIGTERM)` with `getppid()` race check, and a PID-reuse-safe durable PID/PGID registry (`acp-pids/`) reaped strictly before `resume_interrupted_acp_turns()` (#319).
