@@ -2425,7 +2425,7 @@ async function snapshotTranscriptBaseline(agentEntityId?: string | null): Promis
 }> {
   if (!agentEntityId) return { count: 0, lastId: null, lastLen: 0 };
   try {
-    const tr = await app.getAgentTranscript(agentEntityId);
+    const tr = await app.getAgentTranscript(agentEntityId, { limit: 25 });
     const assistants = (tr.messages ?? []).filter((m) => m.role === 'assistant');
     const last = assistants[assistants.length - 1];
     return {
@@ -2705,7 +2705,7 @@ async function pollActiveBubbles() {
         // ignore if tmux pane isn't available
       }
 
-      const tr = await app.getAgentTranscript(targetId);
+      const tr = await app.getAgentTranscript(targetId, { limit: 25 });
       const assistants = (tr.messages ?? []).filter((m) => m.role === 'assistant');
       const baseCount = d.baselineAssistantCount ?? 0;
       const baseId = d.baselineAssistantId ?? null;

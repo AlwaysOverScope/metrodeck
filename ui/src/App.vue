@@ -294,10 +294,14 @@ function stopDriveAutoSyncTimer() {
   }
 }
 
-async function handleVisibilityOrOnlineSync() {
+let lastHiddenAt = 0;
+
+async function handleVisibilityOrOnlineSync(evt?: Event) {
+  const isOnlineEvent = evt?.type === 'online';
   if (typeof document !== 'undefined') {
     document.documentElement.classList.toggle('ae-app-hidden', document.hidden);
     if (document.visibilityState === 'hidden') {
+      lastHiddenAt = Date.now();
       stopDriveAutoSyncTimer();
       return;
     }
@@ -305,20 +309,31 @@ async function handleVisibilityOrOnlineSync() {
   }
   if (needsMobileLogin.value || !app.initialSyncDone) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const awayMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+  // Short desktop alt-tabs (<10s) while live SSE is already connected should not trigger a
+  // 25-request full refresh + 3 wake follow-up sweeps.
+  const isShortHealthyTabSwitch =
+    !isOnlineEvent && awayMs > 0 && awayMs < 10_000 && app.syncState === 'live_sse';
   if (app.isCloudSyncMode && !app.cloudSyncing) {
     app.handleForegroundResume();
-    void app.checkCloudProviderForUpdates(false);
+    if (!isShortHealthyTabSwitch) {
+      void app.checkCloudProviderForUpdates(false);
+    }
   } else {
     if (app.cloudSession || settings.authToken) {
       await app.ensureFreshSessionTokens(false).catch(() => null);
     }
-    if (app.isClientCloudNotesActive) {
+    if (app.isClientCloudNotesActive && !isShortHealthyTabSwitch) {
       void app.checkCloudProviderForUpdates(false);
     }
     if (!settings.simulatedOffline) {
       app.handleForegroundResume();
-      void app.refreshAll(true);
-      scheduleWakeFollowUpRefreshes();
+      if (!isShortHealthyTabSwitch) {
+        void app.refreshAll(true);
+      }
+      if (isOnlineEvent || awayMs >= 20_000 || app.syncState !== 'live_sse') {
+        scheduleWakeFollowUpRefreshes();
+      }
     }
   }
 }

@@ -144,6 +144,7 @@ fn mask_token(token: &str) -> String {
 // -----------------------------------------------------------------------------
 
 /// Parse `df -k /` (POSIX 1024-byte blocks) into `(used_gb, total_gb)` rounded to 0.1 GB.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_df_k_output(raw: &str) -> (Option<f64>, Option<f64>) {
     // Handle wrapped lines (long device name on line 1, metrics on line 2).
     let lines: Vec<&str> = raw.lines().skip(1).collect();
@@ -474,33 +475,35 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             (((load1 / cores) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
         });
 
-    let mut disk_total_gb = None;
-    let mut disk_used_gb = None;
-    if let Ok(out) = std::process::Command::new("df").args(["-BG", "/"]).output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = txt.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    disk_total_gb = cols[1].trim_end_matches('G').parse::<f64>().ok();
-                    disk_used_gb = cols[2].trim_end_matches('G').parse::<f64>().ok();
-                }
+    let (disk_used_gb, disk_total_gb) = {
+        #[cfg(unix)]
+        {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let c_root = std::ffi::CString::new("/").unwrap();
+            let rc = unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) };
+            if rc == 0 && stat.f_blocks > 0 {
+                let frsize = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+                let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+                let used_bytes = total_bytes.saturating_sub(avail_bytes);
+                let gb = 1024.0 * 1024.0 * 1024.0;
+                (
+                    Some(((used_bytes as f64 / gb) * 10.0).round() / 10.0),
+                    Some(((total_bytes as f64 / gb) * 10.0).round() / 10.0),
+                )
+            } else {
+                (None, None)
             }
         }
-    }
-    if disk_total_gb.is_none() || disk_used_gb.is_none() {
-        if let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() {
-            if out.status.success() {
-                let (u, t) = parse_df_k_output(&String::from_utf8_lossy(&out.stdout));
-                if disk_used_gb.is_none() {
-                    disk_used_gb = u;
-                }
-                if disk_total_gb.is_none() {
-                    disk_total_gb = t;
-                }
-            }
+        #[cfg(not(unix))]
+        {
+            (None, None)
         }
-    }
+    };
 
     ComputeTelemetry {
         cpu_usage_pct,
@@ -625,8 +628,14 @@ pub fn parse_netbird_status_output(raw: &str) -> NetbirdSummary {
 }
 
 const MESH_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+/// Short negative TTL when Tailscale/NetBird reports inactive so waking from sleep recovers in
+/// seconds instead of stranding OIDC peers for 45–90 seconds.
+const MESH_SUMMARY_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 const NETBIRD_NOT_INSTALLED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const TAILSCALE_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(target_os = "windows")]
+const SUBPROCESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+#[cfg(not(target_os = "windows"))]
 const SUBPROCESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 struct CachedMeshSummary<T> {
@@ -750,10 +759,14 @@ fn spawn_background_probe(name: &str, job: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn refresh_netbird_summary_sync() -> NetbirdSummary {
+pub(crate) fn refresh_netbird_summary_sync() -> NetbirdSummary {
     let _gate = netbird_detect_gate()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let prev = netbird_summary_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|e| e.summary.clone()));
     let fresh = detect_netbird_summary_uncached();
     if let Ok(mut guard) = netbird_summary_cache().lock() {
         *guard = Some(CachedMeshSummary {
@@ -761,6 +774,12 @@ fn refresh_netbird_summary_sync() -> NetbirdSummary {
             summary: fresh.clone(),
             refreshing: false,
         });
+    }
+    if fresh.active
+        && prev.as_ref().map_or(true, |p| !p.active || p.ip != fresh.ip)
+    {
+        crate::net_routes::invalidate();
+        crate::peer_federation::invalidate_peer_cache();
     }
     fresh
 }
@@ -874,7 +893,7 @@ fn detect_netbird_summary_uncached() -> NetbirdSummary {
     parse_netbird_status_output(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn refresh_tailscale_summary_sync() -> TailscaleSummary {
+pub(crate) fn refresh_tailscale_summary_sync() -> TailscaleSummary {
     let _gate = tailscale_detect_gate()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -887,14 +906,14 @@ fn refresh_tailscale_summary_sync() -> TailscaleSummary {
     // On Windows/WSL, a transient `tailscale.exe status --json` error or lock must not immediately
     // wipe a recently confirmed active Tailscale tunnel (which would break OIDC peer federation).
     let effective = if was_transient_cli_error {
-        if let Some((at, prev)) = prev_cached {
-            if prev.active && now.saturating_duration_since(at) < TAILSCALE_ERROR_GRACE {
+        if let Some((at, prev)) = prev_cached.as_ref() {
+            if prev.active && now.saturating_duration_since(*at) < TAILSCALE_ERROR_GRACE {
                 if let Ok(mut guard) = tailscale_summary_cache().lock() {
                     if let Some(ref mut entry) = *guard {
                         entry.refreshing = false;
                     }
                 }
-                return prev;
+                return prev.clone();
             }
         }
         fresh
@@ -908,6 +927,16 @@ fn refresh_tailscale_summary_sync() -> TailscaleSummary {
             refreshing: false,
         });
     }
+    // Whenever Tailscale transitions from inactive -> active (or changes IP after wake),
+    // invalidate cached mesh/peer routes immediately so OIDC peers reconnect without waiting 45s.
+    if effective.active
+        && prev_cached
+            .as_ref()
+            .map_or(true, |(_, p)| !p.active || p.ip != effective.ip)
+    {
+        crate::net_routes::invalidate();
+        crate::peer_federation::invalidate_peer_cache();
+    }
     effective
 }
 
@@ -916,7 +945,12 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
     let mut spawn_bg = false;
     let cached = if let Ok(mut guard) = tailscale_summary_cache().lock() {
         if let Some(ref mut entry) = *guard {
-            if now.saturating_duration_since(entry.at) < MESH_SUMMARY_TTL {
+            let ttl = if entry.summary.active {
+                MESH_SUMMARY_TTL
+            } else {
+                MESH_SUMMARY_NEGATIVE_TTL
+            };
+            if now.saturating_duration_since(entry.at) < ttl {
                 return entry.summary.clone();
             }
             if !entry.refreshing {
@@ -951,7 +985,12 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
         .unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = tailscale_summary_cache().lock() {
         if let Some(ref entry) = *guard {
-            if entry.at.elapsed() < MESH_SUMMARY_TTL {
+            let ttl = if entry.summary.active {
+                MESH_SUMMARY_TTL
+            } else {
+                MESH_SUMMARY_NEGATIVE_TTL
+            };
+            if entry.at.elapsed() < ttl {
                 return entry.summary.clone();
             }
         }
@@ -3487,8 +3526,36 @@ pub(crate) fn collect_infra_probe_candidates(spec: &ManagedInfraSpec) -> Vec<Str
 
     let primary = spec.endpoint.trim().trim_end_matches('/').to_string();
     let allow_loopback = is_loopback_http_url(&primary);
+    let has_explicit_daemon_endpoints = spec
+        .metadata
+        .get("daemon_endpoints")
+        .is_some_and(|s| !s.trim().is_empty())
+        || spec
+            .metadata
+            .get("daemon_endpoint")
+            .is_some_and(|s| !s.trim().is_empty());
+
+    // When explicit unified Core Daemon endpoints (`:8420`) are configured, prefer them ahead of
+    // legacy standalone `ae-infra` (`:8430`) endpoints so version probing doesn't ping-pong with
+    // legacy `0.1.0` info payloads.
+    if let Some(raw_list) = spec.metadata.get("daemon_endpoints") {
+        for (idx, part) in raw_list.split([',', ';', '\n']).enumerate() {
+            let u = part.trim().trim_end_matches('/').to_string();
+            if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
+                continue;
+            }
+            scored.push((6u16.saturating_add(idx as u16), u));
+        }
+    }
+    if let Some(raw_single) = spec.metadata.get("daemon_endpoint") {
+        let u = raw_single.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() && (allow_loopback || !is_loopback_http_url(&u)) {
+            scored.push((9, u));
+        }
+    }
+
     if !primary.is_empty() {
-        scored.push((5, primary));
+        scored.push((if has_explicit_daemon_endpoints { 25 } else { 5 }, primary));
     }
 
     for ep in &spec.endpoints {
@@ -3496,23 +3563,8 @@ pub(crate) fn collect_infra_probe_candidates(spec: &ManagedInfraSpec) -> Vec<Str
         if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
             continue;
         }
-        scored.push((10u16.saturating_add(ep.priority as u16), u));
-    }
-
-    if let Some(raw_list) = spec.metadata.get("daemon_endpoints") {
-        for (idx, part) in raw_list.split([',', ';', '\n']).enumerate() {
-            let u = part.trim().trim_end_matches('/').to_string();
-            if u.is_empty() || (!allow_loopback && is_loopback_http_url(&u)) {
-                continue;
-            }
-            scored.push((80u16.saturating_add(idx as u16), u));
-        }
-    }
-    if let Some(raw_single) = spec.metadata.get("daemon_endpoint") {
-        let u = raw_single.trim().trim_end_matches('/').to_string();
-        if !u.is_empty() && (allow_loopback || !is_loopback_http_url(&u)) {
-            scored.push((85, u));
-        }
+        let base = if has_explicit_daemon_endpoints { 30u16 } else { 10u16 };
+        scored.push((base.saturating_add(ep.priority as u16), u));
     }
 
     scored.sort_by_key(|(prio, _)| *prio);
@@ -3751,14 +3803,14 @@ pub(crate) async fn probe_remote_infra_endpoints(
     let needs_secure_oidc = effective_infra_auth_mode(spec) == InfraAuthMode::Oidc;
     if candidates.len() == 1 {
         let ep = candidates.into_iter().next().unwrap();
-        let (eff_client, eff_tok) = if needs_secure_oidc {
+        let (eff_client, eff_tok) = if needs_secure_oidc && token.is_some() {
             match resolve_verified_infra_client_and_mode(spec, &ep, timeout).await {
                 Ok((Some(pinned), true)) => (pinned, token),
                 Ok((None, true)) => (client.clone(), token),
                 _ => (client.clone(), None),
             }
         } else {
-            (client.clone(), token)
+            (client.clone(), None)
         };
         let info = fetch_remote_infra_info_with_client(&eff_client, &ep, eff_tok).await?;
         remember_resolved_infra_endpoint(&spec.id, &ep);
@@ -3773,10 +3825,19 @@ pub(crate) async fn probe_remote_infra_endpoints(
         let spec_clone = spec.clone();
         set.spawn(async move {
             let (eff_client, secure, eff_tok) = if needs_secure_oidc {
-                match resolve_verified_infra_client_and_mode(&spec_clone, &url, timeout).await {
-                    Ok((Some(pinned), true)) => (pinned, true, tok.as_deref()),
-                    Ok((None, true)) => (c, true, tok.as_deref()),
-                    _ => (c, false, None),
+                if tok.is_some() {
+                    match resolve_verified_infra_client_and_mode(&spec_clone, &url, timeout).await {
+                        Ok((Some(pinned), true)) => (pinned, true, tok.as_deref()),
+                        Ok((None, true)) => (c, true, tok.as_deref()),
+                        _ => (c, false, None),
+                    }
+                } else {
+                    // Public unauthenticated `/infra/v1/info` discovery: check transport safety
+                    // quietly so plaintext LAN candidates don't spam OIDC bearer-token warnings
+                    // every 30 seconds while still ranking verified mesh/HTTPS routes first.
+                    let secure =
+                        crate::peer_federation::is_secure_oidc_peer_transport(&url).await;
+                    (c, secure, None)
                 }
             } else {
                 (c, true, tok.as_deref())
@@ -3818,11 +3879,14 @@ pub(crate) async fn probe_remote_infra_endpoints(
                     best_winner = Some((rank.0, idx, url, info));
                 }
                 // Win immediately only when the top-priority candidate responded AND satisfies
-                // OIDC transport security (otherwise wait briefly for a secure Tailscale/HTTPS route).
+                // OIDC transport security. When only an insecure LAN candidate has answered so far
+                // for an OIDC peer, do NOT cut off slower secure Tailscale/HTTPS candidates at
+                // 250ms — wait for a secure candidate (or the outer probe timeout) so a fast LAN
+                // `/health` reply never poisons RESOLVED_INFRA_ENDPOINTS for 45s.
                 if idx == 0 && !rank.0 {
                     break;
                 }
-                if grace_deadline.is_none() {
+                if !rank.0 && grace_deadline.is_none() {
                     grace_deadline =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
                 }
@@ -5338,7 +5402,15 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     } else {
         HealthState::Offline
     };
-    let probed_version = probed_info.as_ref().and_then(extract_probed_version);
+    let mut probed_version = probed_info.as_ref().and_then(extract_probed_version);
+    // Legacy standalone `ae-infra` on :8430 reports `0.1.0`; never let it overwrite a higher
+    // unified Core Daemon version (e.g. `0.4.2`) or trigger false `0.1.0 -> 0.4.2` auto-syncs.
+    if probed_version.as_deref() == Some("0.1.0")
+        && infra.metadata.contains_key("daemon_endpoints")
+        && infra.version.as_deref().is_some_and(|cur| cur != "0.1.0")
+    {
+        probed_version = None;
+    }
     mark_infra_health_and_version_if_changed(state, infra, next_health, probed_version).await;
     ok
 }
@@ -5431,6 +5503,16 @@ pub(crate) fn maybe_persist_infra_telemetry_snapshot(
     });
 }
 
+fn shared_telemetry_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false)
+        })
+        .clone()
+}
+
 async fn sample_local_and_remote_telemetry_once(state: &AppState) {
     let local_telemetry = tokio::task::spawn_blocking(collect_local_compute_telemetry)
         .await
@@ -5439,7 +5521,7 @@ async fn sample_local_and_remote_telemetry_once(state: &AppState) {
         state.compute.record_telemetry_sample("local-pc", t, Utc::now());
     }
 
-    let Ok(client) = crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false) else {
+    let Ok(client) = shared_telemetry_http_client() else {
         return;
     };
     let infras = state.store.list_managed_infras().unwrap_or_default();

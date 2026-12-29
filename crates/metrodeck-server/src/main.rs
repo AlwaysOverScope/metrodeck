@@ -397,6 +397,35 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
+    {
+        // Background SQLite WAL passive checkpointer & bounded `events` retention pruner:
+        // keeps WAL small off the hot HTTP write path and drains legacy ephemeral rows in small
+        // non-blocking batches so slow/contended SSDs never stall active requests.
+        let maint_store = state.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                tick_count = tick_count.wrapping_add(1);
+                let store_bg = maint_store.clone();
+                let do_prune = tick_count == 1 || tick_count % 3 == 0;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if do_prune {
+                        let _ = store_bg.prune_events_batch(
+                            &["agent.transcript_updated"],
+                            50_000,
+                            2_000,
+                        );
+                    }
+                    let _ = store_bg.wal_checkpoint_passive();
+                })
+                .await;
+            }
+        });
+    }
     metrodeck_server::cli_auto_update::spawn_agent_cli_auto_updater(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());

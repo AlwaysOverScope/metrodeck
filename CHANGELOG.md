@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance & Reliability
+
+- **Eliminate Intermittent Disconnects & Slow-SSD SQLite Stalls**: Made high-frequency `agent.transcript_updated` pings broadcast-only (`seq: 0`, zero SQLite writes on both local and remote daemons), added non-breaking composite indexes `idx_events_entity_type_seq` and `idx_events_type_seq`, tuned SQLite PRAGMAs (`cache_size`, `mmap_size`, `temp_store = MEMORY`, `journal_size_limit`), expanded the read-only WAL pool to 4 connections and moved 32 read-only store methods off the write lock, offloaded hot `/api/v1/sync`, SSE backlog, `/api/v1/dashboard/overview`, and tmux transcript overlay queries onto `spawn_blocking`, and added a background passive WAL checkpointer + bounded batched `events` pruner.
+- **Harden Peer Routing, Mesh Cache Recovery & Telemetry**: Prevented 250–350ms LAN-vs-Tailscale probe races from poisoning OIDC peer caches for 45s, fixed the Windows double-SWR negative mesh cache cascade with 3s empty-mesh TTLs + synchronous refresh + on-demand re-check + automatic invalidation on Tailscale/peer-listener recovery, preferred unified `:8420` Core Daemon endpoints over legacy `:8430` (`0.1.0`) to stop false version ping-pong/auto-sync storms, silenced unauthenticated 30s plaintext-LAN OIDC probe warnings, replaced Linux `df` telemetry forks with `libc::statvfs`, deduplicated 20s stray-tmux warnings, added zero-clone `AcpManager::live_meta()`, and tuned `reqwest` keepalive/pool timeouts.
+- **Frontend Network, Reconnect & Reactivity Optimizations**: Batched SSE chunk dispatch and skipped IndexedDB/snapshot churn on ephemeral pings, kept live SSE open across transient `/api/v1/sync` timeouts and short desktop alt-tabs (with 10–15s core timeouts and 40s SSE watchdog), throttled `WorkView` streaming transcript refreshes via `transcriptVersions`, removed the dead `WorkView` `projectGitStatus` poller, capped `DashboardView` git status fan-out with a 30s TTL, bounded `ProjectsView` transcript polls to `limit: 25`, added Tier-2A/2B cooldowns, and avoided unnecessary `App.vue` refresh storms on short tab switches.
+
 ## [v0.4.2] - 2026-12-29
 
 - **Macs With the Tailscale App See Their Peers' Sessions Again**: v0.4.1's stricter mesh-VPN check didn't recognise the Tailscale apps' network extension (standalone `io.tailscale.ipn.macsys.network-extension`, App Store `io.tailscale.ipn.macos.network-extension`), so every Tailscale route to a peer looked unverified, sign-in tokens were withheld, and the desktop showed none of the homelab's sessions. Both are now recognised, and a `utun` carrying both Tailscale addresses (CGNAT IPv4 and the `fd7a:115c:a1e0::/48` ULA) counts on its own; NetBird and WireGuard detection on macOS is restored too (#344, #345).

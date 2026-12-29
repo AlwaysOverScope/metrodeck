@@ -1348,7 +1348,7 @@ pub async fn api_agent_transcript(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/transcript{suffix}"),
-                std::time::Duration::from_secs(7),
+                std::time::Duration::from_secs(15),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
@@ -1682,27 +1682,51 @@ pub async fn api_agent_transcript(
         }))
     };
 
-    let make_paginated_arc_response = |source: &str,
+    let make_paginated_arc_response = |source: &'static str,
                                        conversation_id: Option<String>,
                                        all_messages: Arc<Vec<TranscriptMessage>>,
                                        partial: bool| {
-        let (messages, total_count, start_index, has_more) = paginate_arc_with_overlay(
-            &state,
-            &spec,
-            all_messages,
-            query.limit,
-            query.before_index,
-            query.before_id.as_deref(),
-        );
-        build_response(
-            source,
-            conversation_id,
-            messages,
-            total_count,
-            start_index,
-            has_more,
-            partial,
-        )
+        let state_bg = state.clone();
+        let spec_bg = spec.clone();
+        let limit = query.limit;
+        let before_index = query.before_index;
+        let before_id = query.before_id.clone();
+        let queued_prompts_bg = queued_prompts.clone();
+        let interactive_prompt_bg = interactive_prompt.clone();
+        let live_activity_bg = live_activity.clone();
+        async move {
+            let (messages, total_count, start_index, mut has_more) =
+                tokio::task::spawn_blocking(move || {
+                    paginate_arc_with_overlay(
+                        &state_bg,
+                        &spec_bg,
+                        all_messages,
+                        limit,
+                        before_index,
+                        before_id.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), 0, 0, false));
+            if partial {
+                has_more = true;
+            }
+            Ok(Json(TranscriptResponse {
+                ok: true,
+                source: source.into(),
+                conversation_id,
+                messages,
+                total_count,
+                start_index,
+                has_more,
+                partial,
+                queued_prompts: queued_prompts_bg,
+                queue_seq,
+                status: Some(spec.status),
+                interactive_prompt: interactive_prompt_bg,
+                activity: live_activity_bg,
+            }))
+        }
     };
 
     let make_paginated_annotated_response = |source: &str,
@@ -1759,7 +1783,7 @@ pub async fn api_agent_transcript(
             _ => None,
         };
         if let Some(source) = src {
-            return make_paginated_arc_response(source, Some(conv_id), messages_arc, is_partial);
+            return make_paginated_arc_response(source, Some(conv_id), messages_arc, is_partial).await;
         }
     }
 
@@ -1856,7 +1880,7 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    return make_paginated_arc_response("agy_jsonl", Some(conv_id), messages_arc, is_partial);
+                    return make_paginated_arc_response("agy_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if home_dir.is_some() {
                 let mut messages = vec![];
@@ -1912,7 +1936,7 @@ pub async fn api_agent_transcript(
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
-                    return make_paginated_arc_response("claude_jsonl", Some(conv_id), messages_arc, is_partial);
+                    return make_paginated_arc_response("claude_jsonl", Some(conv_id), messages_arc, is_partial).await;
                 }
             } else if spec.conversation_id.is_some() {
                 let mut messages = vec![];
@@ -1970,7 +1994,7 @@ pub async fn api_agent_transcript(
                             updated.conversation_id = Some(conv_id.clone());
                             let _ = state.store.upsert_agent_session(updated);
                         }
-                        return make_paginated_arc_response("codex_jsonl", Some(conv_id), messages_arc, is_partial);
+                        return make_paginated_arc_response("codex_jsonl", Some(conv_id), messages_arc, is_partial).await;
                     }
                 }
             }
