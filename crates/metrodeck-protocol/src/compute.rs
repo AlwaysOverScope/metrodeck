@@ -230,6 +230,13 @@ pub struct ComputeHostPolicy {
     /// Allow Tier 1 isolated VM/container/sandbox build offloading on this host.
     #[serde(default = "default_true")]
     pub allow_isolated_builds: bool,
+    /// Least-privilege gate: require explicit per-session `isolated_build` approval before
+    /// agents can run isolated builds on this host (default true: fail-closed). When disabled
+    /// by the host owner (and Strict Mode is off), agents can run isolated builds directly
+    /// without Inbox prompts while Direct SSH, Container Engine setup, Kill Switch, Pause/Away
+    /// mode, resource caps, and explicit Deny rules remain enforced.
+    #[serde(default = "default_true")]
+    pub isolated_builds_require_approval: bool,
     /// Allow Tier 2 elevated Direct SSH access requests on this host (default false: fail-closed).
     #[serde(default)]
     pub allow_direct_ssh: bool,
@@ -309,6 +316,7 @@ impl Default for ComputeHostPolicy {
             catalog_visible: true,
             catalog_requires_approval: true,
             allow_isolated_builds: true,
+            isolated_builds_require_approval: true,
             allow_direct_ssh: false,
             allow_container_network: false,
             max_cpu_pct: default_max_cpu_pct(),
@@ -764,6 +772,8 @@ pub struct UpdateComputePolicyRequest {
     pub catalog_requires_approval: Option<bool>,
     #[serde(default)]
     pub allow_isolated_builds: Option<bool>,
+    #[serde(default)]
+    pub isolated_builds_require_approval: Option<bool>,
     #[serde(default)]
     pub allow_direct_ssh: Option<bool>,
     #[serde(default)]

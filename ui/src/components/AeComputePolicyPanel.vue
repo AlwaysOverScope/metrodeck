@@ -60,6 +60,7 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   catalog_visible: true,
   catalog_requires_approval: true,
   allow_isolated_builds: true,
+  isolated_builds_require_approval: true,
   allow_direct_ssh: false,
   allow_container_network: false,
   max_cpu_pct: 75,
@@ -477,6 +478,7 @@ async function saveAdvancedQuotas() {
       catalog_visible: policy.catalog_visible,
       catalog_requires_approval: policy.catalog_requires_approval,
       allow_isolated_builds: policy.allow_isolated_builds,
+      isolated_builds_require_approval: policy.isolated_builds_require_approval ?? true,
       allow_direct_ssh: policy.allow_direct_ssh,
       allow_container_network: policy.allow_container_network,
       reclaim_on_owner_active: policy.reclaim_on_owner_active,
@@ -630,6 +632,12 @@ onMounted(() => {
       <span v-if="policy.catalog_requires_approval" class="ae-pill">
         Catalog Prompt Required
       </span>
+      <span
+        v-if="policy.allow_isolated_builds && policy.isolated_builds_require_approval === false"
+        class="ae-pill ae-pill--emerald"
+      >
+        Auto-Allow Isolated Builds
+      </span>
       <template v-if="capabilities">
         <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
         <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
@@ -661,6 +669,14 @@ onMounted(() => {
         <label class="compute-check">
           <input v-model="policy.allow_isolated_builds" type="checkbox" />
           <span>Allow isolated builds (VM / container — resources only, no host shell)</span>
+        </label>
+        <label class="compute-check">
+          <input
+            v-model="policy.isolated_builds_require_approval"
+            type="checkbox"
+            :disabled="!policy.allow_isolated_builds"
+          />
+          <span>Ask my permission before agents run isolated builds</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.allow_direct_ssh" type="checkbox" />
