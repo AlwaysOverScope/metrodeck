@@ -2213,6 +2213,222 @@ fn project_allowed_git_integration_ids(
     (primary, allowed)
 }
 
+/// Check whether an operator has granted an active (unexpired) `AccessRequest` approval
+/// for `(agent_id, resource_kind, target)` (APP-R7-H1 / APP-R7-H2).
+fn has_approved_operator_grant(
+    state: &AppState,
+    agent_id: Option<&str>,
+    resource_kind: &str,
+    target: Option<&str>,
+) -> bool {
+    let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    state
+        .store
+        .list_approvals(false)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|a| {
+            a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                && a.status == metrodeck_protocol::ApprovalStatus::Approved
+                && a.requester_entity_id.as_deref() == Some(aid)
+                && a.expires_at.map(|exp| exp > now).unwrap_or(true)
+                && a.preview.get("resource_kind").and_then(|v| v.as_str()) == Some(resource_kind)
+                && match target {
+                    Some(t) => a.target.as_deref() == Some(t),
+                    None => true,
+                }
+        })
+}
+
+/// Security (APP-R7-M3): Enforce strict project scoping on SpecFlow task MCP tools.
+fn resolve_specflow_task_pid(
+    ctx: &McpHttpQuery,
+    project_id: &Option<String>,
+    is_global_role: bool,
+    resolve_pid: &impl Fn() -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    if is_global_role {
+        return Ok(resolve_pid().ok().or_else(|| project_id.clone()));
+    }
+    let bound = ctx
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "forbidden: SpecFlow task tools require a project-scoped session or global_orchestrator/admin role"
+                .to_string()
+        })?;
+    Ok(Some(bound.to_string()))
+}
+
+/// Security (APP-R7-M3): Enforce caller ownership/role authorization before mutating SpecFlow
+/// exploration tasks (`specflow_task_assign`, `specflow_task_update`, `specflow_task_claim_delta`,
+/// `specflow_task_complete`).
+fn authorize_specflow_task_mutation(
+    state: &AppState,
+    ctx: &McpHttpQuery,
+    is_global_role: bool,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    allow_participant: bool,
+) -> Result<(), String> {
+    if is_global_role {
+        return Ok(());
+    }
+    let live_session = ctx
+        .agent_id
+        .as_deref()
+        .and_then(|aid| state.store.get_agent_session(aid).ok());
+    let eff_role = live_session
+        .as_ref()
+        .map(|s| s.role.as_str())
+        .or(ctx.agent_role.as_deref())
+        .unwrap_or("")
+        .trim();
+    if crate::specflow_tasks::is_specflow_coordinator_role(eff_role)
+        || eff_role.eq_ignore_ascii_case("orchestrator")
+    {
+        return Ok(());
+    }
+    let caller_id = ctx
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = caller_id {
+        if let Ok((_, sf)) = crate::specflow::load_specflow_state(state, project_id) {
+            let task_opt = if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                sf.tasks.iter().find(|t| t.id == tid)
+            } else {
+                sf.tasks.iter().find(|t| t.is_active_in_queue())
+            };
+            if let Some(task) = task_opt {
+                if task.coordinator_agent_id.as_deref() == Some(cid) {
+                    return Ok(());
+                }
+                if sf
+                    .specs
+                    .get(&task.spec_path)
+                    .and_then(|m| m.owner_agent_id.as_deref())
+                    == Some(cid)
+                {
+                    return Ok(());
+                }
+                if allow_participant && task.participant_agent_ids.iter().any(|p| p == cid) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(
+        "forbidden: only the SpecFlow Coordinator, assigned document owner, project orchestrator, or global_orchestrator may perform this SpecFlow task mutation"
+            .to_string(),
+    )
+}
+
+const NOTIFY_USER_WINDOW_SECS: u64 = 60;
+const NOTIFY_USER_MAX_PER_SESSION: usize = 10;
+const NOTIFY_USER_MAX_PER_PROJECT: usize = 30;
+const NOTIFY_USER_MAX_BUCKETS: usize = 1024;
+const NOTIFY_WEBHOOK_MAX_CONCURRENCY: usize = 8;
+
+struct NotifyRateLimiterState {
+    per_session: std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    per_project: std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+}
+
+fn check_notify_user_rate_limit(session_key: &str, project_key: &str) -> Result<(), String> {
+    static LIMITER: std::sync::OnceLock<std::sync::Mutex<NotifyRateLimiterState>> =
+        std::sync::OnceLock::new();
+    let lock = LIMITER.get_or_init(|| {
+        std::sync::Mutex::new(NotifyRateLimiterState {
+            per_session: std::collections::HashMap::new(),
+            per_project: std::collections::HashMap::new(),
+        })
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let window = std::time::Duration::from_secs(NOTIFY_USER_WINDOW_SECS);
+
+    let prune_map = |map: &mut std::collections::HashMap<
+        String,
+        std::collections::VecDeque<std::time::Instant>,
+    >| {
+        if map.len() > NOTIFY_USER_MAX_BUCKETS {
+            map.retain(|_, dq| {
+                while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                    dq.pop_front();
+                }
+                !dq.is_empty()
+            });
+        }
+    };
+    prune_map(&mut guard.per_session);
+    prune_map(&mut guard.per_project);
+
+    {
+        let dq = guard
+            .per_session
+            .entry(session_key.to_string())
+            .or_default();
+        while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            dq.pop_front();
+        }
+        if dq.len() >= NOTIFY_USER_MAX_PER_SESSION {
+            return Err(format!(
+                "rate limit exceeded: session may send at most {NOTIFY_USER_MAX_PER_SESSION} notifications per {NOTIFY_USER_WINDOW_SECS}s"
+            ));
+        }
+    }
+    {
+        let dq = guard
+            .per_project
+            .entry(project_key.to_string())
+            .or_default();
+        while dq.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            dq.pop_front();
+        }
+        if dq.len() >= NOTIFY_USER_MAX_PER_PROJECT {
+            return Err(format!(
+                "rate limit exceeded: project may send at most {NOTIFY_USER_MAX_PER_PROJECT} notifications per {NOTIFY_USER_WINDOW_SECS}s"
+            ));
+        }
+    }
+
+    guard
+        .per_session
+        .entry(session_key.to_string())
+        .or_default()
+        .push_back(now);
+    guard
+        .per_project
+        .entry(project_key.to_string())
+        .or_default()
+        .push_back(now);
+    Ok(())
+}
+
+fn notify_webhook_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::net_security::build_remote_http_client(std::time::Duration::from_secs(5))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn notify_webhook_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(NOTIFY_WEBHOOK_MAX_CONCURRENCY)))
+}
+
 async fn execute_mcp_tool_direct(
     state: &AppState,
     ctx: &McpHttpQuery,
@@ -3109,10 +3325,14 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_read" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
             let task_id = args.get("task_id").and_then(|v| v.as_str());
             match crate::specflow_tasks::read_exploration_task(
                 state,
-                project_id.as_deref(),
+                scoped_pid.as_deref(),
                 task_id,
             ) {
                 Ok(view) => mcp_tool_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
@@ -3120,10 +3340,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_assign" => {
-            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let resolved_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                resolved_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskAssignRequest {
                 project_id: resolved_pid,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                task_id: task_id.map(String::from),
                 target: args.get("target").and_then(|v| v.as_str()).map(String::from),
                 spawn_name: args
                     .get("spawn_name")
@@ -3156,9 +3390,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_update" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                scoped_pid.as_deref(),
+                task_id,
+                true,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskUpdateRequest {
-                project_id,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                project_id: scoped_pid,
+                task_id: task_id.map(String::from),
                 summary: args
                     .get("summary")
                     .and_then(|v| v.as_str())
@@ -3178,10 +3427,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_claim_delta" => {
+            let scoped_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
             let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                scoped_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             match crate::specflow_tasks::claim_task_delta(
                 state,
-                project_id.as_deref(),
+                scoped_pid.as_deref(),
                 task_id,
                 Some(&sender_label),
             ) {
@@ -3197,10 +3460,24 @@ async fn execute_mcp_tool_direct(
             }
         }
         "specflow_task_complete" => {
-            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let resolved_pid = match resolve_specflow_task_pid(ctx, &project_id, is_global_role, &resolve_pid) {
+                Ok(p) => p,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            if let Err(e) = authorize_specflow_task_mutation(
+                state,
+                ctx,
+                is_global_role,
+                resolved_pid.as_deref(),
+                task_id,
+                false,
+            ) {
+                return mcp_tool_err(e);
+            }
             let req = crate::specflow_tasks::SpecFlowTaskCompleteRequest {
                 project_id: resolved_pid,
-                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                task_id: task_id.map(String::from),
                 outcome: args.get("outcome").and_then(|v| v.as_str()).map(String::from),
                 summary: args
                     .get("summary")
@@ -3231,8 +3508,22 @@ async fn execute_mcp_tool_direct(
         }
         "project_list" => match state.store.list_projects() {
             Ok(projects) => {
+                // Security (APP-R7-H2): scope project_list for non-global callers to their
+                // bound `ctx.project_id` (or empty list if unbound).
+                let bound_pid = ctx
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let summary: Vec<Value> = projects
                     .into_iter()
+                    .filter(|p| {
+                        if is_global_role {
+                            true
+                        } else {
+                            bound_pid.is_some_and(|bp| p.id == bp)
+                        }
+                    })
                     .map(|p| {
                         json!({
                             "id": p.id,
@@ -3255,6 +3546,20 @@ async fn execute_mcp_tool_direct(
             Err(e) => mcp_tool_err(format!("failed to list projects: {e}")),
         },
         "project_create" => {
+            // Security (APP-R7-H2): restrict project_create to global_orchestrator/admin roles
+            // or callers with an explicit approved operator grant.
+            if !is_global_role
+                && !has_approved_operator_grant(
+                    state,
+                    ctx.agent_id.as_deref(),
+                    "project_create",
+                    None,
+                )
+            {
+                return mcp_tool_err(
+                    "forbidden: project_create requires global_orchestrator/admin role or explicit operator approval (use request_access with resource_kind='project_create')",
+                );
+            }
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -3315,14 +3620,55 @@ async fn execute_mcp_tool_direct(
                 }
             };
 
-            let git = git_mode.map(|mode| metrodeck_protocol::ProjectGitSetup {
-                mode,
-                integration_id: args
-                    .get("integration_id")
-                    .and_then(|v| v.as_str())
+            let mut req_integration_id = args
+                .get("integration_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            // Security (APP-R7-H2): even with an approved project_create grant, non-global callers
+            // may only link/use Git integrations explicitly allowed on their bound project.
+            if !is_global_role
+                && matches!(
+                    git_mode,
+                    Some(
+                        metrodeck_protocol::ProjectGitMode::Clone
+                            | metrodeck_protocol::ProjectGitMode::CreateRemote
+                    )
+                )
+            {
+                let Some(bound_pid) = ctx
+                    .project_id
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(String::from),
+                else {
+                    return mcp_tool_err(
+                        "forbidden: non-global project_create with remote Git integration requires a project-bound Git integration",
+                    );
+                };
+                let (primary_int, allowed_ints) =
+                    project_allowed_git_integration_ids(state, bound_pid);
+                if let Some(ref req_int) = req_integration_id {
+                    if !allowed_ints.contains(req_int) {
+                        return mcp_tool_err(format!(
+                            "forbidden: Git integration '{req_int}' is not bound to project '{bound_pid}'"
+                        ));
+                    }
+                } else if let Some(prim) = primary_int.or_else(|| allowed_ints.iter().next().cloned())
+                {
+                    req_integration_id = Some(prim);
+                } else {
+                    return mcp_tool_err(format!(
+                        "forbidden: project '{bound_pid}' has no authorized Git integrations for remote project creation"
+                    ));
+                }
+            }
+
+            let git = git_mode.map(|mode| metrodeck_protocol::ProjectGitSetup {
+                mode,
+                integration_id: req_integration_id,
                 remote_url,
                 additional_remote_urls: Vec::new(),
                 repo_name,
@@ -3727,10 +4073,9 @@ async fn execute_mcp_tool_direct(
                 "warning" => "high",
                 _ => "normal",
             };
-            let channel = match level {
-                "attention" | "warning" | "error" => "approvals",
-                _ => "agents",
-            };
+            // Security (APP-R7-M4): agent notifications MUST route to `agent_notifications`
+            // and never spoof the privileged `approvals` channel.
+            let channel = "agent_notifications";
             let play_sound = args
                 .get("play_sound")
                 .and_then(|v| v.as_bool())
@@ -3747,6 +4092,19 @@ async fn execute_mcp_tool_direct(
                 .ok()
                 .or_else(|| live_sender.as_ref().and_then(|s| s.project_id.clone()))
                 .or_else(|| project_id.clone());
+
+            // Security (APP-R7-M4): per-session & per-project rate limiting on notify_user.
+            let rl_session = ctx
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("anon");
+            let rl_project = resolved_pid.as_deref().unwrap_or("global");
+            if let Err(msg) = check_notify_user_rate_limit(rl_session, rl_project) {
+                return mcp_tool_err(msg);
+            }
+
             let notif_id = format!("notif_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let notif = metrodeck_protocol::NotificationRecord {
                 id: notif_id,
@@ -3776,19 +4134,54 @@ async fn execute_mcp_tool_direct(
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                     {
-                        let t = saved.title.clone();
-                        let b = saved.body.clone();
-                        let p = saved.priority.clone();
-                        tokio::spawn(async move {
-                            let client = reqwest::Client::new();
-                            let _ = client
-                                .post(&webhook_url)
-                                .header("Title", t)
-                                .header("Priority", p)
-                                .body(b)
-                                .send()
-                                .await;
-                        });
+                        // Security (APP-R7-M4): validate webhook URL against SSRF, reuse shared
+                        // hardened client (Policy::none + SsrfBlockingResolver + 5s timeout),
+                        // and bound concurrent webhook deliveries via semaphore.
+                        match crate::extensions::validate_outbound_remote_http_url(&webhook_url, &[]) {
+                            Ok(_) => match notify_webhook_http_client() {
+                                Ok(client) => {
+                                    if let Ok(permit) =
+                                        notify_webhook_semaphore().clone().try_acquire_owned()
+                                    {
+                                        let t: String = saved
+                                            .title
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .collect();
+                                        let b = saved.body.clone();
+                                        let p: String = saved
+                                            .priority
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .collect();
+                                        let client = client.clone();
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let _ = client
+                                                .post(&webhook_url)
+                                                .header("Title", t)
+                                                .header("Priority", p)
+                                                .body(b)
+                                                .send()
+                                                .await;
+                                        });
+                                    } else {
+                                        tracing::warn!(
+                                            "dropping notify_user webhook delivery: max concurrent webhook limit reached"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "notify_user webhook client unavailable");
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "blocked notify_user push_webhook_url by SSRF guard"
+                                );
+                            }
+                        }
                     }
                     mcp_tool_ok(json!({
                         "ok": true,
@@ -3929,26 +4322,73 @@ async fn execute_mcp_tool_direct(
         }
         "git_signing_status" | "git_signing_enable" | "git_signing_rotate"
         | "git_signing_disable" => {
-            // Default to whichever account the project already pushes with, so signing identity
-            // and push identity cannot drift apart by accident.
-            let integration_id = match args
+            // Security (APP-R7-H1): non-global callers are strictly scoped to their bound
+            // project's Git integrations, and key mutation tools additionally require
+            // global_orchestrator/admin role or explicit operator approval.
+            let bound_pid = ctx
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let explicit_int = args
                 .get("integration_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                Some(id) => id.to_string(),
-                None => {
-                    let from_project = resolve_pid()
-                        .ok()
-                        .and_then(|id| state.store.get_project(&id).ok())
-                        .and_then(|p| p.metadata.get("git_integration_id").cloned());
-                    match from_project {
+                .map(String::from);
+
+            let integration_id = if !is_global_role {
+                let Some(pid) = bound_pid else {
+                    return mcp_tool_err(format!(
+                        "forbidden: {tool_name} requires a project-bound session or global_orchestrator/admin role"
+                    ));
+                };
+                let (primary_int, allowed_ints) = project_allowed_git_integration_ids(state, pid);
+                let chosen = match explicit_int {
+                    Some(id) => id,
+                    None => match primary_int {
                         Some(id) => id,
                         None => {
                             return mcp_tool_err(
                                 "integration_id is required (this project has no active Git account — see git_list_accounts)",
                             )
+                        }
+                    },
+                };
+                if !allowed_ints.contains(&chosen) {
+                    return mcp_tool_err(format!(
+                        "forbidden: Git integration '{chosen}' is not bound to project '{pid}'"
+                    ));
+                }
+                if tool_name != "git_signing_status"
+                    && !has_approved_operator_grant(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        "git_signing",
+                        Some(&chosen),
+                    )
+                {
+                    return mcp_tool_err(format!(
+                        "forbidden: {tool_name} requires global_orchestrator/admin role or explicit operator approval (use request_access with resource_kind='git_signing', target='{chosen}')"
+                    ));
+                }
+                chosen
+            } else {
+                match explicit_int {
+                    Some(id) => id,
+                    None => {
+                        let from_project = resolve_pid()
+                            .ok()
+                            .and_then(|id| state.store.get_project(&id).ok())
+                            .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                        match from_project {
+                            Some(id) => id,
+                            None => {
+                                return mcp_tool_err(
+                                    "integration_id is required (this project has no active Git account — see git_list_accounts)",
+                                )
+                            }
                         }
                     }
                 }
@@ -3972,11 +4412,29 @@ async fn execute_mcp_tool_direct(
             }
         }
         "git_list_accounts" => {
-            let pid = resolve_pid().ok();
-            let active_integration_id = pid
-                .as_deref()
-                .and_then(|id| state.store.get_project(id).ok())
-                .and_then(|p| p.metadata.get("git_integration_id").cloned());
+            // Security (APP-R7-H1): non-global callers may only view Git accounts explicitly
+            // bound to their own project (empty list if unbound or no Git account bound).
+            let pid = if is_global_role {
+                resolve_pid().ok()
+            } else {
+                ctx.project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            let (active_integration_id, allowed_filter) = if is_global_role {
+                let active = pid
+                    .as_deref()
+                    .and_then(|id| state.store.get_project(id).ok())
+                    .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                (active, None)
+            } else if let Some(ref bound_pid) = pid {
+                let (primary, allowed) = project_allowed_git_integration_ids(state, bound_pid);
+                (primary, Some(allowed))
+            } else {
+                (None, Some(std::collections::HashSet::new()))
+            };
             let all = state
                 .store
                 .list_provider_integrations()
@@ -3984,6 +4442,10 @@ async fn execute_mcp_tool_direct(
             let accounts: Vec<Value> = all
                 .into_iter()
                 .filter(|i| i.provider.is_git_provider())
+                .filter(|i| match allowed_filter {
+                    Some(ref allowed) => allowed.contains(&i.id),
+                    None => true,
+                })
                 .map(|i| {
                     let is_active = active_integration_id.as_deref() == Some(i.id.as_str());
                     json!({
@@ -7652,7 +8114,7 @@ mod tests {
         let stored = state.store.list_notifications(false).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].id, notif_id);
-        assert_eq!(stored[0].channel, "approvals");
+        assert_eq!(stored[0].channel, "agent_notifications");
         assert_eq!(stored[0].title, "PR checks passed");
         assert_eq!(stored[0].body, "Ready for your merge confirmation.");
         assert_eq!(stored[0].data["source"], "mcp_notify_user");
@@ -7709,7 +8171,7 @@ mod tests {
             project_id: None,
             agent_id: Some("agt-builder".into()),
             agent_name: Some("Builder".into()),
-            agent_role: Some("orchestrator".into()),
+            agent_role: Some("global_orchestrator".into()),
             token: None,
         };
 
@@ -8800,6 +9262,469 @@ mod tests {
             !cfg_path.parent().unwrap().exists(),
             "per-session MCP config directory must be deleted on shutdown_agent"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h1_git_accounts_and_signing_tools_enforce_project_scoping_and_authz() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-h1-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        for (id, name) in [("int_gh_a", "GH A"), ("int_gh_b", "GH B")] {
+            state
+                .store
+                .upsert_provider_integration(metrodeck_protocol::ProviderIntegration {
+                    id: id.into(),
+                    name: name.into(),
+                    provider: metrodeck_protocol::AiProviderKind::Github,
+                    auth_method: metrodeck_protocol::IntegrationAuthMethod::ApiKey,
+                    status: metrodeck_protocol::IntegrationStatus::Connected,
+                    is_default: id == "int_gh_a",
+                    account_label: Some(name.into()),
+                    credential_hint: None,
+                    cli_binary: None,
+                    default_model: None,
+                    isolate_from_host_user: true,
+                    supported_runtimes: Vec::new(),
+                    last_verified_at: Some(now),
+                    last_error: None,
+                    metadata: std::collections::BTreeMap::from([(
+                        "git_user_email".into(),
+                        format!("{id}@example.com"),
+                    )]),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-a".into(),
+                name: "Proj A".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::from([(
+                    "git_integration_id".into(),
+                    "int_gh_a".into(),
+                )]),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let worker_a = McpHttpQuery {
+            agent_id: Some("agt-worker-a".into()),
+            project_id: Some("proj-a".into()),
+            agent_name: Some("Worker A".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. git_list_accounts for Project A worker only returns int_gh_a (never int_gh_b)
+        let listed = execute_mcp_tool_direct(&state, &worker_a, "git_list_accounts", &json!({})).await;
+        assert_ne!(listed["isError"], true);
+        let parsed: Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let ids: Vec<&str> = parsed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["int_gh_a"]);
+
+        // 2. Unbound non-global caller gets empty account list
+        let unbound_worker = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        let unbound_listed =
+            execute_mcp_tool_direct(&state, &unbound_worker, "git_list_accounts", &json!({})).await;
+        let unbound_parsed: Value =
+            serde_json::from_str(unbound_listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(unbound_parsed["accounts"].as_array().unwrap().len(), 0);
+
+        // 3. Cross-project git_signing_status against int_gh_b must be rejected
+        let cross_status = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "git_signing_status",
+            &json!({ "integration_id": "int_gh_b" }),
+        )
+        .await;
+        assert_eq!(cross_status["isError"], true);
+
+        // 4. Own-project git_signing_status is allowed
+        let own_status = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "git_signing_status",
+            &json!({ "integration_id": "int_gh_a" }),
+        )
+        .await;
+        assert_ne!(own_status["isError"], true);
+
+        // 5. git_signing_{enable,rotate,disable} blocked for worker without operator approval
+        for tool in ["git_signing_enable", "git_signing_rotate", "git_signing_disable"] {
+            let res = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                tool,
+                &json!({ "integration_id": "int_gh_a" }),
+            )
+            .await;
+            assert_eq!(res["isError"], true, "{tool} must fail for unapproved worker");
+        }
+
+        // 6. Global orchestrator sees both accounts
+        let global_ctx = McpHttpQuery {
+            agent_id: Some("agt-global".into()),
+            project_id: None,
+            agent_name: Some("Global".into()),
+            agent_role: Some("global_orchestrator".into()),
+            token: None,
+        };
+        let global_listed =
+            execute_mcp_tool_direct(&state, &global_ctx, "git_list_accounts", &json!({})).await;
+        let global_parsed: Value =
+            serde_json::from_str(global_listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let global_ids: Vec<&str> = global_parsed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(global_ids.contains(&"int_gh_a"));
+        assert!(global_ids.contains(&"int_gh_b"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_h2_project_list_is_scoped_and_project_create_requires_global_or_approval() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-h2-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        for (id, name) in [("proj-1", "Project 1"), ("proj-2", "Project 2")] {
+            state
+                .store
+                .create_project(metrodeck_protocol::Project {
+                    id: id.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    category: "app".into(),
+                    status: metrodeck_protocol::ProjectStatus::Active,
+                    workspace_seed: None,
+                    default_host_id: None,
+                    default_infra_id: None,
+                    infra_bindings: Vec::new(),
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: std::collections::BTreeMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        let worker_1 = McpHttpQuery {
+            agent_id: Some("agt-w1".into()),
+            project_id: Some("proj-1".into()),
+            agent_name: Some("W1".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. Scoped worker sees ONLY proj-1 in project_list
+        let list_res = execute_mcp_tool_direct(&state, &worker_1, "project_list", &json!({})).await;
+        let parsed: Value = serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let pids: Vec<&str> = parsed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(pids, vec!["proj-1"]);
+
+        // 2. Unbound non-global caller gets empty project_list
+        let unbound = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        let unbound_res = execute_mcp_tool_direct(&state, &unbound, "project_list", &json!({})).await;
+        let unbound_parsed: Value =
+            serde_json::from_str(unbound_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(unbound_parsed["projects"].as_array().unwrap().is_empty());
+
+        // 3. Non-global caller without operator approval cannot call project_create
+        let create_err = execute_mcp_tool_direct(
+            &state,
+            &worker_1,
+            "project_create",
+            &json!({ "name": "Rogue Project" }),
+        )
+        .await;
+        assert_eq!(create_err["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_m3_specflow_task_tools_enforce_role_and_ownership_authz() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-m3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-sf".into(),
+                name: "SF Proj".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        write_note_with_meta(
+            &state,
+            &WriteNoteRequest {
+                project_id: Some("proj-sf".into()),
+                path: "Plan.md".into(),
+                content: "# Plan\n- [ ] Build feature\n".into(),
+                author_kind: Some("user".into()),
+                author_label: Some("You".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: None,
+            },
+        )
+        .unwrap();
+
+        let (task, _, _) = crate::specflow_tasks::launch_exploration_task(
+            &state,
+            &crate::specflow_tasks::LaunchExplorationTaskRequest {
+                project_id: Some("proj-sf".into()),
+                spec_path: "Plan.md".into(),
+                user_instruction: None,
+                max_heartbeats: Some(3),
+                auto_dispatch: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+        let random_worker = McpHttpQuery {
+            agent_id: Some("agt-random-worker".into()),
+            project_id: Some("proj-sf".into()),
+            agent_name: Some("Random Worker".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // Random worker cannot assign, update, claim_delta, or complete the task
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_assign",
+                &json!({ "task_id": task.id, "spawn_name": "evil", "prompt": "hi" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_update",
+                &json!({ "task_id": task.id, "summary": "hijack" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_claim_delta",
+                &json!({ "task_id": task.id }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_eq!(
+            execute_mcp_tool_direct(
+                &state,
+                &random_worker,
+                "specflow_task_complete",
+                &json!({ "task_id": task.id, "summary": "premature close" }),
+            )
+            .await["isError"],
+            true
+        );
+
+        // Unbound worker cannot even read tasks
+        let unbound = McpHttpQuery {
+            agent_id: Some("agt-unbound".into()),
+            project_id: None,
+            agent_name: Some("Unbound".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        assert_eq!(
+            execute_mcp_tool_direct(&state, &unbound, "specflow_task_read", &json!({})).await
+                ["isError"],
+            true
+        );
+
+        // SpecFlow Coordinator in the same project CAN update & complete the task
+        let coordinator = McpHttpQuery {
+            agent_id: Some("agt-sf-coord".into()),
+            project_id: Some("proj-sf".into()),
+            agent_name: Some("SpecFlow Coordinator".into()),
+            agent_role: Some(crate::specflow_tasks::SPECFLOW_COORDINATOR_ROLE.into()),
+            token: None,
+        };
+        assert_ne!(
+            execute_mcp_tool_direct(
+                &state,
+                &coordinator,
+                "specflow_task_update",
+                &json!({ "task_id": task.id, "summary": "progress" }),
+            )
+            .await["isError"],
+            true
+        );
+        assert_ne!(
+            execute_mcp_tool_direct(
+                &state,
+                &coordinator,
+                "specflow_task_complete",
+                &json!({ "task_id": task.id, "summary": "done", "notify_user": false }),
+            )
+            .await["isError"],
+            true
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn app_r7_m4_notify_user_rate_limits_and_never_routes_to_approvals() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-m4-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        // SSRF-blocked metadata URL must not cause any error/panic and must be blocked by SSRF guard
+        cfg.push_webhook_url = Some("http://169.254.169.254/latest/meta-data".into());
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let unique_agent = format!("agt-rl-{}", uuid::Uuid::new_v4().simple());
+        let unique_proj = format!("proj-rl-{}", uuid::Uuid::new_v4().simple());
+        let ctx = McpHttpQuery {
+            agent_id: Some(unique_agent),
+            project_id: Some(unique_proj),
+            agent_name: Some("Spammer".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        for i in 0..NOTIFY_USER_MAX_PER_SESSION {
+            let res = execute_mcp_tool_direct(
+                &state,
+                &ctx,
+                "notify_user",
+                &json!({
+                    "title": format!("Alert {i}"),
+                    "message": "Body",
+                    "level": "error"
+                }),
+            )
+            .await;
+            assert_ne!(res["isError"], true, "call {i} should succeed");
+        }
+
+        // Next call in same window must be rate-limited
+        let limited = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "notify_user",
+            &json!({
+                "title": "Over limit",
+                "message": "Body",
+                "level": "attention"
+            }),
+        )
+        .await;
+        assert_eq!(limited["isError"], true);
+        assert!(limited["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rate limit"));
+
+        // Every stored notification must route to `agent_notifications`, NEVER `approvals`
+        let stored = state.store.list_notifications(false).unwrap();
+        assert_eq!(stored.len(), NOTIFY_USER_MAX_PER_SESSION);
+        for n in stored {
+            assert_eq!(n.channel, "agent_notifications");
+            assert_ne!(n.channel, "approvals");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
