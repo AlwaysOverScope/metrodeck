@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use axum::Json;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -37,6 +38,248 @@ pub const WINDOWS_HOST_ID: &str = "windows-host";
 pub const WSL_HOST_PREFIX: &str = "wsl:";
 const PEER_TERMINAL_PREFIX: &str = "peer__";
 const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
+const PERSISTED_VM_TERMINALS_SETTING_KEY: &str = "persisted_vm_terminals";
+const VM_TERMINAL_TMUX_PREFIX: &str = "ae-term-";
+
+/// Persisted regular terminal metadata & launch recipe stored in SQLite so terminals survive
+/// daemon restarts, updates, and reboots (reattaching to live detached `tmux` sessions on Unix
+/// or cleanly respawning in the same project/cwd on Windows/reboot).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedVmTerminalRecord {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
+    pub created_at: chrono::DateTime<Utc>,
+}
+
+fn vm_terminal_tmux_session_name(term_id: &str) -> String {
+    let clean: String = term_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    format!("{VM_TERMINAL_TMUX_PREFIX}{clean}")
+}
+
+#[cfg(unix)]
+fn tmux_available_for_vm_terminals() -> bool {
+    if std::env::var("METRODECK_DISABLE_TMUX_VM_TERMINALS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    static HAS_TMUX: OnceLock<bool> = OnceLock::new();
+    *HAS_TMUX.get_or_init(|| {
+        std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(unix))]
+fn tmux_available_for_vm_terminals() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn tmux_session_exists_sync(session_name: &str) -> bool {
+    std::process::Command::new("tmux")
+        .args(["has-session", "-t", &format!("={session_name}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn tmux_session_exists_sync(_session_name: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn kill_tmux_session_sync(session_name: &str) {
+    let _ = std::process::Command::new("tmux")
+        .args(["kill-session", "-t", &format!("={session_name}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_tmux_session_sync(_session_name: &str) {}
+
+#[cfg(unix)]
+fn capture_tmux_scrollback_sync(session_name: &str) -> Vec<u8> {
+    let Ok(out) = std::process::Command::new("tmux")
+        .args(["capture-pane", "-p", "-e", "-S", "-2000", "-t", &format!("={session_name}")])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    // Trim trailing empty lines and normalize LF -> CRLF for xterm.js replay
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut normalized = trimmed.replace('\n', "\r\n");
+    normalized.push_str("\r\n");
+    normalized.into_bytes()
+}
+
+#[cfg(not(unix))]
+fn capture_tmux_scrollback_sync(_session_name: &str) -> Vec<u8> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn ensure_detached_tmux_terminal(
+    session_name: &str,
+    cols: u16,
+    rows: u16,
+    inner_cmd: &CommandBuilder,
+) -> Result<(CommandBuilder, bool), String> {
+    let already_alive = tmux_session_exists_sync(session_name);
+    if !already_alive {
+        let mut create = std::process::Command::new("tmux");
+        create.env_remove("TMUX");
+        create.args([
+            "new-session",
+            "-d",
+            "-s",
+            session_name,
+            "-x",
+            &cols.to_string(),
+            "-y",
+            &rows.to_string(),
+        ]);
+        if let Some(cwd) = inner_cmd.get_cwd() {
+            if Path::new(cwd).is_dir() {
+                create.arg("-c").arg(cwd);
+            }
+        }
+        for (k, v) in inner_cmd.iter_extra_env_as_str() {
+            if k.eq_ignore_ascii_case("TERM") || k.eq_ignore_ascii_case("TMUX") {
+                continue;
+            }
+            create.arg("-e").arg(format!("{k}={v}"));
+        }
+        let argv = inner_cmd.get_argv();
+        if !argv.is_empty() {
+            create.arg("--");
+            for a in argv {
+                create.arg(a);
+            }
+        }
+        let status = create
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| format!("failed to launch tmux terminal session '{session_name}': {e}"))?;
+        if !status.status.success() {
+            let err = String::from_utf8_lossy(&status.stderr).trim().to_string();
+            return Err(format!(
+                "tmux new-session '{session_name}' failed: {}",
+                if err.is_empty() { "unknown error" } else { &err }
+            ));
+        }
+        // Keep regular terminal UX clean and identical to a native shell (no tmux status bar).
+        let target = format!("={session_name}");
+        for opts in [
+            ["set-option", "-t", target.as_str(), "status", "off"],
+            ["set-option", "-t", target.as_str(), "history-limit", "20000"],
+            ["set-option", "-t", target.as_str(), "remain-on-exit", "off"],
+        ] {
+            let _ = std::process::Command::new("tmux")
+                .args(opts)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    let mut attach = CommandBuilder::new("tmux");
+    attach.args(["attach-session", "-t", &format!("={session_name}")]);
+    attach.env("TERM", "xterm-256color");
+    attach.env("COLORTERM", "truecolor");
+    attach.env_remove("TMUX");
+    Ok((attach, already_alive))
+}
+
+fn load_persisted_terminals(state: &AppState) -> Vec<PersistedVmTerminalRecord> {
+    state
+        .store
+        .get_system_setting::<Vec<PersistedVmTerminalRecord>>(PERSISTED_VM_TERMINALS_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn upsert_persisted_terminal(state: &AppState, rec: PersistedVmTerminalRecord) {
+    let mut list = load_persisted_terminals(state);
+    if let Some(existing) = list.iter_mut().find(|r| r.id == rec.id) {
+        *existing = rec;
+    } else {
+        list.push(rec);
+    }
+    let _ = state
+        .store
+        .set_system_setting(PERSISTED_VM_TERMINALS_SETTING_KEY, &list);
+}
+
+fn remove_persisted_terminal(state: &AppState, id: &str) -> Option<PersistedVmTerminalRecord> {
+    let mut list = load_persisted_terminals(state);
+    let pos = list.iter().position(|r| r.id == id)?;
+    let removed = list.remove(pos);
+    let _ = state
+        .store
+        .set_system_setting(PERSISTED_VM_TERMINALS_SETTING_KEY, &list);
+    Some(removed)
+}
+
+fn remove_persisted_terminals_for_project(
+    state: &AppState,
+    project_id: &str,
+) -> Vec<PersistedVmTerminalRecord> {
+    let mut list = load_persisted_terminals(state);
+    let mut removed = Vec::new();
+    list.retain(|r| {
+        if r.project_id.as_deref() == Some(project_id) {
+            removed.push(r.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if !removed.is_empty() {
+        let _ = state
+            .store
+            .set_system_setting(PERSISTED_VM_TERMINALS_SETTING_KEY, &list);
+    }
+    removed
+}
 
 pub(crate) fn encode_peer_terminal_id(infra_id: &str, remote_term_id: &str) -> String {
     format!("{PEER_TERMINAL_PREFIX}{infra_id}__{remote_term_id}")
@@ -96,6 +339,7 @@ struct LiveVmTerminal {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    tmux_session: Option<String>,
     scrollback: Mutex<VecDeque<u8>>,
     tx: broadcast::Sender<Vec<u8>>,
 }
@@ -163,6 +407,9 @@ impl LiveVmTerminal {
                 let _ = killer.kill();
             }
         }
+        if let Some(ref ts) = self.tmux_session {
+            kill_tmux_session_sync(ts);
+        }
     }
 }
 
@@ -170,13 +417,21 @@ impl LiveVmTerminal {
 #[derive(Clone, Default)]
 pub struct VmTerminalManager {
     sessions: Arc<Mutex<HashMap<String, Arc<LiveVmTerminal>>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl VmTerminalManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Signal graceful daemon shutdown so detaching `tmux attach-session` clients never mark
+    /// persisted terminals as exited or wipe them from SQLite.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     pub fn list(&self, project_id: Option<&str>) -> Vec<VmTerminalSession> {
@@ -207,6 +462,18 @@ impl VmTerminalManager {
         }
     }
 
+    /// Close & kill a terminal session AND delete its persisted SQLite record + detached tmux session.
+    pub fn close_with_store(&self, state: &AppState, id: &str) -> bool {
+        let removed_live = self.close(id);
+        let removed_persisted = remove_persisted_terminal(state, id);
+        if let Some(ref rec) = removed_persisted {
+            if let Some(ref ts) = rec.tmux_session {
+                kill_tmux_session_sync(ts);
+            }
+        }
+        removed_live || removed_persisted.is_some()
+    }
+
     /// Close & kill every live VM/SSH terminal session belonging to `project_id`.
     /// Returns the IDs of all closed terminal sessions.
     pub fn close_for_project(&self, project_id: &str) -> Vec<String> {
@@ -234,6 +501,91 @@ impl VmTerminalManager {
             closed_ids.push(id);
         }
         closed_ids
+    }
+
+    /// Close & kill every terminal for `project_id` AND clear their persisted SQLite records.
+    pub fn close_for_project_with_store(&self, state: &AppState, project_id: &str) -> Vec<String> {
+        let mut closed = self.close_for_project(project_id);
+        for rec in remove_persisted_terminals_for_project(state, project_id) {
+            if let Some(ref ts) = rec.tmux_session {
+                kill_tmux_session_sync(ts);
+            }
+            if !closed.iter().any(|id| id == &rec.id) {
+                closed.push(rec.id);
+            }
+        }
+        closed
+    }
+
+    /// Restore all persisted regular terminal sessions after daemon startup/restart.
+    /// Reattaches directly to surviving detached `tmux` sessions on Unix (preserving running
+    /// commands, scrollback, and cwd) or cleanly respawns with the exact same `id`, `label`,
+    /// `project_id`, and `cwd` on Windows / after full host reboot.
+    pub async fn restore_persisted_terminals(&self, state: &AppState) -> usize {
+        let saved = load_persisted_terminals(state);
+        if saved.is_empty() {
+            return 0;
+        }
+        let mut restored = 0usize;
+        for rec in saved {
+            if self.get(&rec.id).is_some() {
+                continue;
+            }
+            // Skip terminals whose parent project no longer exists.
+            if let Some(ref pid) = rec.project_id {
+                if state.store.get_project(pid).is_err() {
+                    let _ = remove_persisted_terminal(state, &rec.id);
+                    if let Some(ref ts) = rec.tmux_session {
+                        kill_tmux_session_sync(ts);
+                    }
+                    continue;
+                }
+            }
+            let req = CreateVmTerminalRequest {
+                project_id: rec.project_id.clone(),
+                host_id: Some(rec.host_id.clone()),
+                sandbox_id: rec.sandbox_id.clone(),
+                label: Some(rec.label.clone()),
+                cwd: rec.cwd.clone(),
+                ssh_target: rec.ssh_target.clone(),
+                save_ssh_target: false,
+                cols: Some(rec.cols),
+                rows: Some(rec.rows),
+            };
+            match self
+                .create_inner(
+                    state,
+                    req,
+                    Some(rec.id.clone()),
+                    Some(rec.created_at),
+                    rec.tmux_session.clone(),
+                )
+                .await
+            {
+                Ok(_) => restored += 1,
+                Err(e) => {
+                    tracing::warn!(
+                        terminal_id = %rec.id,
+                        host_id = %rec.host_id,
+                        error = %e,
+                        "failed to restore persisted terminal session on startup"
+                    );
+                }
+            }
+        }
+        if restored > 0 {
+            tracing::info!(
+                restored,
+                "restored persistent regular terminal session(s) across daemon restart"
+            );
+            let _ = state.store.append_event(
+                "terminal.peer_synced",
+                None,
+                None,
+                json!({ "restored": restored }),
+            );
+        }
+        restored
     }
 
     /// Discover all VMs, hosts, containers, and local workspaces associated with a project
@@ -544,6 +896,17 @@ impl VmTerminalManager {
         state: &AppState,
         req: CreateVmTerminalRequest,
     ) -> Result<VmTerminalSession, String> {
+        self.create_inner(state, req, None, None, None).await
+    }
+
+    async fn create_inner(
+        &self,
+        state: &AppState,
+        req: CreateVmTerminalRequest,
+        override_id: Option<String>,
+        override_created_at: Option<chrono::DateTime<Utc>>,
+        override_tmux_session: Option<String>,
+    ) -> Result<VmTerminalSession, String> {
         let project = match req.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(pid) => Some(
                 state
@@ -815,6 +1178,54 @@ impl VmTerminalManager {
 
         let cols = req.cols.unwrap_or(120).clamp(30, 400);
         let rows = req.rows.unwrap_or(36).clamp(10, 200);
+        let id = override_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("term_{}", &crate::short_id::random_hex(12)));
+
+        // Back Unix terminals with a detached tmux session (`ae-term-<id>`) whenever tmux is
+        // available so shells, running commands, and scrollback survive daemon restarts seamlessly.
+        let can_use_tmux = tmux_available_for_vm_terminals()
+            && !matches!(
+                transport,
+                VmTerminalTransport::WindowsHost | VmTerminalTransport::WslDistro
+            );
+        #[allow(unused_mut)]
+        let mut tmux_session_name: Option<String> = None;
+        #[allow(unused_mut)]
+        let mut initial_scrollback: Vec<u8> = Vec::new();
+        let spawn_cmd = if can_use_tmux {
+            #[cfg(unix)]
+            {
+                let ts_name = override_tmux_session
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| vm_terminal_tmux_session_name(&id));
+                match ensure_detached_tmux_terminal(&ts_name, cols, rows, &cmd) {
+                    Ok((attach_cmd, reattached)) => {
+                        if reattached {
+                            initial_scrollback = capture_tmux_scrollback_sync(&ts_name);
+                        }
+                        tmux_session_name = Some(ts_name);
+                        attach_cmd
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            terminal_id = %id,
+                            error = %e,
+                            "tmux terminal wrapping failed; falling back to direct PTY"
+                        );
+                        cmd
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = override_tmux_session;
+                cmd
+            }
+        } else {
+            let _ = override_tmux_session;
+            cmd
+        };
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -828,7 +1239,7 @@ impl VmTerminalManager {
 
         let mut child = pair
             .slave
-            .spawn_command(cmd)
+            .spawn_command(spawn_cmd)
             .map_err(|e| format!("failed to launch terminal process: {e}"))?;
         drop(pair.slave);
 
@@ -842,7 +1253,6 @@ impl VmTerminalManager {
             .map_err(|e| format!("take PTY writer failed: {e}"))?;
         let killer = child.clone_killer();
 
-        let id = format!("term_{}", &crate::short_id::random_hex(12));
         let raw_label = req
             .label
             .as_deref()
@@ -868,6 +1278,7 @@ impl VmTerminalManager {
             guard
                 .values()
                 .map(|s| s.snapshot_meta())
+                .filter(|m| m.id != id)
                 .filter(|m| match project_id_opt.as_deref() {
                     Some(pid) => m.project_id.as_deref() == Some(pid),
                     None => m.project_id.is_none(),
@@ -876,29 +1287,38 @@ impl VmTerminalManager {
                 .collect()
         };
         let label = crate::engine::deduplicate_session_name(&raw_label, &existing_labels);
+        let created_at = override_created_at.unwrap_or_else(Utc::now);
+        let final_host_id = host_spec
+            .as_ref()
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| requested_host_id.clone());
 
         let session_meta = VmTerminalSession {
             id: id.clone(),
-            label,
-            project_id: project_id_opt,
-            host_id: host_spec
-                .as_ref()
-                .map(|h| h.id.clone())
-                .unwrap_or_else(|| requested_host_id.clone()),
+            label: label.clone(),
+            project_id: project_id_opt.clone(),
+            host_id: final_host_id.clone(),
             host_name,
             provider,
             transport,
             target_summary,
             sandbox_id: req
                 .sandbox_id
+                .clone()
                 .filter(|s| !s.trim().is_empty()),
-            cwd: resolved_cwd,
+            cwd: resolved_cwd.clone(),
             status: VmTerminalStatus::Running,
             exit_code: None,
             cols,
             rows,
-            created_at: Utc::now(),
+            created_at,
         };
+
+        let mut scrollback_buf = VecDeque::with_capacity(initial_scrollback.len().max(16384));
+        if !initial_scrollback.is_empty() {
+            let start = initial_scrollback.len().saturating_sub(MAX_SCROLLBACK_BYTES);
+            scrollback_buf.extend(&initial_scrollback[start..]);
+        }
 
         let (tx, _rx) = broadcast::channel::<Vec<u8>>(256);
         let live = Arc::new(LiveVmTerminal {
@@ -906,11 +1326,30 @@ impl VmTerminalManager {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(Some(killer)),
-            scrollback: Mutex::new(VecDeque::with_capacity(16384)),
+            tmux_session: tmux_session_name.clone(),
+            scrollback: Mutex::new(scrollback_buf),
             tx,
         });
 
         self.sessions.lock().unwrap().insert(id.clone(), live.clone());
+
+        // Persist active terminal recipe to SQLite so daemon restarts restore it automatically.
+        upsert_persisted_terminal(
+            state,
+            PersistedVmTerminalRecord {
+                id: id.clone(),
+                label,
+                project_id: project_id_opt,
+                host_id: final_host_id,
+                sandbox_id: session_meta.sandbox_id.clone(),
+                cwd: resolved_cwd,
+                ssh_target: explicit_ssh,
+                cols,
+                rows,
+                tmux_session: tmux_session_name.clone(),
+                created_at,
+            },
+        );
 
         // Background PTY reader thread: buffers scrollback and fans out to WebSocket viewers.
         let live_reader = live.clone();
@@ -927,12 +1366,25 @@ impl VmTerminalManager {
 
         // Background process waiter thread: marks terminal exited cleanly when shell/ssh exits.
         let live_wait = live.clone();
-        let store_wait = state.store.clone();
+        let state_wait = state.clone();
+        let shutting_down_wait = self.shutting_down.clone();
+        let id_wait = id.clone();
+        let tmux_wait = tmux_session_name;
         std::thread::spawn(move || {
             let code = match child.wait() {
                 Ok(status) => Some(status.exit_code() as i32),
                 Err(_) => None,
             };
+            // During graceful daemon shutdown (or if the detached tmux session is still alive),
+            // do NOT mark the persisted terminal exited or remove it from SQLite!
+            if shutting_down_wait.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(ref ts) = tmux_wait {
+                if tmux_session_exists_sync(ts) {
+                    return;
+                }
+            }
             let exited_meta = {
                 let mut m = live_wait.meta.lock().unwrap();
                 m.status = VmTerminalStatus::Exited;
@@ -945,12 +1397,15 @@ impl VmTerminalManager {
             if let Some(key_path) = ephemeral_key_path {
                 let _ = std::fs::remove_file(key_path);
             }
+            // User's shell exited naturally -> remove from active persisted list so future
+            // daemon restarts don't resurrect shells the user explicitly exited.
+            let _ = remove_persisted_terminal(&state_wait, &id_wait);
             let notice = match code {
                 Some(c) => format!("\r\n\x1b[2m[session exited (code {c})]\x1b[0m\r\n"),
                 None => "\r\n\x1b[2m[session closed]\x1b[0m\r\n".to_string(),
             };
             live_wait.push_output(notice.as_bytes());
-            let _ = store_wait.append_event(
+            let _ = state_wait.store.append_event(
                 "terminal.updated",
                 Some(exited_meta.id.clone()),
                 exited_meta.project_id.clone(),
@@ -1910,7 +2365,7 @@ pub async fn api_close_terminal(
         .vm_terminals
         .get(&id)
         .and_then(|t| t.snapshot_meta().project_id);
-    let closed = state.vm_terminals.close(&id);
+    let closed = state.vm_terminals.close_with_store(&state, &id);
     if closed {
         let _ = state.store.append_event(
             "terminal.closed",
@@ -2603,5 +3058,73 @@ mod tests {
         // All peers healthy -> normal fresh cache timestamp.
         assert_eq!(peer_terminals_cache_timestamp(now, false, false), Some(now));
         assert_eq!(peer_terminals_cache_timestamp(now, false, true), Some(now));
+    }
+
+    #[tokio::test]
+    async fn persistent_terminals_survive_simulated_daemon_restart_and_clean_up_on_close() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-term-persist-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state1 = AppState::new(cfg.clone(), store.clone());
+
+        // Create a local terminal session
+        let created = state1
+            .vm_terminals
+            .create(
+                &state1,
+                CreateVmTerminalRequest {
+                    project_id: None,
+                    host_id: Some(LOCAL_WORKSPACE_HOST_ID.into()),
+                    sandbox_id: None,
+                    label: Some("homelab-shell".into()),
+                    cwd: Some(tmp.to_string_lossy().to_string()),
+                    ssh_target: None,
+                    save_ssh_target: false,
+                    cols: Some(100),
+                    rows: Some(30),
+                },
+            )
+            .await
+            .expect("create local terminal");
+        assert_eq!(created.label, "homelab-shell");
+        assert_eq!(load_persisted_terminals(&state1).len(), 1);
+
+        // Simulate graceful daemon restart: begin_shutdown keeps detached tmux + SQLite intact
+        state1.vm_terminals.begin_shutdown();
+
+        // Fresh AppState with brand-new empty VmTerminalManager sharing the same SQLite store
+        let state2 = AppState::new(cfg, store);
+        assert!(state2.vm_terminals.list(None).is_empty());
+
+        let restored = state2
+            .vm_terminals
+            .restore_persisted_terminals(&state2)
+            .await;
+        assert_eq!(restored, 1, "persisted terminal must restore on startup");
+
+        let list2 = state2.vm_terminals.list(None);
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].id, created.id);
+        assert_eq!(list2[0].label, "homelab-shell");
+        assert_eq!(list2[0].status, VmTerminalStatus::Running);
+
+        // Explicit close kills tmux session AND removes persisted record from SQLite
+        assert!(state2.vm_terminals.close_with_store(&state2, &created.id));
+        assert!(state2.vm_terminals.list(None).is_empty());
+        assert!(load_persisted_terminals(&state2).is_empty());
+        assert!(!tmux_session_exists_sync(&vm_terminal_tmux_session_name(
+            &created.id
+        )));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
