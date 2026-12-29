@@ -224,11 +224,14 @@ pub fn run() {
             #[cfg(mobile)]
             {
                 use tauri::Manager;
-                let data_dir = _app
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir().join("metrodeck-mobile-core"));
-                embedded_core::spawn_startup_embedded_core(data_dir);
+                match _app.path().app_data_dir() {
+                    Ok(data_dir) => embedded_core::spawn_startup_embedded_core(data_dir),
+                    Err(err) => {
+                        eprintln!(
+                            "metrodeck: refusing to start embedded core without private app_data_dir: {err}"
+                        );
+                    }
+                }
             }
             #[cfg(not(mobile))]
             daemon_supervisor::spawn_startup_auto_ensure();

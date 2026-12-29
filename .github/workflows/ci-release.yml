@@ -1166,17 +1166,23 @@ jobs:
             sleep "${DELAY}"
           done
 
-      - name: Align, sign & verify Android APK
+      - name: Align, sign & verify Android APK (signed release)
+        if: >-
+          github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))
         shell: bash
         env:
-          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
-          EVENT_NAME: ${{ github.event_name }}
           MD_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           MD_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           MD_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           MD_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "${MD_ANDROID_KEYSTORE_B64:-}" || -z "${MD_ANDROID_KEYSTORE_PASS:-}" || -z "${MD_ANDROID_KEY_ALIAS:-}" ]]; then
+            echo "::error::Release Android build requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets; refusing to publish APK signed with ephemeral keystore."
+            exit 1
+          fi
           VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
           UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
           if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
@@ -1194,47 +1200,77 @@ jobs:
 
           "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
 
-          if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
-            echo "Signing APK with configured release keystore"
-            install -m 600 /dev/null "${KS_PATH}"
-            printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
-            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
-            "${BUILD_TOOLS}/apksigner" sign \
-              --v4-signing-enabled false \
-              --ks "${KS_PATH}" \
-              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
-              --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
-              --key-pass env:MD_ANDROID_KEY_PASS \
-              --out "${SIGNED}" \
-              "${ALIGNED}"
-          elif [[ "${IS_RELEASE}" == "true" && "${EVENT_NAME}" != "pull_request" ]]; then
-            echo "::error::Release Android build requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets; refusing to publish APK signed with ephemeral keystore."
-            exit 1
-          else
-            echo "::warning::Non-release build without ANDROID_KEYSTORE_BASE64; signing verification APK with ephemeral keystore"
-            export MD_ANDROID_KEYSTORE_PASS="$(openssl rand -hex 24)"
-            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEYSTORE_PASS}"
-            keytool -genkeypair \
-              -keystore "${KS_PATH}" \
-              -storepass:env MD_ANDROID_KEYSTORE_PASS \
-              -alias metrodeck \
-              -keypass:env MD_ANDROID_KEY_PASS \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=MetroDeck Alpha, OU=Release, O=AlwaysOverScope, C=US" >/dev/null 2>&1
-            "${BUILD_TOOLS}/apksigner" sign \
-              --v4-signing-enabled false \
-              --ks "${KS_PATH}" \
-              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
-              --ks-key-alias metrodeck \
-              --key-pass env:MD_ANDROID_KEY_PASS \
-              --out "${SIGNED}" \
-              "${ALIGNED}"
-          fi
+          echo "Signing release APK with configured production release keystore"
+          install -m 600 /dev/null "${KS_PATH}"
+          printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+          export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --v4-signing-enabled false \
+            --ks "${KS_PATH}" \
+            --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
+            --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
+            --key-pass env:MD_ANDROID_KEY_PASS \
+            --out "${SIGNED}" \
+            "${ALIGNED}"
           rm -f "${SIGNED}.idsig"
-
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+
+      - name: Align, sign & verify Android APK (ephemeral verification)
+        if: >-
+          ${{ !(github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
+          if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
+            echo "::error::Could not locate built release-unsigned APK"
+            find ui/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          mkdir -p dist-android
+          ALIGNED="/tmp/metrodeck-aligned.apk"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          KS_PATH="/tmp/metrodeck-ephemeral.jks"
+          trap 'rm -f "${ALIGNED}" "${KS_PATH}"' EXIT
+
+          "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
+
+          echo "Non-release / PR build; signing verification APK with ephemeral keystore (no production secrets mapped)"
+          export MD_EPHEMERAL_KS_PASS="$(openssl rand -hex 24)"
+          keytool -genkeypair \
+            -keystore "${KS_PATH}" \
+            -storepass:env MD_EPHEMERAL_KS_PASS \
+            -alias metrodeck \
+            -keypass:env MD_EPHEMERAL_KS_PASS \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=MetroDeck Alpha, OU=Verification, O=AlwaysOverScope, C=US" >/dev/null 2>&1
+          "${BUILD_TOOLS}/apksigner" sign \
+            --v4-signing-enabled false \
+            --ks "${KS_PATH}" \
+            --ks-pass env:MD_EPHEMERAL_KS_PASS \
+            --ks-key-alias metrodeck \
+            --key-pass env:MD_EPHEMERAL_KS_PASS \
+            --out "${SIGNED}" \
+            "${ALIGNED}"
+          rm -f "${SIGNED}.idsig"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+
+      - name: Verify Android APK manifest, icon & native symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          test -f "${SIGNED}"
+
           # Verify native Android bridge, @JavascriptInterface annotation, Chrome Custom Tabs,
           # metrodeck:// deep-link intent filter, singleTask, and LiveStatusService survived R8.
           MANIFEST_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file AndroidManifest.xml)"
