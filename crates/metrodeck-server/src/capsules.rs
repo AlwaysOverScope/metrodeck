@@ -130,18 +130,34 @@ pub fn is_forbidden_capsule_path(rel_path: &str) -> bool {
             | "conversation_summaries.db-wal"
             | "conversation_summaries.db-shm"
             | ".env"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "kubeconfig"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
             | "id_rsa"
+            | "id_dsa"
             | "id_ed25519"
             | "id_ecdsa"
+            | ".mcp_signing_key"
+            | ".git_broker_key"
     ) {
         return true;
     }
 
     if file_name.starts_with(".env.")
+        || file_name.starts_with("api_key")
+        || file_name.starts_with("mcp-token")
+        || (file_name.starts_with("service-account") && file_name.ends_with(".json"))
         || file_name.ends_with(".lock")
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
         || file_name.ends_with(".token")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".kdbx")
         || file_name.contains("oauth")
         || file_name.contains("credential")
         || file_name.contains("private_key")
@@ -154,11 +170,425 @@ pub fn is_forbidden_capsule_path(rel_path: &str) -> bool {
         || lower.contains("/presence/")
         || lower.starts_with("vault/")
         || lower.contains("/vault/")
+        || lower.starts_with("mcp-sessions/")
+        || lower.contains("/mcp-sessions/")
     {
         return true;
     }
 
     false
+}
+
+/// Returns `true` for privileged control-plane roles that must never be granted from untrusted
+/// capsule manifests or MCP subagent pool registration.
+pub fn is_privileged_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "admin"
+            | "global_orchestrator"
+            | "global-orchestrator"
+            | "orchestrator"
+            | "coordinator"
+            | "root"
+            | "superuser"
+    )
+}
+
+/// Strictly validate a runtime `conversation_id` (`^[A-Za-z0-9_-]{1,128}$`).
+/// Rejects empty strings, `/`, `\`, `.`, `..`, NUL, whitespace, and control characters so
+/// `conversation_id` can never escape runtime directories during capture or restore.
+pub fn validate_conversation_id(cid: &str) -> Result<(), String> {
+    if cid.is_empty()
+        || cid.len() > 128
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid conversation_id: {cid:?}"));
+    }
+    Ok(())
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Redact secret patterns (`AE_MCP_TOKEN`, signed `v1.<b64>.<b64>` MCP tokens, PEM private keys,
+/// API keys, PATs, Bearer tokens, and OAuth JSON token fields) in captured text payloads,
+/// replacing matched values with `[REDACTED_SECRET]`. Idempotent on already-redacted text.
+pub fn redact_secrets_in_text(input: &str) -> String {
+    const REDACTED: &str = "[REDACTED_SECRET]";
+    const PREFIXES: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "sk-test-",
+        "sk-svcacct-",
+        "AIzaSy",
+        "aei_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "npm_",
+    ];
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let rest = &input[i..];
+
+        // 1. PEM private key blocks (multiline or single-line header)
+        if rest.starts_with("-----BEGIN ") {
+            if let Some(hdr_end_rel) = rest.find("-----") {
+                let after_begin = &rest[11..];
+                if let Some(hdr_close_rel) = after_begin.find("-----") {
+                    let header = &after_begin[..hdr_close_rel];
+                    if header.contains("PRIVATE KEY") {
+                        let _ = hdr_end_rel;
+                        if let Some(end_idx) = rest.find("-----END ") {
+                            let tail = &rest[end_idx + 9..];
+                            if let Some(end_close) = tail.find("-----") {
+                                out.push_str(REDACTED);
+                                i += end_idx + 9 + end_close + 5;
+                                continue;
+                            }
+                        }
+                        let line_end = rest.find('\n').unwrap_or(rest.len());
+                        out.push_str(REDACTED);
+                        i += line_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if rest.starts_with("BEGIN PRIVATE KEY")
+            || rest.starts_with("BEGIN RSA PRIVATE KEY")
+            || rest.starts_with("BEGIN OPENSSH PRIVATE KEY")
+            || rest.starts_with("BEGIN EC PRIVATE KEY")
+            || rest.starts_with("BEGIN DSA PRIVATE KEY")
+        {
+            let line_end = rest.find('\n').unwrap_or(rest.len());
+            out.push_str(REDACTED);
+            i += line_end;
+            continue;
+        }
+
+        // 2. JSON OAuth token fields (`"access_token"`, `"refresh_token"`, `"id_token"`)
+        let mut matched_json_oauth = false;
+        for key in ["\"access_token\"", "\"refresh_token\"", "\"id_token\""] {
+            if rest.starts_with(key) {
+                let mut j = i + key.len();
+                while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b':' {
+                    j += 1;
+                    while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        j += 1;
+                        while j < len {
+                            if bytes[j] == b'\\' && j + 1 < len {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == b'"' {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        out.push_str("\"redacted_oauth_token\":\"");
+                        out.push_str(REDACTED);
+                        out.push('"');
+                        i = j;
+                        matched_json_oauth = true;
+                        break;
+                    }
+                }
+                // Bare key mention even without `: "..."` — replace key name so scan_for_secrets passes
+                out.push_str("\"redacted_oauth_token\"");
+                i += key.len();
+                matched_json_oauth = true;
+                break;
+            }
+        }
+        if matched_json_oauth {
+            continue;
+        }
+
+        // 3. `AE_MCP_TOKEN` env assignments or JSON values
+        if rest.starts_with("\"AE_MCP_TOKEN\"") {
+            let mut j = i + "\"AE_MCP_TOKEN\"".len();
+            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b':' {
+                j += 1;
+                while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let val_start = j + 1;
+                    let mut val_end = val_start;
+                    while val_end < len {
+                        if bytes[val_end] == b'\\' && val_end + 1 < len {
+                            val_end += 2;
+                            continue;
+                        }
+                        if bytes[val_end] == b'"' {
+                            break;
+                        }
+                        val_end += 1;
+                    }
+                    if val_end < len {
+                        out.push_str("\"AE_MCP_TOKEN\":\"");
+                        out.push_str(REDACTED);
+                        out.push('"');
+                        i = val_end + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if rest.starts_with("AE_MCP_TOKEN=") {
+            let val_start = i + "AE_MCP_TOKEN=".len();
+            if input[val_start..].starts_with(REDACTED) {
+                out.push_str("AE_MCP_TOKEN=");
+                out.push_str(REDACTED);
+                i = val_start + REDACTED.len();
+                continue;
+            }
+            let mut j = val_start;
+            if j < len && matches!(bytes[j], b'"' | b'\'') {
+                let q = bytes[j];
+                j += 1;
+                while j < len && bytes[j] != q && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == q {
+                    j += 1;
+                }
+            } else {
+                while j < len
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b'"' | b'\'' | b',' | b'}' | b']' | b';' | b'&')
+                {
+                    j += 1;
+                }
+            }
+            out.push_str("AE_MCP_TOKEN=");
+            out.push_str(REDACTED);
+            i = j;
+            continue;
+        }
+
+        // 4. Signed MetroDeck MCP tokens `v1.<>=16 b64url>.<>=20 b64url>`
+        if rest.starts_with("v1.")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 3;
+            while j < len && is_b64url_byte(bytes[j]) {
+                j += 1;
+            }
+            let seg1_len = j - (i + 3);
+            if seg1_len >= 16 && j < len && bytes[j] == b'.' {
+                let seg2_start = j + 1;
+                let mut k = seg2_start;
+                while k < len && is_b64url_byte(bytes[k]) {
+                    k += 1;
+                }
+                if k - seg2_start >= 20 {
+                    out.push_str(REDACTED);
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // 5. HTTP `Bearer <token>` (case-insensitive `Bearer `)
+        if rest.len() >= 7
+            && rest.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut tok_start = i + 7;
+            while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            if !input[tok_start..].starts_with(REDACTED) {
+                let mut tok_end = tok_start;
+                while tok_end < len && is_token_byte(bytes[tok_end]) {
+                    tok_end += 1;
+                }
+                if tok_end - tok_start >= 12 {
+                    out.push_str(&input[i..tok_start]);
+                    out.push_str(REDACTED);
+                    i = tok_end;
+                    continue;
+                }
+            }
+        }
+
+        // 6. AWS Access Key ID `AKIA[0-9A-Z]{16}`
+        if rest.starts_with("AKIA")
+            && rest.len() >= 20
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            out.push_str(REDACTED);
+            i += 20;
+            continue;
+        }
+
+        // 7. Known provider/platform token prefixes
+        let mut matched_prefix = false;
+        for prefix in PREFIXES {
+            if rest.starts_with(prefix)
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                let mut j = i + prefix.len();
+                while j < len && is_token_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j > i + prefix.len() {
+                    out.push_str(REDACTED);
+                    i = j;
+                    matched_prefix = true;
+                    break;
+                }
+            }
+        }
+        if matched_prefix {
+            continue;
+        }
+
+        // Advance one UTF-8 char safely
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_captured_file_bytes(kind: AgentCapsuleFileKind, bytes: Vec<u8>) -> Vec<u8> {
+    if kind == AgentCapsuleFileKind::ConversationDb {
+        return bytes;
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let redacted = redact_secrets_in_text(text);
+            if redacted.len() == text.len() && redacted == text {
+                bytes
+            } else {
+                redacted.into_bytes()
+            }
+        }
+        Err(_) => bytes,
+    }
+}
+
+fn scan_capsule_text_for_secrets(content: &str) -> Result<(), String> {
+    scan_for_secrets(content)?;
+    if redact_secrets_in_text(content) != content {
+        return Err(
+            "secret-leak guard blocked capsule export: detected unredacted secret/token in payload"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Ensure `dst` is strictly contained within `root`, create intermediate directories safely,
+/// and reject any symlink on intermediate path components or `dst` itself.
+fn ensure_contained_dest_no_symlinks(root: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("mkdir capsule runtime root {}: {e}", root.display()))?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("canonicalize capsule runtime root {}: {e}", root.display()))?;
+
+    let rel = dst.strip_prefix(root).map_err(|_| {
+        format!(
+            "refusing to write capsule file outside runtime root: {}",
+            dst.display()
+        )
+    })?;
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return Err("refusing to overwrite runtime root directory".into());
+    }
+
+    let mut cur = root.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+            }
+            _ => {
+                return Err(format!(
+                    "refusing unsafe path component in capsule destination: {}",
+                    dst.display()
+                ));
+            }
+        }
+        let is_last = idx + 1 == components.len();
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to traverse or overwrite symlink during capsule restore: {}",
+                    cur.display()
+                ));
+            }
+            if !is_last && !meta.is_dir() {
+                return Err(format!(
+                    "expected directory along capsule restore path: {}",
+                    cur.display()
+                ));
+            }
+        } else if !is_last {
+            std::fs::create_dir(&cur)
+                .map_err(|e| format!("mkdir capsule restore dir {}: {e}", cur.display()))?;
+        }
+    }
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("capsule destination has no parent: {}", dst.display()))?;
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("canonicalize capsule destination parent {}: {e}", parent.display()))?;
+    if canon_parent != canon_root && !canon_parent.starts_with(&canon_root) {
+        return Err(format!(
+            "capsule destination escaped runtime root: {} (root {})",
+            canon_parent.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn safe_write_contained_file(root: &Path, dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_contained_dest_no_symlinks(root, dst)?;
+    std::fs::write(dst, bytes)
+        .map_err(|e| format!("write capsule file {}: {e}", dst.display()))
 }
 
 fn sanitize_id_segment(raw: &str) -> String {
@@ -281,11 +711,16 @@ pub fn unpack_and_verify_capsule_payload(
         ));
     }
 
-    let expected_by_path: HashMap<&str, &AgentCapsuleFileEntry> = manifest
-        .files
-        .iter()
-        .map(|f| (f.logical_path.as_str(), f))
-        .collect();
+    let mut expected_by_path: HashMap<&str, &AgentCapsuleFileEntry> =
+        HashMap::with_capacity(manifest.files.len());
+    for f in &manifest.files {
+        if expected_by_path.insert(f.logical_path.as_str(), f).is_some() {
+            return Err(format!(
+                "capsule manifest contains duplicate logical path: {}",
+                f.logical_path
+            ));
+        }
+    }
 
     let mut decoder = GzDecoder::new(Cursor::new(payload_blob));
     let mut ver = [0u8; 1];
@@ -329,21 +764,17 @@ pub fn unpack_and_verify_capsule_payload(
             String::from_utf8(path_raw).map_err(|e| format!("non-UTF-8 capsule path: {e}"))?;
         let clean_path = validate_logical_path(&path_str)?;
 
+        if unpacked.contains_key(&clean_path) {
+            return Err(format!(
+                "capsule archive contains duplicate logical path: {clean_path}"
+            ));
+        }
+
         let mut dlen_buf = [0u8; 8];
         decoder
             .read_exact(&mut dlen_buf)
             .map_err(|e| format!("corrupt capsule file length: {e}"))?;
         let dlen = u64::from_le_bytes(dlen_buf);
-        total_uncompressed = total_uncompressed
-            .checked_add(dlen)
-            .ok_or_else(|| "capsule uncompressed size overflow".to_string())?;
-        if total_uncompressed > MAX_UNCOMPRESSED_CAPSULE_BYTES {
-            return Err("capsule exceeds uncompressed size cap during unpack".into());
-        }
-        let mut data = vec![0u8; dlen as usize];
-        decoder
-            .read_exact(&mut data)
-            .map_err(|e| format!("corrupt capsule file payload for {clean_path}: {e}"))?;
 
         let Some(expected) = expected_by_path.get(clean_path.as_str()) else {
             return Err(format!(
@@ -356,6 +787,36 @@ pub fn unpack_and_verify_capsule_payload(
                 expected.size_bytes
             ));
         }
+
+        total_uncompressed = total_uncompressed
+            .checked_add(dlen)
+            .ok_or_else(|| "capsule uncompressed size overflow".to_string())?;
+        if total_uncompressed > MAX_UNCOMPRESSED_CAPSULE_BYTES {
+            return Err("capsule exceeds uncompressed size cap during unpack".into());
+        }
+
+        // Read in bounded 64 KiB chunks via Read::take so a spoofed dlen cannot trigger an
+        // upfront multi-hundred-MiB allocation before stream bytes actually arrive.
+        let initial_cap = usize::try_from(dlen.min(64 * 1024)).unwrap_or(0);
+        let mut data = Vec::with_capacity(initial_cap);
+        let mut limited = (&mut decoder).take(dlen);
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = limited
+                .read(&mut chunk)
+                .map_err(|e| format!("corrupt capsule file payload for {clean_path}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
+        }
+        if data.len() as u64 != dlen {
+            return Err(format!(
+                "corrupt capsule file payload for {clean_path}: unexpected EOF (expected {dlen} bytes, got {})",
+                data.len()
+            ));
+        }
+
         let file_sha = sha256_hex(&data);
         if !file_sha.eq_ignore_ascii_case(&expected.sha256) {
             return Err(format!(
@@ -376,7 +837,22 @@ pub fn encode_mdk_agent_file(
 ) -> Result<Vec<u8>, String> {
     let manifest_json =
         serde_json::to_string(manifest).map_err(|e| format!("serialize capsule manifest: {e}"))?;
-    scan_for_secrets(&manifest_json)?;
+    scan_capsule_text_for_secrets(&manifest_json)?;
+    // Verify and scan all UTF-8 non-DB payload files so unredacted secrets can never be exported.
+    let unpacked = unpack_and_verify_capsule_payload(manifest, payload_blob)?;
+    let kind_by_path: HashMap<&str, AgentCapsuleFileKind> = manifest
+        .files
+        .iter()
+        .map(|f| (f.logical_path.as_str(), f.kind))
+        .collect();
+    for (logical, bytes) in &unpacked {
+        if kind_by_path.get(logical.as_str()) == Some(&AgentCapsuleFileKind::ConversationDb) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            scan_capsule_text_for_secrets(text)?;
+        }
+    }
     let manifest_bytes = manifest_json.as_bytes();
     if manifest_bytes.len() > MAX_MANIFEST_JSON_BYTES {
         return Err("capsule manifest exceeds maximum allowed size".into());
@@ -411,6 +887,17 @@ pub fn decode_mdk_agent_file(raw: &[u8]) -> Result<(AgentCapsuleManifest, Vec<u8
     let manifest: AgentCapsuleManifest = serde_json::from_str(manifest_str)
         .map_err(|e| format!("invalid JSON manifest in .mdk-agent capsule: {e}"))?;
     validate_capsule_id(&manifest.capsule_id)?;
+    if matches!(manifest.session.runtime, AgentRuntime::Custom(_))
+        || matches!(manifest.harness.runtime, AgentRuntime::Custom(_))
+    {
+        return Err(
+            "custom runtimes with arbitrary commands are not permitted in .mdk-agent capsules"
+                .into(),
+        );
+    }
+    if let Some(ref cid) = manifest.session.conversation_id {
+        validate_conversation_id(cid)?;
+    }
     offset += mlen;
 
     let plen = u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
@@ -601,6 +1088,7 @@ fn collect_dir_files_safe(
         } else if meta.is_file() {
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("read capsule file {}: {e}", path.display()))?;
+            let bytes = redact_captured_file_bytes(kind, bytes);
             out.push(CapsuleCapturedFile {
                 logical_path: logical,
                 kind,
@@ -617,6 +1105,7 @@ pub fn capture_agy_runtime_files(
     agy_root: &Path,
     cid: &str,
 ) -> Result<Vec<CapsuleCapturedFile>, String> {
+    validate_conversation_id(cid)?;
     let mut files = Vec::new();
     let db_path = agy_root.join("conversations").join(format!("{cid}.db"));
     if db_path.is_file() {
@@ -645,6 +1134,7 @@ pub fn capture_agy_runtime_files(
         if let Ok(meta) = std::fs::symlink_metadata(&ann_path) {
             if !meta.file_type().is_symlink() {
                 if let Ok(bytes) = std::fs::read(&ann_path) {
+                    let bytes = redact_captured_file_bytes(AgentCapsuleFileKind::Annotation, bytes);
                     files.push(CapsuleCapturedFile {
                         logical_path: "annotations/conversation.pbtxt".into(),
                         kind: AgentCapsuleFileKind::Annotation,
@@ -677,17 +1167,22 @@ pub fn materialize_agy_runtime_files(
     source_cid: Option<&str>,
     target_cid: &str,
 ) -> Result<(), String> {
+    validate_conversation_id(target_cid)?;
+    if let Some(src) = source_cid {
+        validate_conversation_id(src)?;
+    }
+
     if let Some(db_bytes) = unpacked.get("conversations/conversation.db") {
         let conv_dir = target_agy_root.join("conversations");
-        std::fs::create_dir_all(&conv_dir)
-            .map_err(|e| format!("mkdir AGY conversations dir: {e}"))?;
+        let dst_db = conv_dir.join(format!("{target_cid}.db"));
+        ensure_contained_dest_no_symlinks(target_agy_root, &dst_db)?;
+
         let tmp_dir = std::env::temp_dir().join(format!("mdt-agy-mat-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| format!("mkdir temp AGY materialize dir: {e}"))?;
         let tmp_db = tmp_dir.join("source.db");
         std::fs::write(&tmp_db, db_bytes)
             .map_err(|e| format!("write temp AGY capsule DB: {e}"))?;
-        let dst_db = conv_dir.join(format!("{target_cid}.db"));
 
         let res = (|| -> Result<(), String> {
             let src_id = source_cid
@@ -703,11 +1198,10 @@ pub fn materialize_agy_runtime_files(
     }
 
     if let Some(ann_bytes) = unpacked.get("annotations/conversation.pbtxt") {
-        let ann_dir = target_agy_root.join("annotations");
-        std::fs::create_dir_all(&ann_dir)
-            .map_err(|e| format!("mkdir AGY annotations dir: {e}"))?;
-        std::fs::write(ann_dir.join(format!("{target_cid}.pbtxt")), ann_bytes)
-            .map_err(|e| format!("write AGY annotation: {e}"))?;
+        let dst_ann = target_agy_root
+            .join("annotations")
+            .join(format!("{target_cid}.pbtxt"));
+        safe_write_contained_file(target_agy_root, &dst_ann, ann_bytes)?;
     }
 
     let brain_root = target_agy_root.join("brain").join(target_cid);
@@ -715,12 +1209,7 @@ pub fn materialize_agy_runtime_files(
         if let Some(rel) = logical.strip_prefix("brain/") {
             let clean_rel = validate_logical_path(rel)?;
             let dst = brain_root.join(&clean_rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir brain subdir {}: {e}", parent.display()))?;
-            }
-            std::fs::write(&dst, bytes)
-                .map_err(|e| format!("write brain file {}: {e}", dst.display()))?;
+            safe_write_contained_file(target_agy_root, &dst, bytes)?;
         }
     }
 
@@ -734,6 +1223,7 @@ pub fn capture_claude_runtime_files(
     cid: &str,
     source_cwd: Option<&Path>,
 ) -> Result<Vec<CapsuleCapturedFile>, String> {
+    validate_conversation_id(cid)?;
     let mut files = Vec::new();
     let projects_dir = claude_dir.join("projects");
     let mut matched_project_dir: Option<PathBuf> = None;
@@ -762,6 +1252,7 @@ pub fn capture_claude_runtime_files(
             if !meta.file_type().is_symlink() {
                 let bytes = std::fs::read(&jsonl)
                     .map_err(|e| format!("read Claude transcript {}: {e}", jsonl.display()))?;
+                let bytes = redact_captured_file_bytes(AgentCapsuleFileKind::TranscriptJsonl, bytes);
                 files.push(CapsuleCapturedFile {
                     logical_path: "transcript.jsonl".into(),
                     kind: AgentCapsuleFileKind::TranscriptJsonl,
@@ -797,6 +1288,7 @@ pub fn capture_claude_runtime_files(
                     if let Ok(bytes) = std::fs::read(&p) {
                         let logical = format!("todos/{name}");
                         if !is_forbidden_capsule_path(&logical) {
+                            let bytes = redact_captured_file_bytes(AgentCapsuleFileKind::Todo, bytes);
                             files.push(CapsuleCapturedFile {
                                 logical_path: logical,
                                 kind: AgentCapsuleFileKind::Todo,
@@ -886,12 +1378,15 @@ pub fn materialize_claude_runtime_files(
     source_cwd: Option<&str>,
     target_cwd: &Path,
 ) -> Result<(), String> {
+    validate_conversation_id(target_cid)?;
+    if let Some(src) = source_cid {
+        validate_conversation_id(src)?;
+    }
+
     let target_cwd_str = target_cwd.to_string_lossy().into_owned();
     let proj_dir = target_claude_dir
         .join("projects")
         .join(mangle_claude_project_dir(target_cwd));
-    std::fs::create_dir_all(&proj_dir)
-        .map_err(|e| format!("mkdir Claude projects dir {}: {e}", proj_dir.display()))?;
 
     if let Some(jsonl_bytes) = unpacked.get("transcript.jsonl") {
         let rewritten = rewrite_jsonl_session_and_cwd(
@@ -901,8 +1396,8 @@ pub fn materialize_claude_runtime_files(
             source_cwd,
             Some(&target_cwd_str),
         );
-        std::fs::write(proj_dir.join(format!("{target_cid}.jsonl")), rewritten)
-            .map_err(|e| format!("write Claude transcript JSONL: {e}"))?;
+        let dst = proj_dir.join(format!("{target_cid}.jsonl"));
+        safe_write_contained_file(target_claude_dir, &dst, &rewritten)?;
     }
 
     let companion_root = proj_dir.join(target_cid);
@@ -910,10 +1405,6 @@ pub fn materialize_claude_runtime_files(
         if let Some(rel) = logical.strip_prefix("subagents/") {
             let clean_rel = validate_logical_path(rel)?;
             let dst = companion_root.join(&clean_rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir Claude subagents dir: {e}"))?;
-            }
             let data = if clean_rel.ends_with(".jsonl") {
                 rewrite_jsonl_session_and_cwd(
                     bytes,
@@ -925,19 +1416,16 @@ pub fn materialize_claude_runtime_files(
             } else {
                 bytes.clone()
             };
-            std::fs::write(&dst, data)
-                .map_err(|e| format!("write Claude subagent file {}: {e}", dst.display()))?;
+            safe_write_contained_file(target_claude_dir, &dst, &data)?;
         } else if let Some(todo_name) = logical.strip_prefix("todos/") {
             let clean_name = validate_logical_path(todo_name)?;
             let remapped_name = match source_cid.filter(|s| !s.is_empty() && *s != target_cid) {
                 Some(src_id) => clean_name.replace(src_id, target_cid),
                 None => clean_name,
             };
-            let todos_dir = target_claude_dir.join("todos");
-            std::fs::create_dir_all(&todos_dir)
-                .map_err(|e| format!("mkdir Claude todos dir: {e}"))?;
-            std::fs::write(todos_dir.join(&remapped_name), bytes)
-                .map_err(|e| format!("write Claude todo file: {e}"))?;
+            let clean_remapped = validate_logical_path(&remapped_name)?;
+            let dst = target_claude_dir.join("todos").join(&clean_remapped);
+            safe_write_contained_file(target_claude_dir, &dst, bytes)?;
         }
     }
 
@@ -985,6 +1473,7 @@ pub fn capture_codex_runtime_files(
     codex_dir: &Path,
     cid: &str,
 ) -> Result<Vec<CapsuleCapturedFile>, String> {
+    validate_conversation_id(cid)?;
     let mut files = Vec::new();
     let sessions_dir = codex_dir.join("sessions");
     for p in find_codex_rollout_files_for_cid(&sessions_dir, cid) {
@@ -1002,6 +1491,7 @@ pub fn capture_codex_runtime_files(
         }
         let bytes = std::fs::read(&p)
             .map_err(|e| format!("read Codex rollout {}: {e}", p.display()))?;
+        let bytes = redact_captured_file_bytes(AgentCapsuleFileKind::TranscriptJsonl, bytes);
         files.push(CapsuleCapturedFile {
             logical_path: logical,
             kind: AgentCapsuleFileKind::TranscriptJsonl,
@@ -1020,6 +1510,11 @@ pub fn materialize_codex_runtime_files(
     source_cwd: Option<&str>,
     target_cwd: Option<&str>,
 ) -> Result<(), String> {
+    validate_conversation_id(target_cid)?;
+    if let Some(src) = source_cid {
+        validate_conversation_id(src)?;
+    }
+
     let sessions_root = target_codex_dir.join("sessions");
     for (logical, bytes) in unpacked {
         if let Some(rel) = logical.strip_prefix("sessions/") {
@@ -1028,11 +1523,8 @@ pub fn materialize_codex_runtime_files(
                 Some(src_id) => clean_rel.replace(src_id, target_cid),
                 None => clean_rel,
             };
-            let dst = sessions_root.join(&remapped_rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir Codex sessions dir: {e}"))?;
-            }
+            let clean_remapped = validate_logical_path(&remapped_rel)?;
+            let dst = sessions_root.join(&clean_remapped);
             let rewritten = rewrite_jsonl_session_and_cwd(
                 bytes,
                 source_cid,
@@ -1040,8 +1532,7 @@ pub fn materialize_codex_runtime_files(
                 source_cwd,
                 target_cwd,
             );
-            std::fs::write(&dst, rewritten)
-                .map_err(|e| format!("write Codex rollout {}: {e}", dst.display()))?;
+            safe_write_contained_file(target_codex_dir, &dst, &rewritten)?;
         }
     }
     Ok(())
@@ -1324,6 +1815,17 @@ pub async fn restore_agent_capsule(
         .get_agent_capsule_with_blob(capsule_id)
         .map_err(|e| format!("capsule not found: {e}"))?;
 
+    if matches!(manifest.session.runtime, AgentRuntime::Custom(_))
+        || matches!(manifest.harness.runtime, AgentRuntime::Custom(_))
+    {
+        return Err(
+            "refusing to restore capsule with custom arbitrary-command runtime".into(),
+        );
+    }
+    if let Some(ref cid) = manifest.session.conversation_id {
+        validate_conversation_id(cid)?;
+    }
+
     let compat = check_capsule_compatibility(&manifest);
     if compat.level == CapsuleCompatibilityLevel::Incompatible {
         return Err(format!(
@@ -1348,7 +1850,8 @@ pub async fn restore_agent_capsule(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        PathBuf::from(cwd)
+        let validated = crate::routes::api::validate_workspace_seed(state, cwd)?;
+        PathBuf::from(validated)
     } else if let Some(pid) = target_project_id.as_deref() {
         state
             .store
@@ -1356,13 +1859,17 @@ pub async fn restore_agent_capsule(
             .ok()
             .and_then(|p| p.workspace_seed)
             .filter(|s| !s.trim().is_empty())
+            .and_then(|ws| crate::routes::api::validate_workspace_seed(state, &ws).ok())
             .map(PathBuf::from)
             .unwrap_or_else(|| state.config.workspaces_dir.clone())
     } else if let Some(src_cwd) = manifest
         .session
         .source_cwd
         .as_deref()
-        .filter(|s| Path::new(s).is_dir())
+        .filter(|s| {
+            crate::routes::api::validate_workspace_seed(state, s).is_ok()
+                && Path::new(s).is_dir()
+        })
     {
         PathBuf::from(src_cwd)
     } else {
@@ -1395,6 +1902,7 @@ pub async fn restore_agent_capsule(
     };
 
     if let Some(ref cid) = target_cid {
+        validate_conversation_id(cid)?;
         let runtime_clone = manifest.session.runtime.clone();
         let source_cid_clone = source_cid.clone();
         let target_cid_clone = cid.clone();
@@ -1475,7 +1983,23 @@ pub async fn restore_agent_capsule(
     let (yolo, permission_mode) = if let Some(sec_override) = req.override_security_profile {
         sec_override.to_agent_flags(&manifest.session.runtime)
     } else {
-        (manifest.session.yolo, manifest.session.permission_mode.clone())
+        // Fail-closed: never blindly re-enable YOLO / bypassPermissions from a capsule manifest
+        // unless the operator explicitly passed `override_security_profile`.
+        let safe_profile = match manifest.session.security_profile {
+            AgentSecurityProfile::Isolated => AgentSecurityProfile::Isolated,
+            AgentSecurityProfile::Guarded | AgentSecurityProfile::Spicy => {
+                AgentSecurityProfile::Guarded
+            }
+        };
+        safe_profile.to_agent_flags(&manifest.session.runtime)
+    };
+    let restored_role = {
+        let trimmed = manifest.session.role.trim();
+        if trimmed.is_empty() || is_privileged_role(trimmed) {
+            "worker".to_string()
+        } else {
+            trimmed.to_string()
+        }
     };
     let transport = req.override_transport.unwrap_or(manifest.session.transport);
     let model = req
@@ -1487,7 +2011,7 @@ pub async fn restore_agent_capsule(
         .or_else(|| manifest.session.model.clone());
 
     let mut labels = BTreeMap::from([
-        ("role".into(), manifest.session.role.clone()),
+        ("role".into(), restored_role.clone()),
         ("runtime".into(), manifest.session.runtime.default_command().into()),
         ("host_id".into(), local_infra_id.clone()),
         ("restored_from_capsule".into(), manifest.capsule_id.clone()),
@@ -1521,7 +2045,7 @@ pub async fn restore_agent_capsule(
         name: display_name,
         runtime: manifest.session.runtime.clone(),
         transport,
-        role: manifest.session.role.clone(),
+        role: restored_role,
         host_id: local_infra_id.clone(),
         infra_id: Some(local_infra_id),
         environment_id: None,
@@ -1696,7 +2220,7 @@ fn import_capsules_from_dir(state: &AppState, dir: &Path) -> Result<usize, Strin
             replicated_at: Some(Utc::now()),
             last_error: None,
         };
-        if state.store.save_agent_capsule(&manifest, &blob).is_ok() {
+        if matches!(state.store.insert_agent_capsule_if_absent(&manifest, &blob), Ok(true)) {
             imported += 1;
         }
     }
@@ -1854,7 +2378,7 @@ async fn pull_capsules_from_google_drive(state: &AppState) -> Result<usize, Stri
                 replicated_at: Some(Utc::now()),
                 last_error: None,
             };
-            if state.store.save_agent_capsule(&manifest, &blob).is_ok() {
+            if matches!(state.store.insert_agent_capsule_if_absent(&manifest, &blob), Ok(true)) {
                 imported += 1;
             }
         }
@@ -1869,8 +2393,11 @@ async fn push_capsule_to_external_http(
     mdk_bytes: &[u8],
 ) -> Result<String, String> {
     let base = endpoint_url.trim().trim_end_matches('/');
-    if !(base.starts_with("https://") || base.starts_with("http://")) {
-        return Err("external capsule endpoint must start with http:// or https://".into());
+    if !base.starts_with("https://") {
+        return Err(
+            "external capsule endpoint must use https:// (plaintext http:// is not permitted)"
+                .into(),
+        );
     }
     let client = crate::net_security::build_remote_http_client(Duration::from_secs(60))?;
     let url = format!("{base}/capsules/{}", sanitize_id_segment(&manifest.capsule_id));
@@ -2393,22 +2920,56 @@ pub async fn api_export_capsule(
     (StatusCode::OK, headers, bytes).into_response()
 }
 
+fn capsule_import_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
 /// `POST /api/v1/capsules/import` — Import and verify a portable `.mdk-agent` capsule into SQLite.
 pub async fn api_import_capsule(
     State(state): State<AppState>,
     Json(body): Json<ImportCapsuleBody>,
 ) -> ApiResult<Value> {
-    let raw = BASE64_STD
-        .decode(body.mdk_agent_base64.trim())
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid base64 payload: {e}")))?;
-    let (mut manifest, blob) =
-        decode_mdk_agent_file(&raw).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let max_b64_len = ((MAX_COMPRESSED_CAPSULE_BYTES as usize + MAX_MANIFEST_JSON_BYTES) * 4 / 3)
+        .saturating_add(1024);
+    if body.mdk_agent_base64.len() > max_b64_len {
+        return Err(api_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "capsule base64 payload exceeds maximum allowed size",
+        ));
+    }
+
+    let _permit = capsule_import_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| api_err(StatusCode::SERVICE_UNAVAILABLE, "capsule import unavailable"))?;
+    let b64 = body.mdk_agent_base64;
+    let (mut manifest, blob) = tokio::task::spawn_blocking(move || {
+        let raw = BASE64_STD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid base64 payload: {e}"))?;
+        decode_mdk_agent_file(&raw)
+    })
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("capsule import task failed: {e}")))?
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+
     let compat = check_capsule_compatibility(&manifest);
 
-    state
+    // Never silently overwrite an existing capsule_id (preserves trusted capsules & pool links).
+    let inserted = state
         .store
-        .save_agent_capsule(&manifest, &blob)
+        .insert_agent_capsule_if_absent(&manifest, &blob)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !inserted {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "capsule_id '{}' already exists; refusing to overwrite existing capsule",
+                manifest.capsule_id
+            ),
+        ));
+    }
 
     if body.replicate {
         if let Ok(updated) = replicate_capsule_to_external_storage(&state, &manifest.capsule_id).await {
@@ -2547,11 +3108,43 @@ pub async fn api_put_capsule_config(
     State(state): State<AppState>,
     Json(body): Json<SaveCapsuleReplicationConfigBody>,
 ) -> ApiResult<Value> {
+    if let Some(ep) = body
+        .config
+        .external_endpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ep.starts_with("https://") {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "external_endpoint_url must use https:// (plaintext http:// is not permitted)",
+            ));
+        }
+    }
+
+    let old_cfg = get_capsule_replication_config(&state);
+    let origin_changed = crate::net_security::endpoint_origin_changed(
+        old_cfg.external_endpoint_url.as_deref(),
+        body.config.external_endpoint_url.as_deref(),
+    );
+    let new_token_provided = body
+        .external_bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
     save_capsule_replication_config(&state, &body.config)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let token_path =
+        crate::infra_registry::vault_root_dir(&state).join(CAPSULE_EXTERNAL_TOKEN_VAULT_FILE);
+    if origin_changed && !new_token_provided {
+        let _ = std::fs::remove_file(&token_path);
+    }
+
     if let Some(tok) = body.external_bearer_token.as_deref().map(str::trim) {
-        let token_path =
-            crate::infra_registry::vault_root_dir(&state).join(CAPSULE_EXTERNAL_TOKEN_VAULT_FILE);
         if tok.is_empty() {
             let _ = std::fs::remove_file(&token_path);
         } else {
@@ -2888,5 +3481,377 @@ mod tests {
             check_capsule_compatibility(&m).level,
             CapsuleCompatibilityLevel::Incompatible
         );
+    }
+
+    #[test]
+    fn cap_r8_c1_validates_conversation_id_and_blocks_symlink_escape() {
+        assert!(validate_conversation_id("11111111-1111-4111-8111-111111111111").is_ok());
+        assert!(validate_conversation_id("conv_abc-123").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "abc\0def",
+            "abc\ndef",
+            "has space",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_conversation_id(bad).is_err(),
+                "conversation_id {bad:?} must be rejected"
+            );
+        }
+
+        // decode_mdk_agent_file rejects malicious traversal conversation_id
+        let (blob, sha, uncomp, entries) = pack_capsule_payload(vec![]).unwrap();
+        let mut m = sample_manifest(AgentRuntime::Claude, sha, uncomp, blob.len() as u64, entries);
+        m.session.conversation_id = Some("../../etc/cron.d/pwn".into());
+        let encoded = encode_mdk_agent_file(&m, &blob).unwrap();
+        assert!(decode_mdk_agent_file(&encoded).is_err());
+
+        // Capture & materialize reject traversal conversation_ids across all runtimes
+        let tmp = std::env::temp_dir().join(format!("mdt-cap-c1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let empty = BTreeMap::new();
+        assert!(capture_agy_runtime_files(&tmp, "../escape").is_err());
+        assert!(capture_claude_runtime_files(&tmp, "../escape", None).is_err());
+        assert!(capture_codex_runtime_files(&tmp, "../escape").is_err());
+        assert!(materialize_agy_runtime_files(&tmp, &empty, None, "../escape").is_err());
+        assert!(materialize_claude_runtime_files(&tmp, &empty, None, "../escape", None, &tmp).is_err());
+        assert!(materialize_codex_runtime_files(&tmp, &empty, None, "../escape", None, None).is_err());
+
+        // Symlink containment check: planted symlink under runtime root must be rejected
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let agy_root = tmp.join("agy");
+            let cid = "11111111-1111-4111-8111-111111111111";
+            std::fs::create_dir_all(agy_root.join("brain")).unwrap();
+            symlink(&outside, agy_root.join("brain").join(cid)).unwrap();
+            let mut unpacked = BTreeMap::new();
+            unpacked.insert("brain/pwn.md".into(), b"escaped".to_vec());
+            assert!(
+                materialize_agy_runtime_files(&agy_root, &unpacked, None, cid).is_err(),
+                "symlink under brain/<cid> must be rejected"
+            );
+            assert!(!outside.join("pwn.md").exists());
+
+            let codex_root = tmp.join("codex");
+            std::fs::create_dir_all(codex_root.join("sessions")).unwrap();
+            symlink(&outside, codex_root.join("sessions").join("2026")).unwrap();
+            let mut codex_unpacked = BTreeMap::new();
+            codex_unpacked.insert(
+                format!("sessions/2026/rollout-{cid}.jsonl"),
+                b"{}\n".to_vec(),
+            );
+            assert!(
+                materialize_codex_runtime_files(&codex_root, &codex_unpacked, None, cid, None, None)
+                    .is_err(),
+                "symlink under codex sessions/ must be rejected"
+            );
+            assert!(!outside.join(format!("rollout-{cid}.jsonl")).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cap_r8_c2_rejects_custom_runtime_clamps_role_safe_security_and_blocks_overwrite() {
+        let tmp = std::env::temp_dir().join(format!("mdt-cap-c2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. decode_mdk_agent_file rejects AgentRuntime::Custom(_)
+        let (blob, sha, uncomp, entries) = pack_capsule_payload(vec![]).unwrap();
+        let custom_m = sample_manifest(
+            AgentRuntime::Custom("/bin/sh -c id".into()),
+            sha.clone(),
+            uncomp,
+            blob.len() as u64,
+            entries.clone(),
+        );
+        let custom_raw = encode_mdk_agent_file(&custom_m, &blob).unwrap();
+        assert!(decode_mdk_agent_file(&custom_raw).is_err());
+
+        // Even if persisted in store, restore_agent_capsule refuses Custom runtime
+        state.store.save_agent_capsule(&custom_m, &blob).unwrap();
+        assert!(restore_agent_capsule(
+            &state,
+            &custom_m.capsule_id,
+            RestoreAgentCapsuleRequest {
+                start_immediately: false,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err());
+
+        // 2. Imported capsule with privileged role + Spicy/YOLO + sensitive source_cwd (/etc)
+        //    is clamped to role="worker", yolo=false, safe workspace!
+        let mut priv_m = sample_manifest(
+            AgentRuntime::Claude,
+            sha.clone(),
+            uncomp,
+            blob.len() as u64,
+            entries.clone(),
+        );
+        priv_m.session.role = "global_orchestrator".into();
+        priv_m.session.security_profile = AgentSecurityProfile::Spicy;
+        priv_m.session.yolo = true;
+        priv_m.session.permission_mode = Some("bypassPermissions".into());
+        priv_m.session.source_cwd = Some("/etc".into());
+        let encoded = encode_mdk_agent_file(&priv_m, &blob).unwrap();
+
+        // 3. First api_import_capsule succeeds; second with SAME capsule_id returns 409 Conflict!
+        let first = api_import_capsule(
+            State(state.clone()),
+            Json(ImportCapsuleBody {
+                mdk_agent_base64: BASE64_STD.encode(&encoded),
+                replicate: false,
+            }),
+        )
+        .await;
+        assert!(first.is_ok(), "first import should succeed");
+
+        let dup = api_import_capsule(
+            State(state.clone()),
+            Json(ImportCapsuleBody {
+                mdk_agent_base64: BASE64_STD.encode(&encoded),
+                replicate: false,
+            }),
+        )
+        .await;
+        match dup {
+            Err((status, _)) => assert_eq!(status, StatusCode::CONFLICT),
+            Ok(_) => panic!("duplicate capsule_id import must return 409 Conflict"),
+        }
+
+        // Restore without explicit override_security_profile -> clamped!
+        let (spec, _) = restore_agent_capsule(
+            &state,
+            &priv_m.capsule_id,
+            RestoreAgentCapsuleRequest {
+                start_immediately: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(spec.role, "worker");
+        assert!(!spec.yolo, "yolo must default to false on restore");
+        assert_ne!(spec.permission_mode.as_deref(), Some("bypassPermissions"));
+        assert_ne!(spec.worktree_path.as_deref(), Some("/etc"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cap_r8_h1_blocks_secret_paths_redacts_on_capture_and_blocks_raw_secret_export() {
+        for forbidden in [
+            ".netrc",
+            "sub/.npmrc",
+            ".pypirc",
+            "kubeconfig",
+            "secrets.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "api_key_prod.txt",
+            "mcp-token-123",
+            "keystore.p12",
+            "cert.pfx",
+            "passwords.kdbx",
+            "id_dsa",
+            "service-account-prod.json",
+            ".mcp_signing_key",
+            "mcp-sessions/agt_1/mcp.json",
+        ] {
+            assert!(
+                is_forbidden_capsule_path(forbidden),
+                "expected {forbidden} to be blocked"
+            );
+        }
+
+        // Capture redacts secrets inside Claude transcript so export succeeds cleanly without leaks
+        let tmp = std::env::temp_dir().join(format!("mdt-cap-h1-{}", Uuid::new_v4()));
+        let claude_dir = tmp.join("claude");
+        let ws = tmp.join("ws");
+        let cid = "55555555-5555-4555-8555-555555555555";
+        let proj_dir = claude_dir.join("projects").join(mangle_claude_project_dir(&ws));
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let fake_mcp_tok = "v1.eyJhZ2VudF9pZCI6ImFnXzEifQ.ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        let secret_transcript = format!(
+            "{{\"text\":\"AE_MCP_TOKEN={fake_mcp_tok} ghp_1234567890abcdef sk-ant-api03-verysecret Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\",\"access_token\":\"oauth_secret_val\"}}\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        std::fs::write(proj_dir.join(format!("{cid}.jsonl")), &secret_transcript).unwrap();
+
+        let captured = capture_claude_runtime_files(&claude_dir, cid, Some(&ws)).unwrap();
+        assert_eq!(captured.len(), 1);
+        let redacted_text = String::from_utf8(captured[0].bytes.clone()).unwrap();
+        assert!(!redacted_text.contains(fake_mcp_tok));
+        assert!(!redacted_text.contains("ghp_1234567890abcdef"));
+        assert!(!redacted_text.contains("sk-ant-api03-verysecret"));
+        assert!(!redacted_text.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted_text.contains("oauth_secret_val"));
+        assert!(!redacted_text.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(redacted_text.contains("[REDACTED_SECRET]"));
+
+        let (blob, sha, uncomp, entries) = pack_capsule_payload(captured).unwrap();
+        let m = sample_manifest(AgentRuntime::Claude, sha, uncomp, blob.len() as u64, entries);
+        assert!(encode_mdk_agent_file(&m, &blob).is_ok());
+
+        // Manually packed unredacted secret payload MUST be blocked by encode_mdk_agent_file
+        let raw_secret_files = vec![CapsuleCapturedFile {
+            logical_path: "transcript.jsonl".into(),
+            kind: AgentCapsuleFileKind::TranscriptJsonl,
+            bytes: b"leaked token ghp_9999999999abcdef\n".to_vec(),
+        }];
+        let (bad_blob, bad_sha, bad_uncomp, bad_entries) =
+            pack_capsule_payload(raw_secret_files).unwrap();
+        let bad_m = sample_manifest(
+            AgentRuntime::Claude,
+            bad_sha,
+            bad_uncomp,
+            bad_blob.len() as u64,
+            bad_entries,
+        );
+        assert!(encode_mdk_agent_file(&bad_m, &bad_blob).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cap_r8_m1_requires_https_and_deletes_bearer_token_on_origin_change() {
+        let tmp = std::env::temp_dir().join(format!("mdt-cap-m1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Plaintext http:// is rejected in config and in push_capsule_to_external_http
+        let http_res = api_put_capsule_config(
+            State(state.clone()),
+            Json(SaveCapsuleReplicationConfigBody {
+                config: CapsuleReplicationConfig {
+                    external_endpoint_url: Some("http://insecure.example.com".into()),
+                    ..Default::default()
+                },
+                external_bearer_token: Some("tok-1".into()),
+            }),
+        )
+        .await;
+        assert!(http_res.is_err());
+
+        let (blob, sha, uncomp, entries) = pack_capsule_payload(vec![]).unwrap();
+        let m = sample_manifest(AgentRuntime::Claude, sha, uncomp, blob.len() as u64, entries);
+        assert!(push_capsule_to_external_http(&state, "http://insecure.example.com", &m, &[]).await.is_err());
+
+        // 2. Saving https:// origin A + bearer token writes vault/capsule-external-token.txt
+        let _ = api_put_capsule_config(
+            State(state.clone()),
+            Json(SaveCapsuleReplicationConfigBody {
+                config: CapsuleReplicationConfig {
+                    external_endpoint_url: Some("https://origin-a.example.com/api".into()),
+                    ..Default::default()
+                },
+                external_bearer_token: Some("secret-token-for-a".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let token_path = crate::infra_registry::vault_root_dir(&state)
+            .join(CAPSULE_EXTERNAL_TOKEN_VAULT_FILE);
+        assert!(token_path.is_file());
+
+        // 3. Changing origin to https://origin-b.example.com WITHOUT a new token deletes the old token!
+        let _ = api_put_capsule_config(
+            State(state.clone()),
+            Json(SaveCapsuleReplicationConfigBody {
+                config: CapsuleReplicationConfig {
+                    external_endpoint_url: Some("https://origin-b.example.com/api".into()),
+                    ..Default::default()
+                },
+                external_bearer_token: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !token_path.exists(),
+            "bearer token must be deleted when external_endpoint_url origin changes"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cap_r8_m2_rejects_duplicate_paths_and_spoofed_large_dlen_without_oom() {
+        // 1. Duplicate logical path in archive (even when manifest has matching count) is rejected
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&[ARCHIVE_FORMAT_VERSION]).unwrap();
+        encoder.write_all(&2u32.to_le_bytes()).unwrap();
+        for _ in 0..2 {
+            let p = b"brain/dup.md";
+            encoder.write_all(&(p.len() as u32).to_le_bytes()).unwrap();
+            encoder.write_all(p).unwrap();
+            encoder.write_all(&2u64.to_le_bytes()).unwrap();
+            encoder.write_all(b"hi").unwrap();
+        }
+        let dup_blob = encoder.finish().unwrap();
+        let entry = AgentCapsuleFileEntry {
+            logical_path: "brain/dup.md".into(),
+            size_bytes: 2,
+            sha256: sha256_hex(b"hi"),
+            kind: AgentCapsuleFileKind::BrainArtifact,
+        };
+        let dup_manifest = sample_manifest(
+            AgentRuntime::Agy,
+            sha256_hex(&dup_blob),
+            4,
+            dup_blob.len() as u64,
+            vec![entry.clone(), entry],
+        );
+        assert!(unpack_and_verify_capsule_payload(&dup_manifest, &dup_blob).is_err());
+
+        // 2. Spoofed 200 MiB file length with tiny truncated body fails fast without 200 MiB alloc
+        let huge_dlen: u64 = 200 * 1024 * 1024;
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(&[ARCHIVE_FORMAT_VERSION]).unwrap();
+        enc2.write_all(&1u32.to_le_bytes()).unwrap();
+        let p = b"transcript.jsonl";
+        enc2.write_all(&(p.len() as u32).to_le_bytes()).unwrap();
+        enc2.write_all(p).unwrap();
+        enc2.write_all(&huge_dlen.to_le_bytes()).unwrap();
+        enc2.write_all(b"short-body").unwrap();
+        let spoof_blob = enc2.finish().unwrap();
+        let spoof_manifest = sample_manifest(
+            AgentRuntime::Claude,
+            sha256_hex(&spoof_blob),
+            huge_dlen,
+            spoof_blob.len() as u64,
+            vec![AgentCapsuleFileEntry {
+                logical_path: "transcript.jsonl".into(),
+                size_bytes: huge_dlen,
+                sha256: sha256_hex(b"short-body"),
+                kind: AgentCapsuleFileKind::TranscriptJsonl,
+            }],
+        );
+        let err = unpack_and_verify_capsule_payload(&spoof_manifest, &spoof_blob).unwrap_err();
+        assert!(err.contains("EOF"), "expected unexpected EOF error, got: {err}");
     }
 }

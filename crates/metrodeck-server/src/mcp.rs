@@ -1770,6 +1770,9 @@ pub struct McpHttpQuery {
     pub token: Option<String>,
 }
 
+/// Default rolling TTL for signed MCP session tokens (7 days).
+pub const MCP_SESSION_TOKEN_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpSessionClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1781,6 +1784,8 @@ pub struct McpSessionClaims {
     pub agent_role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iat: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
 }
@@ -1919,6 +1924,18 @@ pub async fn api_revoke_mcp_tokens(
     })))
 }
 
+/// Immediately revoke all previously minted MCP session tokens for `agent_id`.
+pub fn revoke_mcp_agent_tokens(state: &AppState, agent_id: &str) -> Result<(), String> {
+    let aid = agent_id.trim();
+    if aid.is_empty() {
+        return Ok(());
+    }
+    let mut rev = load_mcp_token_revocations(state);
+    let cutoff = chrono::Utc::now().timestamp() + 1;
+    rev.revoked_before_by_agent.insert(aid.to_string(), cutoff);
+    save_mcp_token_revocations(state, &rev)
+}
+
 /// Mint an HMAC-SHA256 signed MCP session token binding `(agent_id, project_id, agent_name, role)`
 /// with the daemon's persisted HMAC signing key so agents cannot forge query parameters and
 /// surviving tmux/ACP sessions stay authenticated across daemon restarts.
@@ -1929,6 +1946,7 @@ pub fn sign_mcp_session_token(
     agent_name: Option<&str>,
     agent_role: &str,
 ) -> String {
+    let now_ts = chrono::Utc::now().timestamp();
     let claims = McpSessionClaims {
         agent_id: agent_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
         project_id: project_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
@@ -1937,7 +1955,8 @@ pub fn sign_mcp_session_token(
             let r = agent_role.trim();
             if r.is_empty() { "worker".to_string() } else { r.to_string() }
         },
-        iat: Some(chrono::Utc::now().timestamp()),
+        iat: Some(now_ts),
+        exp: Some(now_ts + MCP_SESSION_TOKEN_TTL_SECS),
         jti: Some(crate::short_id::random_hex(16)),
     };
     let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
@@ -1971,6 +1990,13 @@ pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSess
     let claims = serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
         .map_err(|_| "invalid MCP session token claims".to_string())?;
 
+    if let Some(exp) = claims.exp {
+        let now_ts = chrono::Utc::now().timestamp();
+        if now_ts >= exp {
+            return Err("MCP session token has expired".into());
+        }
+    }
+
     let rev = load_mcp_token_revocations(state);
     if !rev.revoked_token_hashes.is_empty() {
         let digest = sha256_hex_token_digest(trimmed);
@@ -1979,12 +2005,28 @@ pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSess
         }
     }
     if let Some(ref aid) = claims.agent_id {
-        if let Some(&cutoff) = rev.revoked_before_by_agent.get(aid) {
-            // Legacy tokens without `iat` are treated as issued at 0, so revoking by `agent_id`
-            // immediately invalidates leaked legacy tokens too.
-            let issued_at = claims.iat.unwrap_or(0);
-            if issued_at < cutoff {
-                return Err("MCP session token has been revoked for this session".into());
+        let clean_aid = aid.trim();
+        if !clean_aid.is_empty() {
+            if let Some(&cutoff) = rev.revoked_before_by_agent.get(clean_aid) {
+                // Legacy tokens without `iat` are treated as issued at 0, so revoking by `agent_id`
+                // immediately invalidates leaked legacy tokens too.
+                let issued_at = claims.iat.unwrap_or(0);
+                if issued_at < cutoff {
+                    return Err("MCP session token has been revoked for this session".into());
+                }
+            }
+            match state.store.get_agent_session(clean_aid) {
+                Ok(spec) if spec.status != metrodeck_protocol::EntityStatus::Stopped => {}
+                Ok(_) => {
+                    return Err(
+                        "MCP session token is no longer valid: agent session is stopped".into(),
+                    );
+                }
+                Err(_) => {
+                    return Err(
+                        "MCP session token is no longer valid: agent session does not exist".into(),
+                    );
+                }
             }
         }
     }
@@ -2378,15 +2420,22 @@ async fn execute_mcp_tool_direct(
             Err(e) => mcp_tool_err(e),
         },
         "subagent_pool_list" => {
-            let pid_filter = args
-                .get("project_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| project_id.clone());
+            let pid_filter = if is_global_role {
+                args.get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| project_id.clone())
+            } else {
+                project_id.clone()
+            };
             match state.store.list_subagent_pool_members(pid_filter.as_deref()) {
                 Ok(mut members) => {
+                    if !is_global_role {
+                        // Non-global agents only see pool members scoped to their own project.
+                        members.retain(|m| m.project_id.is_some() && m.project_id == ctx.project_id);
+                    }
                     for m in &mut members {
                         crate::subagent_pool::refresh_pool_member_live_state(state, m);
                     }
@@ -2411,6 +2460,17 @@ async fn execute_mcp_tool_direct(
             if pool_id.is_empty() || prompt.trim().is_empty() {
                 return mcp_tool_err("pool_id and prompt are required");
             }
+            let member = match state.store.get_subagent_pool_member(pool_id) {
+                Ok(m) => m,
+                Err(e) => return mcp_tool_err(format!("subagent pool member not found: {e}")),
+            };
+            if !is_global_role {
+                if member.project_id.is_none() || member.project_id != ctx.project_id {
+                    return mcp_tool_err(format!(
+                        "cross-project access denied: session cannot dispatch subagent pool member '{pool_id}'"
+                    ));
+                }
+            }
             let resume_mode = args
                 .get("resume_mode")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResumeMode>(v.clone()).ok())
@@ -2422,11 +2482,14 @@ async fn execute_mcp_tool_direct(
             let req = metrodeck_protocol::DispatchSubagentPoolRequest {
                 prompt: prompt.to_string(),
                 requested_by_agent_id: ctx.agent_id.clone(),
-                project_id: args
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| project_id.clone()),
+                project_id: if is_global_role {
+                    args.get("project_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| project_id.clone())
+                } else {
+                    ctx.project_id.clone()
+                },
                 resume_mode,
                 workspace_mode,
                 clear_scratch_before_dispatch: args
@@ -2450,6 +2513,24 @@ async fn execute_mcp_tool_direct(
                 .trim();
             if pool_id.is_empty() {
                 return mcp_tool_err("pool_id is required");
+            }
+            let member = match state.store.get_subagent_pool_member(pool_id) {
+                Ok(m) => m,
+                Err(e) => return mcp_tool_err(format!("subagent pool member not found: {e}")),
+            };
+            let is_self_active_agent = ctx
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+                && ctx.agent_id == member.active_agent_id;
+            if !is_global_role && !is_self_active_agent {
+                if member.project_id.is_none() || member.project_id != ctx.project_id {
+                    return mcp_tool_err(format!(
+                        "cross-project access denied: session cannot modify subagent pool member '{pool_id}'"
+                    ));
+                }
             }
             let req = metrodeck_protocol::SaveSubagentPoolNotesRequest {
                 last_worked_on: args
@@ -2504,6 +2585,11 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_str())
                 .unwrap_or("specialist")
                 .to_string();
+            if crate::capsules::is_privileged_role(&role) {
+                return mcp_tool_err(format!(
+                    "permission denied: privileged role '{role}' cannot be registered via MCP subagent_pool_register"
+                ));
+            }
             let runtime = match args.get("runtime") {
                 None | Some(Value::Null) => metrodeck_protocol::AgentRuntime::Claude,
                 Some(v) => match serde_json::from_value::<metrodeck_protocol::AgentRuntime>(v.clone()) {
@@ -2514,14 +2600,41 @@ async fn execute_mcp_tool_direct(
                     Err(_) => return mcp_tool_err("invalid runtime; allowed: claude, agy, codex"),
                 },
             };
-            let security_profile = args
+            let requested_profile = args
                 .get("security_profile")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::AgentSecurityProfile>(v.clone()).ok())
                 .unwrap_or_default();
+            if requested_profile == metrodeck_protocol::AgentSecurityProfile::Spicy {
+                return mcp_tool_err(
+                    "permission denied: security_profile 'spicy' (YOLO) cannot be registered via MCP subagent_pool_register",
+                );
+            }
+            let caller_profile = ctx
+                .agent_id
+                .as_deref()
+                .and_then(|aid| state.store.get_agent_session(aid).ok())
+                .map(|s| {
+                    metrodeck_protocol::AgentSecurityProfile::from_agent_flags(
+                        s.yolo,
+                        s.permission_mode.as_deref(),
+                    )
+                });
+            let security_profile = if caller_profile
+                == Some(metrodeck_protocol::AgentSecurityProfile::Isolated)
+            {
+                metrodeck_protocol::AgentSecurityProfile::Isolated
+            } else {
+                requested_profile
+            };
             let residency_mode = args
                 .get("residency_mode")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResidencyMode>(v.clone()).ok())
                 .unwrap_or_default();
+            if residency_mode == metrodeck_protocol::SubagentResidencyMode::AlwaysWarm {
+                return mcp_tool_err(
+                    "permission denied: residency_mode 'always_warm' is not permitted via MCP subagent_pool_register; use 'warm_ttl' or 'on_demand'",
+                );
+            }
             let req = metrodeck_protocol::RegisterSubagentPoolRequest {
                 pool_id: None,
                 name,
@@ -2541,11 +2654,14 @@ async fn execute_mcp_tool_direct(
                 security_profile,
                 model: None,
                 effort: None,
-                project_id: args
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| project_id.clone()),
+                project_id: if is_global_role {
+                    args.get("project_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| project_id.clone())
+                } else {
+                    project_id.clone()
+                },
                 infra_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),
@@ -2566,7 +2682,13 @@ async fn execute_mcp_tool_direct(
                 seed_from_agent_id: None,
                 seed_from_capsule_id: None,
             };
-            match crate::subagent_pool::register_subagent_pool_member(state, req).await {
+            match crate::subagent_pool::register_subagent_pool_member_from_mcp(
+                state,
+                req,
+                caller_profile,
+            )
+            .await
+            {
                 Ok(member) => mcp_tool_ok(json!({ "member": member })),
                 Err(e) => mcp_tool_err(e),
             }
@@ -5561,6 +5683,7 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
     let watcher_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| client.clone());
     let watcher_stdout = stdout.clone();
@@ -6917,6 +7040,41 @@ mod tests {
 
         // 7. SRV-R3-C2: Signed worker token binds (agent_id, project_id, role) and overrides
         //    forged query params (`agent_role=admin&project_id=proj_b`)
+        let now = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "worker_1".into(),
+                name: "worker-1".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_w1".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj_a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("worker_1".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
         let worker_tok = sign_mcp_session_token(
             &state,
             Some("worker_1"),
@@ -7376,8 +7534,43 @@ mod tests {
             .sign_scoped_git_broker_token(&["int_github".into()]);
         drop(state1);
 
-        // Boot 2 (simulated daemon restart / upgrade): tokens from Boot 1 MUST still verify!
+        // Boot 2 (simulated daemon restart / upgrade): persisted session & tokens from Boot 1 MUST still verify!
         let state2 = make_state();
+        let now = chrono::Utc::now();
+        state2
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "agent-surviving-1".into(),
+                name: "worker-one".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_surv_1".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj-1".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("agent-surviving-1".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
         let claims = verify_mcp_session_token(&state2, &mcp_tok)
             .expect("MCP session token signed before daemon restart must remain valid");
         assert_eq!(claims.agent_id.as_deref(), Some("agent-surviving-1"));
@@ -8137,6 +8330,41 @@ mod tests {
         let mut cfg = crate::state::AppConfig::default();
         cfg.auth_mode = metrodeck_protocol::InfraAuthMode::PairingToken;
         let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "ore-2-44ddd920".into(),
+                name: "ore-2".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_ore2".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("ore-de252e01".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("ore-2-44ddd920".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
 
         let token = sign_mcp_session_token(
             &state,
@@ -8247,5 +8475,332 @@ mod tests {
             "operator_fleet_container_engine"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cap_r8_c3_h2_m3_mcp_subagent_pool_privilege_isolation_and_residency() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-pool-r8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        // Insert an Isolated worker in proj_a
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: "agt_iso_a".into(),
+                name: "Isolated Worker A".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx_ia".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj_a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("agt_iso_a".into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: Some("manual".into()),
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let worker_a = McpHttpQuery {
+            project_id: Some("proj_a".into()),
+            agent_id: Some("agt_iso_a".into()),
+            agent_name: Some("Isolated Worker A".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. MCP subagent_pool_register rejects privileged roles, spicy, and always_warm
+        for bad_args in [
+            json!({ "name": "Bad1", "role": "global_orchestrator" }),
+            json!({ "name": "Bad2", "role": "admin" }),
+            json!({ "name": "Bad3", "role": "specialist", "security_profile": "spicy" }),
+            json!({ "name": "Bad4", "role": "specialist", "residency_mode": "always_warm" }),
+        ] {
+            let r = execute_mcp_tool_direct(&state, &worker_a, "subagent_pool_register", &bad_args)
+                .await;
+            assert_eq!(r["isError"], true, "expected rejection for {bad_args}");
+        }
+
+        // 2. Isolated caller requesting guarded is capped at isolated
+        let reg_ok = execute_mcp_tool_direct(
+            &state,
+            &worker_a,
+            "subagent_pool_register",
+            &json!({
+                "name": "Safe Spec",
+                "role": "specialist",
+                "security_profile": "guarded",
+                "residency_mode": "on_demand"
+            }),
+        )
+        .await;
+        assert_eq!(reg_ok["isError"], false, "unexpected err: {reg_ok:?}");
+        let reg_body: Value =
+            serde_json::from_str(reg_ok["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reg_body["member"]["security_profile"], "isolated");
+        assert_eq!(reg_body["member"]["project_id"], "proj_a");
+
+        // 3. Cross-project IDOR & global member protection on dispatch and save_notes
+        let member_b = crate::subagent_pool::register_subagent_pool_member(
+            &state,
+            metrodeck_protocol::RegisterSubagentPoolRequest {
+                pool_id: Some("pool-b-only".into()),
+                name: "Proj B Spec".into(),
+                role: "specialist".into(),
+                description: String::new(),
+                capabilities: vec![],
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
+                security_profile: Default::default(),
+                model: None,
+                effort: None,
+                project_id: Some("proj_b".into()),
+                infra_id: None,
+                integration_id: None,
+                mcp_ids: vec![],
+                residency_mode: Default::default(),
+                warm_ttl_secs: 900,
+                auto_clear_scratch: true,
+                cold_resume_turn_threshold: 40,
+                initial_handoff_notes: None,
+                seed_from_agent_id: None,
+                seed_from_capsule_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut global_member = crate::subagent_pool::register_subagent_pool_member(
+            &state,
+            metrodeck_protocol::RegisterSubagentPoolRequest {
+                pool_id: Some("pool-global-only".into()),
+                name: "Global Spec".into(),
+                role: "specialist".into(),
+                description: String::new(),
+                capabilities: vec![],
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
+                security_profile: Default::default(),
+                model: None,
+                effort: None,
+                project_id: None,
+                infra_id: None,
+                integration_id: None,
+                mcp_ids: vec![],
+                residency_mode: Default::default(),
+                warm_ttl_secs: 900,
+                auto_clear_scratch: true,
+                cold_resume_turn_threshold: 40,
+                initial_handoff_notes: None,
+                seed_from_agent_id: None,
+                seed_from_capsule_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        global_member.active_agent_id = Some("agt_global_self".into());
+        state.store.upsert_subagent_pool_member(&global_member).unwrap();
+
+        // Worker A cannot dispatch or save_notes on proj_b or global member
+        for target_pool in [&member_b.pool_id, &global_member.pool_id] {
+            let d = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                "subagent_pool_dispatch",
+                &json!({ "pool_id": target_pool, "prompt": "hi" }),
+            )
+            .await;
+            assert_eq!(d["isError"], true, "worker_a must not dispatch {target_pool}");
+
+            let s = execute_mcp_tool_direct(
+                &state,
+                &worker_a,
+                "subagent_pool_save_notes",
+                &json!({ "pool_id": target_pool, "handoff_notes": "tamper", "hibernate_now": true }),
+            )
+            .await;
+            assert_eq!(s["isError"], true, "worker_a must not save_notes on {target_pool}");
+        }
+
+        // Global member's own active agent CAN call subagent_pool_save_notes on itself
+        let self_ctx = McpHttpQuery {
+            project_id: None,
+            agent_id: Some("agt_global_self".into()),
+            agent_name: Some("Global Spec".into()),
+            agent_role: Some("specialist".into()),
+            token: None,
+        };
+        let self_save = execute_mcp_tool_direct(
+            &state,
+            &self_ctx,
+            "subagent_pool_save_notes",
+            &json!({
+                "pool_id": global_member.pool_id,
+                "handoff_notes": "self checkpoint",
+                "snapshot_capsule": false
+            }),
+        )
+        .await;
+        assert_eq!(self_save["isError"], false, "active agent should save its own notes");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cap_r8_h3_mcp_token_ttl_liveness_shutdown_revocation_and_private_config() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-h3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = chrono::Utc::now();
+        let agent = metrodeck_protocol::AgentSessionSpec {
+            entity_id: "agt_h3_1".into(),
+            name: "H3 Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx_h3".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj_h3".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some("agt_h3_1".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(agent.clone()).unwrap();
+
+        // 1. Fresh token has rolling exp (~7 days) and verifies while active
+        let tok = sign_mcp_session_token(
+            &state,
+            Some(&agent.entity_id),
+            agent.project_id.as_deref(),
+            Some(&agent.name),
+            &agent.role,
+        );
+        let claims = verify_mcp_session_token(&state, &tok).unwrap();
+        assert!(claims.exp.is_some());
+        assert!(claims.exp.unwrap() > now.timestamp() + MCP_SESSION_TOKEN_TTL_SECS - 60);
+
+        // 2. Expired token (`exp` in the past) is rejected
+        let expired_claims = McpSessionClaims {
+            agent_id: Some(agent.entity_id.clone()),
+            project_id: agent.project_id.clone(),
+            agent_name: Some(agent.name.clone()),
+            agent_role: agent.role.clone(),
+            iat: Some(now.timestamp() - 3600),
+            exp: Some(now.timestamp() - 10),
+            jti: Some("expired-jti".into()),
+        };
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired_claims).unwrap());
+        let signing_bytes = state.mcp_signing_key_bytes();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
+        let sig_b64 = URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, payload_b64.as_bytes()).as_ref());
+        let expired_tok = format!("v1.{payload_b64}.{sig_b64}");
+        let exp_err = verify_mcp_session_token(&state, &expired_tok).unwrap_err();
+        assert!(exp_err.contains("expired"), "expected expired error, got: {exp_err}");
+
+        // 3. Claude per-session MCP config is isolated in <credentials_dir>/mcp-sessions/<id>/mcp.json
+        //    with 0700 dir & 0600 file perms, NOT in shared CLAUDE_CONFIG_DIR/mcp-sessions/
+        let shared_claude_dir = tmp.join("shared_claude");
+        std::fs::create_dir_all(&shared_claude_dir).unwrap();
+        let env_map = std::collections::BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".into(),
+            shared_claude_dir.to_string_lossy().into_owned(),
+        )]);
+        let cfg_path = crate::tmux::seed_session_mcp_config(&state, &agent, &env_map)
+            .expect("Claude MCP config path");
+        assert!(cfg_path.starts_with(state.config.credentials_dir.join("mcp-sessions")));
+        assert!(!cfg_path.starts_with(&shared_claude_dir));
+        assert!(cfg_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(cfg_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // 4. Stopped agent status immediately invalidates token
+        let mut stopped = agent.clone();
+        stopped.status = metrodeck_protocol::EntityStatus::Stopped;
+        state.store.upsert_agent_session(stopped).unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_err());
+
+        // Restore active status before testing shutdown_agent
+        state.store.upsert_agent_session(agent.clone()).unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_ok());
+
+        // 5. shutdown_agent immediately revokes MCP token AND deletes per-session MCP config dir!
+        let _ = crate::routes::api::shutdown_agent(
+            State(state.clone()),
+            axum::extract::Path(agent.entity_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(verify_mcp_session_token(&state, &tok).is_err());
+        assert!(
+            !cfg_path.exists(),
+            "per-session MCP config file must be deleted on shutdown_agent"
+        );
+        assert!(
+            !cfg_path.parent().unwrap().exists(),
+            "per-session MCP config directory must be deleted on shutdown_agent"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

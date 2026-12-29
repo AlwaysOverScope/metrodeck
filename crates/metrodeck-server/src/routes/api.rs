@@ -1577,8 +1577,11 @@ pub async fn shutdown_agent(
     }
     let existing_spec = state.store.get_agent_session(&id).ok();
 
-    // Immediately stop active watchers/queues and delete the session record so the UI sees
-    // instant deletion, then finish heavy runtime/remote/worktree teardown in the background.
+    // Immediately revoke MCP session tokens, delete per-session MCP config files, stop active
+    // watchers/queues, and delete the session record so the UI sees instant deletion, then finish
+    // heavy runtime/remote/worktree teardown in the background.
+    let _ = crate::mcp::revoke_mcp_agent_tokens(&state, &id);
+    crate::tmux::cleanup_session_mcp_config(&state, &id, existing_spec.as_ref());
     engine::clear_acp_inflight_checkpoint(&state, &id);
     crate::recovery::forget_session(&state, &id);
     engine::cancel_watcher(&id);
