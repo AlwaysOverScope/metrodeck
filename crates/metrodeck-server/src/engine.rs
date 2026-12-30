@@ -4048,7 +4048,12 @@ pub(crate) async fn has_blocking_interactive_prompt(
     spec: &AgentSessionSpec,
 ) -> bool {
     if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        return state.acp.has_pending_permission(&spec.entity_id).await;
+        if state.acp.has_pending_permission(&spec.entity_id).await {
+            return true;
+        }
+        return spec.status == EntityStatus::NeedsInput
+            && !has_pending_agent_question_or_access(state, &spec.entity_id)
+            && state.acp.live_meta(&spec.entity_id).await.is_none();
     }
     let sess_name =
         crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
@@ -4060,7 +4065,12 @@ pub(crate) async fn has_blocking_interactive_prompt(
     .await
     {
         Ok(pane) => crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some(),
-        Err(_) => false,
+        // When the pane cannot be captured (e.g. headless test or transient read error), fail
+        // closed for NeedsInput UNLESS an async MetroDeck `ask_user` / Inbox card is pending.
+        Err(_) => {
+            spec.status == EntityStatus::NeedsInput
+                && !has_pending_agent_question_or_access(state, &spec.entity_id)
+        }
     }
 }
 
