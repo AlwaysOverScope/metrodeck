@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [v0.4.4] - 2026-12-30
+
+### Chat & Queue
+
+- **Queued Prompts Keep Running While Questions Wait**: Unanswered async `ask_user` / Inbox question cards stay docked above the composer without pausing your prompt queue. Only live blocking terminal or ACP permission prompts hold the queue until answered (#366).
+
 ## [v0.4.3] - 2026-12-30
 
 ### Highlights
