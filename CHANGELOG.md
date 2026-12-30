@@ -168,6 +168,13 @@
 - **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
 - **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
 
+### Fixes
+
+- **work, composer, hotkeys**: Prevented Alt-Tabbing back or losing composer focus from accidentally spawning sessions or triggering navigation shortcuts (`WorkView.vue`, `workHotkeys.ts`):
+  - Remembered composer focus & caret position across window `blur`/`focus`, `visibilitychange`, and `<KeepAlive>` tab switches so returning to MetroDeck resumes typing right where you left off.
+  - Auto-refocused the chat prompt on printable keystrokes when focus drifted to non-interactive stage space in Chat view, and moved bare single-letter session shortcuts (`C`/`A`/`X`/`N`/`R`/`J`/`K`) to `Alt` chords (`Alt+C/A/X/N/R/J/K`) so typing normal prose can never spawn sessions.
+  - Completed `anyOverlayOpen()` / `Escape` guards to include `showModelModal`, `showSecurityModal`, `showSessionMcpsModal`, `showCapsulesModal`, `showOpenBrowserModal`, `showHotkeyHelp`, and `stageMoreOpen`.
+
 ## [v0.3.20] - 2026-12-23
 
 ### Improvements
