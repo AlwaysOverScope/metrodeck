@@ -15313,6 +15313,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       !!activeSessionOfflineInfra ||
                       activeQueuedPrompts.some((q) => Boolean(q.waiting_for_infra)),
                     status: activeSession.status,
+                    hasBlockingPrompt: Boolean(activeLiveInteractivePrompt),
                   })
                 }}
               </span>

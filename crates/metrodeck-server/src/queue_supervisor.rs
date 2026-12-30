@@ -47,6 +47,10 @@ pub(crate) struct QueueDrainInput {
     pub local_exec_enabled: bool,
     /// At least one queued item is not parked waiting on infrastructure.
     pub has_runnable_item: bool,
+    /// True when the agent's live terminal or ACP session is physically blocked on a modal
+    /// permission/trust prompt. False when `NeedsInput` is only from an async MetroDeck
+    /// `ask_user` / Inbox question card while the CLI prompt is free.
+    pub blocking_input_dialog: bool,
 }
 
 /// Whether to start the next queued prompt for this agent now.
@@ -63,19 +67,21 @@ pub(crate) fn should_drain_queue_now(input: &QueueDrainInput) -> bool {
         // conversation in order rather than racing a second one into it.
         return false;
     }
-    // `Idle` and `WaitingOnSubagents` only, deliberately.
+    // `Idle`, `WaitingOnSubagents`, and non-blocking `NeedsInput` (async `ask_user` question cards).
     //
     // In `WaitingOnSubagents`, the parent turn has already finished and only background subagents
     // or shells remain running — the CLI is sitting at its input prompt (tmux) or between turns
     // (ACP), so queued prompts and inter-agent messages can be driven immediately without waiting
     // for every background task to finish (and without cancelling them).
     //
-    // `NeedsInput` is the tempting one to include and the one that must not be: it means the agent
-    // is holding a question, and very often that question is a tool-permission or trust dialog
-    // expecting `y`. Answering it with whatever prose is next in the queue both loses the prompt
-    // and grants something nobody approved. `Working`, `Provisioning` and the error states are not
-    // ready by definition.
-    if !matches!(
+    // In `NeedsInput`, only a *live blocking modal dialog* (`blocking_input_dialog == true`, such
+    // as a tool-permission or trust prompt expecting `y`) pauses the queue. Async MetroDeck
+    // `ask_user` questions stay docked in the UI without pausing queued messages.
+    if input.status == EntityStatus::NeedsInput {
+        if input.blocking_input_dialog {
+            return false;
+        }
+    } else if !matches!(
         input.status,
         EntityStatus::Idle | EntityStatus::WaitingOnSubagents
     ) {
@@ -117,6 +123,7 @@ pub async fn run_queue_drain_pass(state: &AppState) {
     let mut effective_statuses: std::collections::HashMap<String, EntityStatus> =
         std::collections::HashMap::with_capacity(sessions.len());
     let mut waiting_parent_ready: HashSet<String> = HashSet::new();
+    let mut needs_input_ready: HashSet<String> = HashSet::new();
 
     for spec in &sessions {
         let watcher_active = crate::engine::is_agent_turn_active(&spec.entity_id);
@@ -137,6 +144,10 @@ pub async fn run_queue_drain_pass(state: &AppState) {
                 if ready {
                     waiting_parent_ready.insert(spec.entity_id.clone());
                 }
+            } else if eff == EntityStatus::NeedsInput
+                && crate::engine::is_needs_input_agent_ready_for_queue_drain(state, spec).await
+            {
+                needs_input_ready.insert(spec.entity_id.clone());
             }
         }
         effective_statuses.insert(spec.entity_id.clone(), eff);
@@ -156,10 +167,13 @@ pub async fn run_queue_drain_pass(state: &AppState) {
             .get(&spec.entity_id)
             .copied()
             .unwrap_or(spec.status);
+        let blocking_input_dialog =
+            eff_status == EntityStatus::NeedsInput && !needs_input_ready.contains(&spec.entity_id);
         let ready_to_count = !watcher_active
             && (matches!(eff_status, EntityStatus::Idle)
                 || (matches!(eff_status, EntityStatus::WaitingOnSubagents)
-                    && waiting_parent_ready.contains(&spec.entity_id)));
+                    && waiting_parent_ready.contains(&spec.entity_id))
+                || (matches!(eff_status, EntityStatus::NeedsInput) && !blocking_input_dialog));
 
         let idle_passes = if ready_to_count {
             let entry = counts.entry(spec.entity_id.clone()).or_insert(0);
@@ -181,6 +195,7 @@ pub async fn run_queue_drain_pass(state: &AppState) {
             watcher_active,
             local_exec_enabled,
             has_runnable_item,
+            blocking_input_dialog,
         };
         if !should_drain_queue_now(&input) {
             continue;
@@ -232,6 +247,7 @@ mod tests {
             watcher_active: false,
             local_exec_enabled: true,
             has_runnable_item: true,
+            blocking_input_dialog: false,
         }
     }
 
@@ -312,18 +328,31 @@ mod tests {
     }
 
     #[test]
-    fn needs_input_is_not_treated_as_drainable() {
-        // The hazard case: the agent is holding a trust or tool-permission prompt, and the next
-        // queued item is prose. Sending it answers the dialog with nonsense and loses the prompt.
+    fn needs_input_with_blocking_dialog_is_not_treated_as_drainable() {
+        // The hazard case: the agent is holding a live modal trust or tool-permission prompt,
+        // and the next queued item is prose. Sending it answers the dialog with nonsense.
         let input = QueueDrainInput {
             status: EntityStatus::NeedsInput,
+            blocking_input_dialog: true,
             ..drainable()
         };
         assert!(!should_drain_queue_now(&input));
     }
 
     #[test]
-    fn only_idle_and_waiting_on_subagents_drain_among_every_status() {
+    fn needs_input_from_async_question_without_blocking_dialog_drains_automatically() {
+        // Async MetroDeck `ask_user` / Inbox question cards stay docked in the UI while the
+        // agent's CLI prompt is completely free — queued messages must NOT pause waiting for them.
+        let input = QueueDrainInput {
+            status: EntityStatus::NeedsInput,
+            blocking_input_dialog: false,
+            ..drainable()
+        };
+        assert!(should_drain_queue_now(&input));
+    }
+
+    #[test]
+    fn only_idle_waiting_on_subagents_and_nonblocking_needs_input_drain() {
         // Stated exhaustively, so adding a status to the protocol cannot quietly opt into draining.
         let statuses = [
             EntityStatus::Unknown,
@@ -344,6 +373,7 @@ mod tests {
             );
             let input = QueueDrainInput {
                 status,
+                blocking_input_dialog: status == EntityStatus::NeedsInput,
                 ..drainable()
             };
             assert_eq!(

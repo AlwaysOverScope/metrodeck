@@ -2021,8 +2021,11 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
                             && is_waiting_on_subagents_parent_turn_ready(state, &spec)
                                 .await
                                 .0
+                    } else if spec.status == EntityStatus::NeedsInput {
+                        !is_turn_watcher_active(&aid)
+                            && is_needs_input_agent_ready_for_queue_drain(state, &spec).await
                     } else {
-                        !spec.status.is_busy() && spec.status != EntityStatus::NeedsInput
+                        !spec.status.is_busy()
                     };
                     if ready_now && dispatch_next_queued_prompt(state, &spec) {
                         drained += 1;
@@ -2808,11 +2811,20 @@ pub async fn prompt_agent_with_command_id(
             is_busy = false;
         }
     }
-    // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
-    // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
-    // any already-queued prompts. For ordinary non-immediate prompts, still never jump ahead of
-    // runnable queued prompts waiting in FIFO order.
-    let hold_for_input_dialog = explicit_queue_mode && live_needs_input;
+    // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), wait only
+    // when an actual live blocking terminal/ACP modal permission dialog is open — NOT when
+    // `NeedsInput` is merely from an async MetroDeck `ask_user` / Inbox question card while the
+    // CLI sits cleanly at its normal input prompt. Still never jump ahead of already-queued items.
+    let live_blocking_dialog = if !forwarded
+        && state.config.enable_local_agent_exec
+        && live_needs_input
+        && explicit_queue_mode
+    {
+        has_blocking_interactive_prompt(state, &spec).await
+    } else {
+        live_needs_input
+    };
+    let hold_for_input_dialog = explicit_queue_mode && live_blocking_dialog;
     let queued_snapshot = list_queued_prompts(agent_id);
     let has_pending_queue = if explicit_queue_mode {
         queued_snapshot.iter().any(|q| !q.is_held())
@@ -4004,10 +4016,6 @@ pub(crate) async fn is_waiting_on_subagents_parent_turn_ready(
         return (true, false);
     }
 
-    if has_pending_agent_question_or_access(state, &spec.entity_id) {
-        return (false, true);
-    }
-
     let sess_name =
         crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     match crate::tmux::capture_pane_plain_for(
@@ -4027,6 +4035,76 @@ pub(crate) async fn is_waiting_on_subagents_parent_turn_ready(
             (true, false)
         }
         Err(_) => (true, false),
+    }
+}
+
+/// Returns `true` ONLY when the live terminal or ACP session is physically blocked on a modal
+/// interactive permission/trust prompt (where typing queued prose would corrupt or accidentally
+/// confirm the dialog). Async MetroDeck MCP `ask_user` / Inbox question cards return `false`
+/// because the agent's CLI is sitting cleanly at its normal input prompt and can process queued
+/// messages without waiting for the question to be answered.
+pub(crate) async fn has_blocking_interactive_prompt(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> bool {
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_pending_permission(&spec.entity_id).await {
+            return true;
+        }
+        return spec.status == EntityStatus::NeedsInput
+            && !has_pending_agent_question_or_access(state, &spec.entity_id)
+            && state.acp.live_meta(&spec.entity_id).await.is_none();
+    }
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    match crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    {
+        Ok(pane) => crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some(),
+        // When the pane cannot be captured (e.g. headless test or transient read error), fail
+        // closed for NeedsInput UNLESS an async MetroDeck `ask_user` / Inbox card is pending.
+        Err(_) => {
+            spec.status == EntityStatus::NeedsInput
+                && !has_pending_agent_question_or_access(state, &spec.entity_id)
+        }
+    }
+}
+
+/// Returns `true` when an agent whose stored status is `NeedsInput` is actually ready to drain
+/// queued prompts (i.e. `NeedsInput` came from an async MCP `ask_user` / Inbox question card
+/// rather than a blocking modal CLI/ACP permission dialog, and no turn is currently running).
+pub(crate) async fn is_needs_input_agent_ready_for_queue_drain(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> bool {
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_pending_permission(&spec.entity_id).await {
+            return false;
+        }
+        return !state.acp.has_active_turn(&spec.entity_id).await;
+    }
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    match crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    {
+        Ok(pane) => {
+            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some() {
+                return false;
+            }
+            !pane_looks_busy(&pane)
+        }
+        // Without a live pane to verify, stay conservative unless we know the session only has
+        // an async MetroDeck question/access card pending.
+        Err(_) => has_pending_agent_question_or_access(state, &spec.entity_id),
     }
 }
 
@@ -4522,10 +4600,13 @@ async fn reconcile_status_and_prompt_with_pane(
         let has_runnable_queued = list_queued_prompts(&spec.entity_id)
             .iter()
             .any(|q| q.is_runnable());
+        let live_pane_blocking = pane_opt
+            .as_deref()
+            .is_some_and(|p| crate::tmux::detect_interactive_prompt_in_pane(p).is_some());
         if has_runnable_queued
             && !is_turn_watcher_active(&spec.entity_id)
             && state.config.enable_local_agent_exec
-            && !has_pending_agent_question_or_access(state, &spec.entity_id)
+            && !live_pane_blocking
             && dispatch_next_queued_prompt(state, spec)
         {
             return (EntityStatus::Working, None, pane_opt);
@@ -4878,7 +4959,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                     crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some(),
                 )
             };
-            if live_prompt_visible || has_pending_agent_question_or_access(&state, &agent_id) {
+            if live_prompt_visible {
                 return;
             }
             if looks_idle {
@@ -6585,8 +6666,9 @@ async fn run_unified_agent_turn_with_checkpoint(
                 .filter(|l| !l.is_empty())
                 .take(3)
                 .any(crate::tmux::line_ends_with_yn_prompt);
+        let blocking_input_dialog = detected_prompt.is_some() || fallback_needs_input;
         let has_pending_question = has_pending_agent_question_or_access(&state, &agent_id);
-        let needs_input = detected_prompt.is_some() || fallback_needs_input || has_pending_question;
+        let needs_input = blocking_input_dialog || has_pending_question;
 
         if let Some(ref prompt_info) = detected_prompt {
             let _ = state.store.append_event(
@@ -6657,10 +6739,11 @@ async fn run_unified_agent_turn_with_checkpoint(
             }),
         );
 
-        // If the turn completed cleanly (not awaiting permission), automatically pop and run
-        // the next user-queued prompt in FIFO order under `agent_prompt_dispatch_lock` +
-        // `watcher_gen` verification, keeping its SQLite checkpoint durable until delivered!
-        if !needs_input {
+        // If the turn completed cleanly without a blocking modal terminal prompt, automatically
+        // pop and run the next user-queued prompt in FIFO order under `agent_prompt_dispatch_lock`
+        // + `watcher_gen` verification, keeping its SQLite checkpoint durable until delivered!
+        // Async MetroDeck `ask_user` questions stay docked in chat/Inbox without pausing the queue.
+        if !blocking_input_dialog {
             let next_queued = {
                 let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
                 let _dispatch_guard = dispatch_lock.lock().await;
