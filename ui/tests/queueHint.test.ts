@@ -40,12 +40,23 @@ test('a waiting_on_subagents agent runs queued prompts automatically without wai
   assert.ok(!asksForAClick(hint), hint);
 });
 
-test('needs_input is the one state that really does wait for the human', () => {
+test('needs_input waits for the human when a live blocking permission prompt is open', () => {
   // The supervisor deliberately refuses to answer a trust or permission prompt with the next
   // queued message, so the hint must not claim this one drains by itself.
-  const hint = queueTrayHint({ status: 'needs_input' });
-  assert.ok(!promisesAutomatic(hint), hint);
-  assert.match(hint, /answer/i);
+  for (const input of [
+    { status: 'needs_input' },
+    { status: 'needs_input', hasBlockingPrompt: true },
+  ]) {
+    const hint = queueTrayHint(input);
+    assert.ok(!promisesAutomatic(hint), hint);
+    assert.match(hint, /answer/i);
+  }
+});
+
+test('needs_input from an async ask_user question card still drains automatically', () => {
+  const hint = queueTrayHint({ status: 'needs_input', hasBlockingPrompt: false });
+  assert.ok(promisesAutomatic(hint), hint);
+  assert.ok(!/waiting on your answer/i.test(hint), hint);
 });
 
 test('a stopped or errored session does not pretend a click will help', () => {

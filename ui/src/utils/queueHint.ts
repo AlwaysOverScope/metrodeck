@@ -27,6 +27,12 @@ export interface QueueHintInput {
   infraOffline?: boolean;
   /** Agent status as the UI models it (`working`, `idle`, `needs_input`, ...). */
   status?: string | null;
+  /**
+   * True when the live terminal or ACP session is physically blocked on a modal permission/trust
+   * prompt. False when `needs_input` is solely from an async MetroDeck `ask_user` / Inbox card
+   * while the CLI prompt itself is free to run queued messages.
+   */
+  hasBlockingPrompt?: boolean;
 }
 
 /** Statuses where a queued prompt cannot start, whatever anyone clicks. */
@@ -48,6 +54,9 @@ export function queueTrayHint(input: QueueHintInput): string {
     return 'Runs automatically when turn finishes · Ctrl+Enter to jump the queue';
   }
   if (status === 'needs_input') {
+    if (input.hasBlockingPrompt === false) {
+      return 'Runs automatically · Ctrl+Enter to jump the queue';
+    }
     return 'Waiting on your answer above · Ctrl+Enter to send anyway';
   }
   if (NO_TURN_AVAILABLE.has(status)) {
