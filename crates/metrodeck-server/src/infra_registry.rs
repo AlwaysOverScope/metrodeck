@@ -13704,7 +13704,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         let mounts = "\
 /dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw,relatime 0 0
-/dev/sda1 /storage3 ext4 rw,relatime 0 0
+/dev/sda1 /mnt/data ext4 rw,relatime 0 0
 /dev/loop0 /snap/core22/123 squashfs ro 0 0
 /dev/sda2 /boot/efi vfat rw 0 0
 tmpfs /run tmpfs rw 0 0
@@ -13713,7 +13713,7 @@ tmpfs /run tmpfs rw 0 0
         let local = parse_proc_mounts_local(mounts);
         assert_eq!(local.len(), 3);
         assert_eq!(local[0], ("/dev/mapper/ubuntu--vg-ubuntu--lv".into(), "/".into(), "ext4".into()));
-        assert_eq!(local[1], ("/dev/sda1".into(), "/storage3".into(), "ext4".into()));
+        assert_eq!(local[1], ("/dev/sda1".into(), "/mnt/data".into(), "ext4".into()));
         assert_eq!(local[2], ("/dev/nvme0n1p2".into(), "/mnt/my data".into(), "xfs".into()));
 
         assert_eq!(parent_block_device("sda1").as_deref(), Some("sda"));

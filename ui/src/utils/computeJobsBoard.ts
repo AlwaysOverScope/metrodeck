@@ -44,6 +44,7 @@ export interface MachineQueueLane {
   availabilityReason: string;
   activeSlots: number;
   maxConcurrentJobs: number;
+  jobPriority: number;
   slotUtilizationPct: number;
   cpuPct: number | null;
   memoryPct: number | null;
@@ -421,6 +422,7 @@ export function buildMachineLanes(
         availabilityReason: entry?.availability_reason || '',
         activeSlots,
         maxConcurrentJobs,
+        jobPriority: entry?.job_priority ?? 50,
         slotUtilizationPct,
         cpuPct,
         memoryPct,
@@ -452,7 +454,11 @@ export function buildMachineLanes(
     if (a.availRank !== b.availRank) {
       return a.availRank - b.availRank;
     }
-    // 5. Local machine ahead of ties, then alphabetical
+    // 5. Higher operator-configured job routing priority leftmost
+    if (b.lane.jobPriority !== a.lane.jobPriority) {
+      return b.lane.jobPriority - a.lane.jobPriority;
+    }
+    // 6. Local machine ahead of ties, then alphabetical
     if (a.lane.isLocal !== b.lane.isLocal) {
       return a.lane.isLocal ? -1 : 1;
     }
@@ -516,6 +522,16 @@ export function formatJobLimitsSummary(job: ComputeJobRecord): string[] {
   }
   if (job.priority && job.priority !== 'normal') {
     pills.push(`${job.priority} priority`);
+  }
+  if (typeof job.timeout_secs === 'number' && Number.isFinite(job.timeout_secs) && job.timeout_secs > 0) {
+    const mins = job.timeout_secs / 60;
+    const limitStr =
+      job.timeout_secs < 60
+        ? `${job.timeout_secs}s`
+        : Number.isInteger(mins)
+          ? `${mins}m`
+          : `${mins.toFixed(1)}m`;
+    pills.push(`limit ${limitStr}`);
   }
   if (job.cache_volume) {
     pills.push(`cache:${job.cache_volume}`);
