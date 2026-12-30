@@ -10,7 +10,7 @@ import {
 test('normalizeDiskList sorts DB disk first and falls back to legacy single disk', () => {
   const disks = normalizeDiskList({
     disks: [
-      { mount_point: '/storage3', device: 'sda1', fs_type: 'ext4', used_gb: 794, total_gb: 916, io_util_pct: 94.2, read_mb_s: 12.4, write_mb_s: 31.8, is_db_disk: false },
+      { mount_point: '/mnt/data', device: 'sda1', fs_type: 'ext4', used_gb: 794, total_gb: 916, io_util_pct: 94.2, read_mb_s: 12.4, write_mb_s: 31.8, is_db_disk: false },
       { mount_point: '/', device: 'dm-0', fs_type: 'ext4', used_gb: 65, total_gb: 107, io_util_pct: 1.2, read_mb_s: 0.2, write_mb_s: 0.8, is_db_disk: true },
     ],
   });
@@ -18,7 +18,7 @@ test('normalizeDiskList sorts DB disk first and falls back to legacy single disk
   assert.equal(disks[0].mountPoint, '/');
   assert.equal(disks[0].isDbDisk, true);
   assert.equal(disks[0].stalling, false);
-  assert.equal(disks[1].mountPoint, '/storage3');
+  assert.equal(disks[1].mountPoint, '/mnt/data');
   assert.equal(disks[1].usedPct, 87);
   assert.equal(disks[1].stalling, true);
 
@@ -45,14 +45,14 @@ test('summarizeMachineStallHealth flags disk stalling, slow DB, and daemon lag',
     event_loop_stall_ms: 6100,
     disks: [
       { mount_point: '/', used_gb: 65, total_gb: 107, io_util_pct: 3, is_db_disk: true },
-      { mount_point: '/storage3', used_gb: 842, total_gb: 916, io_util_pct: 98.4, is_db_disk: false },
+      { mount_point: '/mnt/data', used_gb: 842, total_gb: 916, io_util_pct: 98.4, is_db_disk: false },
     ],
   });
   assert.ok(stall);
   assert.equal(stall.tone, 'rose');
   assert.equal(stall.label, 'Disk stalling');
   assert.match(stall.detail, /I\/O pressure 44%/);
-  assert.match(stall.detail, /\/storage3 98% busy/);
+  assert.match(stall.detail, /\/mnt\/data 98% busy/);
   assert.match(stall.detail, /DB probe 1\.4s/);
   assert.match(stall.detail, /event-loop lag 6\.1s/);
 

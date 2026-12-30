@@ -69,6 +69,11 @@ jobs:
         shell: bash
         run: bash scripts/check-version-consistency.sh
 
+      # This repo is public: keep real home directories and personal email addresses out of it.
+      - name: Check for personal data
+        shell: bash
+        run: bash scripts/check-personal-data.sh
+
       # Pull requests must NEVER bump or alter package versions — releases are cut
       # exclusively via the manual `Cut Release` workflow (which merges directly to main).
       # Always execute the checker script from origin/${BASE_REF} so a PR cannot tamper with it.
