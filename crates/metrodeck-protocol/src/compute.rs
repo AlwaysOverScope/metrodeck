@@ -230,6 +230,13 @@ pub struct ComputeHostPolicy {
     /// Allow Tier 1 isolated VM/container/sandbox build offloading on this host.
     #[serde(default = "default_true")]
     pub allow_isolated_builds: bool,
+    /// Least-privilege gate: require explicit per-session `isolated_build` approval before
+    /// agents can run isolated builds on this host (default true: fail-closed). When disabled
+    /// by the host owner (and Strict Mode is off), agents can run isolated builds directly
+    /// without Inbox prompts while Direct SSH, Container Engine setup, Kill Switch, Pause/Away
+    /// mode, resource caps, and explicit Deny rules remain enforced.
+    #[serde(default = "default_true")]
+    pub isolated_builds_require_approval: bool,
     /// Allow Tier 2 elevated Direct SSH access requests on this host (default false: fail-closed).
     #[serde(default)]
     pub allow_direct_ssh: bool,
@@ -273,12 +280,20 @@ pub struct ComputeHostPolicy {
     /// Optional per-project persistent build cache size cap in MiB (e.g. 16384 for 16 GiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cache_mb: Option<u64>,
+    /// Operator-configured job routing priority (0..=100, default 50). Higher priority machines
+    /// are preferred first for offloaded workloads and long builds (`infra_id="auto"` / catalog ranking).
+    #[serde(default = "default_job_priority")]
+    pub job_priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_job_priority() -> u8 {
+    50
 }
 
 fn default_max_cpu_pct() -> u8 {
@@ -309,6 +324,7 @@ impl Default for ComputeHostPolicy {
             catalog_visible: true,
             catalog_requires_approval: true,
             allow_isolated_builds: true,
+            isolated_builds_require_approval: true,
             allow_direct_ssh: false,
             allow_container_network: false,
             max_cpu_pct: default_max_cpu_pct(),
@@ -323,6 +339,7 @@ impl Default for ComputeHostPolicy {
             default_container_image: None,
             preferred_container_runtime: None,
             max_cache_mb: None,
+            job_priority: default_job_priority(),
             updated_at: None,
         }
     }
@@ -473,7 +490,16 @@ pub struct ComputeCatalogEntry {
     pub authorized_tiers: Vec<ComputeAccessTier>,
     pub requires_approval_for_isolated: bool,
     pub requires_approval_for_direct_ssh: bool,
-    /// Suitability score 0..=100 accounting for headroom, availability, and requested toolchains.
+    /// Operator-configured job routing priority (0..=100, default 50; higher = preferred first).
+    #[serde(default = "default_job_priority")]
+    pub job_priority: u8,
+    /// Number of active jobs on this machine running >= 60s (helps agents avoid piling long builds onto one PC).
+    #[serde(default)]
+    pub active_long_jobs: u32,
+    /// Concise routing hint for agents (priority tier, slot load, and long-build suitability).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routing_hint: String,
+    /// Suitability score 0..=100 accounting for priority, headroom, availability, and requested toolchains.
     pub recommendation_score: u8,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -504,6 +530,13 @@ pub struct ComputeCatalogResponse {
     pub gated_station_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_infra_id: Option<String>,
+    /// Highest-priority available host recommended specifically for long builds / heavy test suites
+    /// (prefers dedicated/remote higher-priority PCs with free slots over local-pc or busy hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_for_long_builds_infra_id: Option<String>,
+    /// Plain-language routing summary for agents explaining machine priority order and long-build offloading.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routing_guidance: String,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -566,6 +599,9 @@ pub struct ComputeJobRecord {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Hard time limit in seconds enforced by the MetroDeck daemon (auto-kills process group & container on expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_cpus: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -700,6 +736,10 @@ pub struct ComputeExecRequest {
     /// Optional signed delegated approval proof attached by the coordinating daemon for remote `/infra/v1/compute/exec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_grant: Option<ComputeDelegatedGrant>,
+    /// When true with container isolation and an explicit `container_image`, remove that image
+    /// from the host after the job finishes (without `--force` so active jobs are unaffected).
+    #[serde(default)]
+    pub cleanup_image: bool,
 }
 
 fn default_exec_tier() -> ComputeAccessTier {
@@ -761,6 +801,8 @@ pub struct UpdateComputePolicyRequest {
     #[serde(default)]
     pub allow_isolated_builds: Option<bool>,
     #[serde(default)]
+    pub isolated_builds_require_approval: Option<bool>,
+    #[serde(default)]
     pub allow_direct_ssh: Option<bool>,
     #[serde(default)]
     pub allow_container_network: Option<bool>,
@@ -789,6 +831,8 @@ pub struct UpdateComputePolicyRequest {
     pub preferred_container_runtime: Option<Option<String>>,
     #[serde(default)]
     pub max_cache_mb: Option<Option<u64>>,
+    #[serde(default)]
+    pub job_priority: Option<u8>,
 }
 
 /// Summary of a persistent per-project build cache directory stored on an Operator Fleet host.
@@ -838,6 +882,12 @@ pub enum ContainerEngineAction {
     Stop,
     /// Delete the MetroDeck-managed container VM and free its disk image.
     Teardown,
+    /// List cached OCI container images currently stored on the host (read-only).
+    ListImages,
+    /// Delete one named OCI container image from the host (without `--force`).
+    RemoveImage,
+    /// Prune dangling/untagged container image layers on the host (`docker image prune -f`).
+    PruneImages,
 }
 
 impl Default for ContainerEngineAction {
@@ -854,7 +904,18 @@ impl ContainerEngineAction {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Teardown => "teardown",
+            Self::ListImages => "list_images",
+            Self::RemoveImage => "remove_image",
+            Self::PruneImages => "prune_images",
         }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Status | Self::ListImages)
+    }
+
+    pub fn is_image_cleanup(self) -> bool {
+        matches!(self, Self::RemoveImage | Self::PruneImages)
     }
 }
 
@@ -876,6 +937,9 @@ pub struct ContainerEngineRequest {
     /// Optional Colima profile name (default `"metrodeck"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Target OCI container image reference when `action == remove_image` (validated strictly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -915,6 +979,9 @@ pub struct ContainerEngineResponse {
     pub configured_memory_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_disk_gb: Option<u32>,
+    /// Cached OCI container images reported by `list_images`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     pub message: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output_tail: String,

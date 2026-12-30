@@ -58,6 +58,10 @@ import {
   resolveModelAndEffortForSubmission,
   type ModelRuntimeKey,
 } from '@/utils/modelCatalog';
+import {
+  resolveWorkHotkeyAction,
+  shouldAutoFocusComposerOnKey,
+} from '@/utils/workHotkeys';
 import { queueTrayHint } from '@/utils/queueHint';
 import { compareManualOrder, pruneManualOrder, reorderSessionKeys } from '@/utils/sessionOrder';
 import {
@@ -188,14 +192,8 @@ import {
   nextUnchangedStreak,
   shouldFetchBackgroundNow,
 } from '@/utils/backgroundPoll';
-import {
-  canStartRecall,
-  clampRecallCursor,
-  DRAFT_CURSOR,
-  moveRecallCursor,
-  queueIndexForCursor,
-  recallPositionLabel,
-} from '@/utils/queueRecall';
+import { canStartRecall } from '@/utils/queueRecall';
+import { useQueuedPromptEdit } from '@/composables/useQueuedPromptEdit';
 import { indexLatestAgentOutputs, latestOutputForSession } from '@/utils/agentOutputIndex';
 import {
   anchoredScrollTop,
@@ -479,23 +477,33 @@ function ctxSetAsDefaultSession() {
   );
 }
 
+const inFlightInterruptByAgent = new Map<string, Promise<void>>();
+
 async function interruptActiveSession(targetEntityId?: string) {
   const entityId = targetEntityId ?? activeSession.value?.entityId;
   if (!entityId || interrupting.value) return;
   interrupting.value = true;
-  try {
-    if (localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      if (localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      await app.interruptAgent(entityId);
+      if (activeSession.value?.entityId === entityId) {
+        void fetchLiveTranscript(entityId, false);
+      }
+    } catch (err) {
+      app.addToast('danger', 'Interrupt failed', String(err));
+    } finally {
+      interrupting.value = false;
+      if (inFlightInterruptByAgent.get(entityId) === run) {
+        inFlightInterruptByAgent.delete(entityId);
+      }
     }
-    await app.interruptAgent(entityId);
-    if (activeSession.value?.entityId === entityId) {
-      void fetchLiveTranscript(entityId, false);
-    }
-  } catch (err) {
-    app.addToast('danger', 'Interrupt failed', String(err));
-  } finally {
-    interrupting.value = false;
-  }
+  })();
+  inFlightInterruptByAgent.set(entityId, run);
+  await run;
 }
 
 async function ctxForkSession() {
@@ -1576,7 +1584,10 @@ function scheduleComposerResize() {
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  const changed = resizeTextareaToContent(
+    el,
+    isRecalling.value ? Math.round(window.innerHeight * 0.5) : COMPOSER_MAX_HEIGHT_PX
+  );
   if (settings.collabEnabled && collabComposerCursorPeers.value.length > 0) {
     composerCursorLayoutTick.value += 1;
   }
@@ -1597,6 +1608,58 @@ function autoResizeComposer() {
   }
 }
 
+let composerFocusedBeforeLeave = false;
+let composerSavedSelection: { start: number; end: number } | null = null;
+
+function snapshotComposerFocusIfActive() {
+  const el = composerEl.value;
+  if (el && typeof document !== 'undefined' && document.activeElement === el) {
+    composerFocusedBeforeLeave = true;
+    composerSavedSelection = {
+      start: el.selectionStart ?? el.value.length,
+      end: el.selectionEnd ?? el.value.length,
+    };
+  }
+}
+
+function restoreComposerFocusIfRemembered() {
+  if (!composerFocusedBeforeLeave) return;
+  composerFocusedBeforeLeave = false;
+  if (
+    !isWorkViewActive.value ||
+    isAndroidMobile.value ||
+    workMode.value !== 'chat' ||
+    !activeSession.value ||
+    activeVmTerminal.value ||
+    activeBrowserTab.value ||
+    anyOverlayOpen()
+  ) {
+    return;
+  }
+  const saved = composerSavedSelection;
+  composerSavedSelection = null;
+  void nextTick(() => {
+    const el = composerEl.value;
+    if (!el || anyOverlayOpen() || workMode.value !== 'chat') return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (
+      active &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      isTypingTarget(active)
+    ) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+    if (saved) {
+      const len = el.value.length;
+      const start = Math.max(0, Math.min(len, saved.start));
+      const end = Math.max(start, Math.min(len, saved.end));
+      el.setSelectionRange(start, end);
+    }
+  });
+}
+
 function focusComposerInput() {
   if (isAndroidMobile.value || workMode.value !== 'chat') return;
   void nextTick(() => {
@@ -1610,7 +1673,14 @@ function focusComposerInput() {
   });
 }
 
+/** Clicking a control that then disappears drops focus on the page, where typing hits hotkeys. */
+function returnFocusToComposer() {
+  if (document.activeElement !== composerEl.value) focusComposerInput();
+}
+
 function onComposerFocus() {
+  composerFocusedBeforeLeave = false;
+  composerSavedSelection = null;
   if (activeSession.value?.entityId) {
     app.acknowledgeSessionNotification(activeSession.value.entityId);
   }
@@ -1911,37 +1981,40 @@ function onComposerKeydown(e: KeyboardEvent) {
   const el = composerEl.value;
   const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 
-  if (e.key === 'ArrowUp' && plainKey && el) {
-    const starting = !isRecalling.value;
-    if (
-      !starting ||
-      canStartRecall({
-        value: el.value,
-        selectionStart: el.selectionStart ?? 0,
-        selectionEnd: el.selectionEnd ?? 0,
-        queueLength: recallQueue.value.length,
-      })
-    ) {
-      e.preventDefault();
-      stepQueueRecall('older');
-      return;
-    }
+  // Only from the first line (Up) or last line (Down), so the arrows still move the caret inside a
+  // long message.
+  if (
+    e.key === 'ArrowUp' &&
+    plainKey &&
+    el &&
+    canStartRecall({
+      value: el.value,
+      selectionStart: el.selectionStart ?? 0,
+      selectionEnd: el.selectionEnd ?? 0,
+      queueLength: activeQueuedPrompts.value.length,
+    }) &&
+    queueEdit.step('older')
+  ) {
+    e.preventDefault();
+    return;
   }
 
-  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
-    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
-    const afterCaret = el.value.slice(el.selectionEnd ?? 0);
-    if (!afterCaret.includes('\n')) {
-      e.preventDefault();
-      stepQueueRecall('newer');
-      return;
-    }
+  if (
+    e.key === 'ArrowDown' &&
+    plainKey &&
+    el &&
+    isRecalling.value &&
+    !el.value.slice(el.selectionEnd ?? 0).includes('\n') &&
+    queueEdit.step('newer')
+  ) {
+    e.preventDefault();
+    return;
   }
 
   if (e.key === 'Escape' && isRecalling.value) {
     e.preventDefault();
     e.stopPropagation();
-    exitQueueRecall(true);
+    queueEdit.cancel();
     return;
   }
 
@@ -1949,7 +2022,7 @@ function onComposerKeydown(e: KeyboardEvent) {
     e.preventDefault();
     // Mid-recall there is no new message to jump the queue with; save the edit instead.
     if (isRecalling.value) {
-      void saveQueueRecallEdit();
+      void queueEdit.save();
       return;
     }
     // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
@@ -1977,7 +2050,7 @@ function onComposerKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     if (isRecalling.value) {
-      void saveQueueRecallEdit();
+      void queueEdit.save();
       return;
     }
     void sendPrompt(false);
@@ -5592,6 +5665,56 @@ watch(
 let lastProcessedEventSeq = 0;
 let lastWatchedActiveEntityId: string | undefined;
 let lastWatchedActiveStatus: string | undefined;
+const TRANSCRIPT_RELEVANT_EVENT_TYPES = new Set([
+  'agent.transcript_updated',
+  'agent.output',
+  'agent.prompted',
+  'agent.status_changed',
+  'agent.interactive_prompt',
+  'agent.approval_responded',
+  'agent.interactive_prompt_cleared',
+]);
+
+let lastStreamTranscriptFetchAt = 0;
+let streamTranscriptThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleThrottledTranscriptRefresh(entityId: string) {
+  if (!isWorkViewActive.value || workMode.value !== 'chat' || isClientOffline()) return;
+  const elapsed = Date.now() - lastStreamTranscriptFetchAt;
+  if (elapsed >= 350) {
+    lastStreamTranscriptFetchAt = Date.now();
+    void fetchLiveTranscript(entityId, false);
+    return;
+  }
+  if (streamTranscriptThrottleTimer !== null) return;
+  streamTranscriptThrottleTimer = setTimeout(() => {
+    streamTranscriptThrottleTimer = null;
+    if (
+      isWorkViewActive.value &&
+      workMode.value === 'chat' &&
+      activeSession.value?.entityId === entityId &&
+      !isClientOffline()
+    ) {
+      lastStreamTranscriptFetchAt = Date.now();
+      void fetchLiveTranscript(entityId, false);
+    }
+  }, Math.max(50, 350 - elapsed));
+}
+
+// Live ephemeral `agent.transcript_updated` pings bump `app.transcriptVersions[entityId]`
+// without writing to SQLite or mutating `app.eventLog`; watch only the active session's counter.
+watch(
+  () => {
+    const eid = activeSession.value?.entityId;
+    return eid ? (app.transcriptVersions[eid] ?? 0) : 0;
+  },
+  (ver, prev) => {
+    const entityId = activeSession.value?.entityId;
+    if (!entityId || !ver || ver === prev) return;
+    scheduleThrottledTranscriptRefresh(entityId);
+  }
+);
+
 watch(
   [
     () => app.eventLog.length,
@@ -5622,7 +5745,9 @@ watch(
         if (latest.entity_id !== entityId) {
           continue;
         }
-        hasRelevantEventForActive = true;
+        if (TRANSCRIPT_RELEVANT_EVENT_TYPES.has(latest.event_type)) {
+          hasRelevantEventForActive = true;
+        }
         if (!latest.payload || typeof latest.payload !== 'object') {
           continue;
         }
@@ -6084,8 +6209,9 @@ const composerCtrlCue = computed(() =>
 );
 
 function handleComposerSubmit() {
+  returnFocusToComposer();
   if (isRecalling.value) {
-    void saveQueueRecallEdit();
+    void queueEdit.save();
     return;
   }
   const cue = composerCtrlCue.value;
@@ -6181,6 +6307,21 @@ function onKeyDown(e: KeyboardEvent) {
     showResourceModal.value = false;
     return;
   }
+  if (e.key === 'Escape' && showModelModal.value) {
+    e.preventDefault();
+    showModelModal.value = false;
+    return;
+  }
+  if (e.key === 'Escape' && showSecurityModal.value) {
+    e.preventDefault();
+    showSecurityModal.value = false;
+    return;
+  }
+  if (e.key === 'Escape' && showHotkeyHelp.value) {
+    e.preventDefault();
+    showHotkeyHelp.value = false;
+    return;
+  }
   if (e.key === 'Escape' && showVoicePopover.value) {
     e.preventDefault();
     showVoicePopover.value = false;
@@ -6192,17 +6333,7 @@ function onKeyDown(e: KeyboardEvent) {
     workMode.value === 'chat' &&
     activeSession.value?.status === 'working' &&
     activeSession.value?.entityId &&
-    !showSpawnModal.value &&
-    !showProjectModal.value &&
-    !showResourceModal.value &&
-    !showHookGitModal.value &&
-    !showVoicePopover.value &&
-    !showRenameModal.value &&
-    !showNotesDrawer.value &&
-    !inspectingResource.value &&
-    // This handler is capture-phase, so without these an Escape meant to dismiss the command
-    // palette or back out of editing a queued prompt would kill a running turn on its way there.
-    !app.commandPaletteOpen &&
+    !anyOverlayOpen() &&
     !isRecalling.value
   ) {
     e.preventDefault();
@@ -6214,24 +6345,6 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     railOpen.value = !railOpen.value;
     return;
-  }
-
-  // --- Session hotkeys ---
-  // Alt-chords work even mid-sentence, because switching sessions while composing is the one
-  // thing you want constantly. Everything else is a bare key and only fires when you are not
-  // typing, which is how ClawTree's sidebar keys feel without stealing characters here.
-  if (e.altKey && !e.ctrlKey && !e.metaKey) {
-    const k = e.key.toLowerCase();
-    if (k === 'arrowdown' || k === 'j') {
-      e.preventDefault();
-      stepSession(1);
-      return;
-    }
-    if (k === 'arrowup' || k === 'k') {
-      e.preventDefault();
-      stepSession(-1);
-      return;
-    }
   }
 
   if (
@@ -6250,49 +6363,64 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 
-  if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (anyOverlayOpen()) return;
-
-  switch (e.key) {
-    case 'c':
-    case 'C':
-      e.preventDefault();
-      void quickSpawn('claude', e.shiftKey);
-      return;
-    case 'a':
-    case 'A':
-      e.preventDefault();
-      void quickSpawn('agy', e.shiftKey);
-      return;
-    case 'x':
-    case 'X':
-      e.preventDefault();
-      void quickSpawn('codex', e.shiftKey);
-      return;
-    case 'n':
-      e.preventDefault();
-      openSpawnModal();
-      return;
-    case 'r':
-      if (!activeSession.value || (!activeSession.value.entityId && !activeSession.value.pending)) return;
-      e.preventDefault();
-      openRenameModal(activeSession.value);
-      return;
-    case 'j':
-      e.preventDefault();
-      stepSession(1);
-      return;
-    case 'k':
-      e.preventDefault();
-      stepSession(-1);
-      return;
-    case '?':
-      e.preventDefault();
-      showHotkeyHelp.value = !showHotkeyHelp.value;
-      return;
-    default:
-      break;
+  // --- Session hotkeys (Alt-chords only; bare single-letter keys never spawn sessions) ---
+  const targetIsTyping =
+    isTypingTarget(e.target) ||
+    (typeof document !== 'undefined' && isTypingTarget(document.activeElement));
+  const overlayOpen = anyOverlayOpen();
+  const hasActive = Boolean(
+    activeSession.value && (activeSession.value.entityId || activeSession.value.pending)
+  );
+  const chordAction = resolveWorkHotkeyAction(e, {
+    isTypingTarget: targetIsTyping,
+    overlayOpen,
+    hasActiveSession: hasActive,
+  });
+  if (chordAction) {
+    e.preventDefault();
+    switch (chordAction.type) {
+      case 'step_session':
+        stepSession(chordAction.delta);
+        return;
+      case 'quick_spawn':
+        void quickSpawn(chordAction.runtime, chordAction.spicy);
+        return;
+      case 'open_spawn_modal':
+        openSpawnModal();
+        return;
+      case 'rename_active':
+        if (activeSession.value) openRenameModal(activeSession.value);
+        return;
+      case 'toggle_help':
+        showHotkeyHelp.value = !showHotkeyHelp.value;
+        return;
+    }
   }
+
+  // If focus dropped out of the chat prompt (e.g. after Alt-Tabbing back in WebView2 or clicking
+  // non-interactive chat space), typing any printable character automatically focuses the prompt
+  // so the keystroke lands in your message instead of getting lost.
+  if (
+    composerEl.value &&
+    shouldAutoFocusComposerOnKey(e, {
+      workMode: workMode.value,
+      hasActiveSession: Boolean(activeSession.value),
+      isMobile: isAndroidMobile.value,
+      overlayOpen,
+      hasAuxiliaryPaneOpen: Boolean(activeVmTerminal.value || activeBrowserTab.value),
+      isTypingTarget: targetIsTyping,
+      isInteractiveControlTarget:
+        isInteractiveControlTarget(e.target) ||
+        (typeof document !== 'undefined' && isInteractiveControlTarget(document.activeElement)),
+      hasDomSelection: hasActiveDomSelection(),
+    })
+  ) {
+    composerEl.value.focus({ preventScroll: true });
+    return;
+  }
+
+  if (targetIsTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (overlayOpen) return;
 
   if (isVoiceExtensionEnabled.value && activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
     e.preventDefault();
@@ -6322,6 +6450,14 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
 }
 
+function isInteractiveControlTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(
+    el.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], [role="option"], summary, .xterm')
+  );
+}
+
 /** Any modal/drawer owns the keyboard while it is up. */
 function anyOverlayOpen(): boolean {
   return Boolean(
@@ -6332,6 +6468,12 @@ function anyOverlayOpen(): boolean {
       showHookGitModal.value ||
       showRenameModal.value ||
       showSecurityModal.value ||
+      showModelModal.value ||
+      showSessionMcpsModal.value ||
+      showCapsulesModal.value ||
+      showOpenBrowserModal.value ||
+      showHotkeyHelp.value ||
+      stageMoreOpen.value ||
       showVoicePopover.value ||
       showNotesDrawer.value ||
       lightboxImageUrl.value ||
@@ -6342,26 +6484,25 @@ function anyOverlayOpen(): boolean {
   );
 }
 
-/** Rows for the `?` cheat sheet. An empty `keys` marks a section heading. */
+/** Rows for the shortcut cheat sheet (`Ctrl / ⌘ + /` or `Alt + /`). An empty `keys` marks a section heading. */
 const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
   { keys: '', label: 'Start a session' },
-  { keys: 'C', label: 'Claude Code' },
-  { keys: 'A', label: 'Gemini AGY' },
-  { keys: 'X', label: 'Codex' },
-  { keys: 'Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
-  { keys: 'N', label: 'New session panel (pick machine, security…)' },
+  { keys: 'Alt + C', label: 'Claude Code' },
+  { keys: 'Alt + A', label: 'Gemini AGY' },
+  { keys: 'Alt + X', label: 'Codex' },
+  { keys: 'Alt + Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
+  { keys: 'Alt + N', label: 'New session panel (pick machine, model, security…)' },
   { keys: '', label: 'Move around' },
   { keys: 'Ctrl / ⌘ + K', label: 'Command palette — search everything' },
-  { keys: 'Alt + ↑ / ↓', label: 'Previous / next session (works while typing)' },
-  { keys: 'J / K', label: 'Next / previous session' },
+  { keys: 'Alt + ↑ / ↓  ·  Alt + J / K', label: 'Previous / next session (works while typing)' },
   { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
   { keys: '', label: 'This session' },
-  { keys: 'R', label: 'Rename active session' },
+  { keys: 'Alt + R', label: 'Rename active session' },
   { keys: 'F2', label: 'Rename hovered session or project' },
   { keys: 'Esc', label: 'Interrupt the current turn' },
   { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
   { keys: '↑ at the top', label: 'Edit a queued message  ·  ↑↓ to browse, Esc to cancel' },
-  { keys: '?', label: 'Show or hide this list' },
+  { keys: 'Ctrl / ⌘ + /', label: 'Show or hide this list' },
 ];
 
 function onKeyUp(e: KeyboardEvent) {
@@ -6375,12 +6516,17 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  snapshotComposerFocusIfActive();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   if (hotkeyHeld.value || (settings.voiceMode === 'hold' && recordingVoice.value)) {
     stopVoice();
   }
   hotkeyHeld.value = false;
+}
+
+function onWindowFocus() {
+  restoreComposerFocusIfRemembered();
 }
 
 // --- Active Goal State & /goal Support ---
@@ -6519,8 +6665,8 @@ function desiredPollIntervalMs(): number {
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    if (liveSse) return mobile ? 2500 : 1500;
-    return 1500;
+    if (liveSse) return mobile ? 6000 : 5000;
+    return 2000;
   }
   if (st === 'needs_input') {
     return liveSse ? 6000 : 3500;
@@ -6616,12 +6762,14 @@ function handleWorkResumeSync() {
 
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    snapshotComposerFocusIfActive();
     lastWorkAwayAt = Date.now();
     flushCurrentDraft();
     clearTranscriptPoll();
     return;
   }
   handleWorkResumeSync();
+  restoreComposerFocusIfRemembered();
 }
 
 function onWindowOnline() {
@@ -6660,6 +6808,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
   window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('focus', onWindowFocus);
   window.addEventListener('paste', onWindowPaste);
   window.addEventListener('online', onWindowOnline);
   window.addEventListener('beforeunload', onWindowBeforeUnload);
@@ -6733,9 +6882,11 @@ onActivated(() => {
   ) {
     requestSessionScrollRestore(selectedKey.value);
   }
+  restoreComposerFocusIfRemembered();
 });
 
 onDeactivated(() => {
+  snapshotComposerFocusIfActive();
   lastWorkAwayAt = Date.now();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
@@ -6786,6 +6937,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeyDown, true);
   window.removeEventListener('keyup', onKeyUp, true);
   window.removeEventListener('blur', onWindowBlur);
+  window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('paste', onWindowPaste);
   window.removeEventListener('online', onWindowOnline);
   window.removeEventListener('beforeunload', onWindowBeforeUnload);
@@ -7100,7 +7252,6 @@ watch(selectedKey, async (nextKey, prevKey) => {
   }
   showDetails.value = false;
   pastedImages.value = [];
-  editingQueueId.value = null;
   editingPendingId.value = null;
 
   await loadDraftIntoComposer(nextKey);
@@ -7110,7 +7261,7 @@ watch(promptText, (val) => {
   void nextTick(() => autoResizeComposer());
   // Mid-recall the composer holds a QUEUED prompt, not your draft. Persisting it would
   // overwrite the draft you stashed and show the queued text as the rail's "typing" preview.
-  // `exitQueueRecall` clears the cursor before restoring the draft, so the restore still lands.
+  // Closing the editor clears `isRecalling` before restoring the draft, so the restore still lands.
   if (suppressDraftWatch || isRecalling.value || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
   hydratedDraftKey = sessionKey;
@@ -8979,9 +9130,6 @@ interface UnifiedQueuedPrompt extends QueuedPromptItem {
 
 const sendingQueueIds = ref<Set<string>>(new Set());
 const queueSendChainByAgent = new Map<string, Promise<void>>();
-const editingQueueId = ref<string | null>(null);
-const editingQueueDraft = ref('');
-const savingQueueEdit = ref(false);
 
 const editingPendingId = ref<string | null>(null);
 const editingPendingDraft = ref('');
@@ -9110,11 +9258,18 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   // Immediately mark this item as sending so spamming Send Now across multiple items reacts
   // visibly on EVERY clicked item while serializing delivery in click order per agent.
   setQueueItemSending(item.id, true);
+  returnFocusToComposer();
 
   const prevChain = queueSendChainByAgent.get(entityId) ?? Promise.resolve();
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      // If a Stop/Esc interrupt is still in flight for this session, wait for it before firing
+      // Send Now so the lagging POST /interrupt cannot overtake and cancel the newly sent item.
+      const pendingInterrupt = inFlightInterruptByAgent.get(entityId);
+      if (pendingInterrupt) {
+        await pendingInterrupt;
+      }
       const previousQueue = [...(app.agentQueues[entityId] ?? [])];
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
@@ -9231,20 +9386,15 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
 
 function startEditQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (sendingQueueIds.value.has(item.id)) return;
-  editingQueueId.value = item.id;
-  editingQueueDraft.value = item.prompt;
+  void queueEdit.begin(item);
 }
 
-function cancelEditQueuedPrompt() {
-  editingQueueId.value = null;
-  editingQueueDraft.value = '';
-}
-
-async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
+/** Resolves false when the edit did not reach the queue. */
+async function saveEditQueuedPrompt(
+  item: UnifiedQueuedPrompt,
+  nextPrompt: string
+): Promise<boolean> {
   const entityId = activeSession.value?.entityId;
-  const nextPrompt = editingQueueDraft.value.trim();
-  if (!nextPrompt || savingQueueEdit.value) return;
-  savingQueueEdit.value = true;
   try {
     if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
       const res = updatePendingSpawnPrompt(
@@ -9256,8 +9406,7 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
       if (res.updated) {
         pendingSpawns.value = res.list;
       }
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
     if (item.origin === 'offline_outbox' && item.outboxCommandId) {
       const entry = app.outbox.find((e) => e.command.command_id === item.outboxCommandId);
@@ -9269,10 +9418,9 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         }
         await durableStorage.upsertOutboxEntry(entry);
       }
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
-    if (!entityId) return;
+    if (!entityId) return false;
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
@@ -9281,8 +9429,7 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         ),
         { replaceOptimistic: true }
       );
-      cancelEditQueuedPrompt();
-      return;
+      return true;
     }
     const resp = await workAuthorizedFetch(
       `/api/v1/agents/${encodeURIComponent(entityId)}/queue/${encodeURIComponent(item.id)}`,
@@ -9299,28 +9446,24 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditQueuedPrompt();
     } else if (resp.status === 404 || resp.status === 405) {
       // Fallback for daemons without PATCH: revoke + re-queue
       await app.deleteQueuedPrompt(entityId, item.id);
       await app.promptAgent(entityId, { prompt: nextPrompt, source: 'workspace' });
-      cancelEditQueuedPrompt();
       void fetchLiveTranscript(entityId, false);
     } else {
       throw new Error(`Update queued prompt failed (${resp.status})`);
     }
+    return true;
   } catch (err) {
     app.addToast('danger', 'Could not edit queued message', err instanceof Error ? err.message : String(err));
-  } finally {
-    savingQueueEdit.value = false;
+    return false;
   }
 }
 
 async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (sendingQueueIds.value.has(item.id)) return;
-  if (editingQueueId.value === item.id) {
-    cancelEditQueuedPrompt();
-  }
+  returnFocusToComposer();
   if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
     const res = removePendingSpawnPrompt(pendingSpawns.value, item.pendingSpawnKey, item.id);
     if (res.updated) {
@@ -9356,100 +9499,55 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
 }
 
 /**
- * Walking back through queued prompts from the composer, shell-history style.
- *
- * Up at the top of the composer pulls the most recently queued prompt in to be edited in place;
- * Up again reaches the one before it; Down walks back out to whatever you were typing. Enter
- * saves the edit to the queue rather than sending a new message, so the prompt keeps its place in
- * the running order — pulling it out and re-queueing it would send it to the back.
+ * Editing queued prompts in the composer, opened from the queue tray, a queued bubble, or by
+ * pressing Up at the top of the composer. Enter saves the edit to the queue rather than sending a
+ * new message, and the prompt keeps its place in the running order.
  */
-const recallCursor = ref(DRAFT_CURSOR);
+const recallItemId = ref<string | null>(null);
 const recallStashedDraft = ref('');
-
-const recallQueue = computed(() => activeQueuedPrompts.value);
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
-const recalledQueueItem = computed(() => {
-  const index = queueIndexForCursor(recallCursor.value, recallQueue.value.length);
-  return index === null ? null : (recallQueue.value[index] ?? null);
+const isRecalling = computed(() => recallItemId.value !== null);
+const queueEdit = useQueuedPromptEdit<UnifiedQueuedPrompt>({
+  editingId: recallItemId,
+  stashedDraft: recallStashedDraft,
+  text: promptText,
+  queue: () => activeQueuedPrompts.value,
+  scope: () => selectedKey.value,
+  canHold: (item) => item.origin === 'server' && !item.id.startsWith('opt-q-'),
+  setHold: (item, hold) => app.holdQueuedPrompt(item.agent_id, item.id, hold),
+  save: saveEditQueuedPrompt,
+  remove: removeQueuedPrompt,
+  focus: (where) => {
+    void nextTick(() => {
+      autoResizeComposer();
+      // Closing the editor on a phone should not pop the keyboard back up.
+      if (where === 'closed') return focusComposerInput();
+      const el = composerEl.value;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      const caret = where === 'start' ? 0 : el.value.length;
+      el.setSelectionRange(caret, caret);
+      el.scrollTop = where === 'start' ? 0 : el.scrollHeight;
+    });
+  },
+  onGone: (kept) => {
+    app.addToast(
+      'info',
+      'That queued message is gone',
+      kept
+        ? 'It was sent or removed before you saved. Your edit is still in the prompt box.'
+        : 'It was sent or removed while you had it open.'
+    );
+  },
 });
-const recallLabel = computed(() => recallPositionLabel(recallCursor.value, recallQueue.value.length));
+const { item: recalledQueueItem, label: recallLabel, holdState: queueHoldState } = queueEdit;
 
-function exitQueueRecall(restoreDraft: boolean) {
-  if (!isRecalling.value) return;
-  recallCursor.value = DRAFT_CURSOR;
-  if (restoreDraft) {
-    promptText.value = recallStashedDraft.value;
-  }
-  recallStashedDraft.value = '';
-  void nextTick(() => {
-    autoResizeComposer();
-    focusComposerInput();
-  });
+function isHeldElsewhere(item: UnifiedQueuedPrompt): boolean {
+  return (
+    recallItemId.value !== item.id &&
+    Boolean(item.held_until) &&
+    Date.parse(item.held_until ?? '') > Date.now()
+  );
 }
-
-function stepQueueRecall(direction: 'older' | 'newer') {
-  const queue = recallQueue.value;
-  if (!isRecalling.value) {
-    // Entering recall: keep the draft so Down can hand it back untouched.
-    recallStashedDraft.value = promptText.value;
-  }
-  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
-  if (next === recallCursor.value) return;
-  recallCursor.value = next;
-  if (next === DRAFT_CURSOR) {
-    exitQueueRecall(true);
-    return;
-  }
-  const index = queueIndexForCursor(next, queue.length);
-  promptText.value = index === null ? '' : (queue[index]?.prompt ?? '');
-  void nextTick(() => {
-    autoResizeComposer();
-    const el = composerEl.value;
-    if (!el) return;
-    // Caret at the top so another Up keeps walking back instead of moving within the text.
-    el.setSelectionRange(0, 0);
-  });
-}
-
-async function saveQueueRecallEdit() {
-  const item = recalledQueueItem.value;
-  const next = promptText.value.trim();
-  if (!item) {
-    exitQueueRecall(false);
-    return;
-  }
-  if (!next) {
-    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
-    await removeQueuedPrompt(item);
-    exitQueueRecall(true);
-    return;
-  }
-  if (next !== item.prompt) {
-    editingQueueDraft.value = next;
-    await saveEditQueuedPrompt(item);
-  }
-  exitQueueRecall(true);
-}
-
-// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
-watch(
-  () => recallQueue.value.length,
-  (length) => {
-    if (!isRecalling.value) return;
-    const clamped = clampRecallCursor(recallCursor.value, length);
-    if (clamped === recallCursor.value) return;
-    if (clamped === DRAFT_CURSOR) {
-      exitQueueRecall(true);
-      return;
-    }
-    recallCursor.value = clamped;
-  }
-);
-
-// Switching away abandons the recall rather than carrying it to the next session's queue.
-watch(selectedKey, () => {
-  if (isRecalling.value) exitQueueRecall(false);
-});
 
 function startEditPendingBubble(id: string, text: string) {
   editingPendingId.value = id;
@@ -9480,8 +9578,7 @@ async function saveEditPendingBubble(commandId: string) {
     (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(editingPendingDraft.value)
   );
   if (matchQ) {
-    editingQueueDraft.value = nextText;
-    await saveEditQueuedPrompt(matchQ);
+    await saveEditQueuedPrompt(matchQ, nextText);
   }
   cancelEditPendingBubble();
 }
@@ -9730,6 +9827,12 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    // If an interrupt for this session is still in flight, wait for it to finish before firing
+    // POST /prompt so the interrupt cannot overtake and cancel the brand-new message.
+    const pendingInterrupt = inFlightInterruptByAgent.get(targetId);
+    if (pendingInterrupt) {
+      await pendingInterrupt;
+    }
     delete locallySettledIdleFp[targetId];
     suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
@@ -12753,7 +12856,6 @@ async function submitProject() {
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
     showProjectModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -12761,60 +12863,11 @@ async function submitProject() {
   }
 }
 
-// Active Project Git Status & Quick Actions (Fetch / Pull / Push / Hook up Git)
-const projectGitStatus = ref<GitStatusResponse | null>(null);
+// Active Project Git Quick Actions (Hook up Git modal)
 const gitBusyAction = ref<'status' | 'fetch' | 'pull' | 'push' | 'init' | null>(null);
 const showHookGitModal = ref(false);
 const hookGitForm = ref<ProjectGitFormState>(createDefaultGitFormState('clone'));
 const hookGitError = ref<string | null>(null);
-
-async function refreshProjectGitStatus() {
-  const pid = activeProject.value?.id;
-  if (!pid || pid.startsWith('offline_') || app.syncState === 'offline') {
-    projectGitStatus.value = null;
-    return;
-  }
-  try {
-    projectGitStatus.value = await app.projectGitStatus(pid);
-  } catch {
-    projectGitStatus.value = null;
-  }
-}
-
-watch(
-  [() => activeProject.value?.id, () => activeProject.value?.workspace_seed],
-  () => {
-    if (!isWorkViewActive.value) return;
-    void refreshProjectGitStatus();
-  },
-  { immediate: true }
-);
-
-async function runProjectGitAction(action: 'fetch' | 'pull' | 'push') {
-  const pid = activeProject.value?.id;
-  if (!pid || gitBusyAction.value) return;
-  gitBusyAction.value = action;
-  try {
-    if (action === 'fetch') await app.projectGitFetch(pid);
-    else if (action === 'pull') await app.projectGitPull(pid);
-    else await app.projectGitPush(pid);
-    await refreshProjectGitStatus();
-  } catch (err) {
-    app.addToast(
-      'danger',
-      `Git ${action} failed`,
-      err instanceof Error ? err.message : String(err)
-    );
-  } finally {
-    gitBusyAction.value = null;
-  }
-}
-
-function openHookGitModal() {
-  hookGitForm.value = createDefaultGitFormState('clone');
-  hookGitError.value = null;
-  showHookGitModal.value = true;
-}
 
 async function submitHookGit() {
   const pid = activeProject.value?.id;
@@ -12825,7 +12878,6 @@ async function submitHookGit() {
   try {
     await app.projectGitInit(pid, setup);
     showHookGitModal.value = false;
-    await refreshProjectGitStatus();
   } catch (err) {
     hookGitError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -15272,169 +15324,149 @@ async function quickApproveSessionReview(approvalId: string) {
                 :key="qItem.id"
                 class="t3-queue-item"
                 :class="{
-                  't3-queue-item--editing':
-                    editingQueueId === qItem.id || recalledQueueItem?.id === qItem.id,
+                  't3-queue-item--editing': recalledQueueItem?.id === qItem.id,
                   't3-queue-item--sending': sendingQueueIds.has(qItem.id),
                 }"
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                <form
-                  v-if="editingQueueId === qItem.id"
-                  class="t3-queue-edit-form"
-                  @submit.prevent="saveEditQueuedPrompt(qItem)"
+                <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                <span v-if="recalledQueueItem?.id === qItem.id" class="ae-pill ae-pill--amber t3-queue-pill">
+                  editing
+                </span>
+                <span
+                  v-else-if="isHeldElsewhere(qItem)"
+                  class="ae-pill ae-pill--muted t3-queue-pill"
+                  title="Being edited on another screen. It will send once that edit is finished."
                 >
-                  <input
-                    v-model="editingQueueDraft"
-                    type="text"
-                    class="ae-input t3-queue-edit-input"
-                    @keydown.escape.prevent="cancelEditQueuedPrompt"
-                  />
+                  paused
+                </span>
+                <span
+                  v-else-if="qItem.origin === 'pending_spawn'"
+                  class="ae-pill ae-pill--amber"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  starting…
+                </span>
+                <span
+                  v-else-if="qItem.origin === 'offline_outbox'"
+                  class="ae-pill"
+                  :class="
+                    qItem.outboxStranded
+                      ? 'ae-pill--amber'
+                      : qItem.outboxStatus === 'failed'
+                        ? 'ae-pill--rose'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'ae-pill--violet'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'ae-pill--blue'
+                            : 'ae-pill--amber'
+                  "
+                  :title="
+                    qItem.outboxStranded
+                      ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
+                      : qItem.outboxStatus === 'ambiguous_retry'
+                        ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
+                        : undefined
+                  "
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  {{
+                    qItem.outboxStranded
+                      ? 'other server'
+                      : qItem.outboxStatus === 'failed'
+                        ? 'send failed'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'verifying'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'sending…'
+                            : 'offline'
+                  }}
+                </span>
+                <span
+                  v-else-if="qItem.waiting_for_infra"
+                  class="ae-pill ae-pill--amber"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  waiting for machine
+                </span>
+                <div v-if="recalledQueueItem?.id !== qItem.id" class="t3-queue-actions">
                   <button
-                    type="submit"
-                    class="ae-btn ae-btn--primary ae-btn--xs"
-                    :disabled="savingQueueEdit || !editingQueueDraft.trim()"
+                    v-if="
+                      qItem.origin !== 'pending_spawn' &&
+                      !qItem.outboxStranded &&
+                      (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
+                    "
+                    type="button"
+                    class="t3-queue-send-btn"
+                    :class="{
+                      't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id),
+                      't3-queue-send-btn--armed':
+                        composerCtrlCue.target.kind === 'queued' &&
+                        composerCtrlCue.target.id === qItem.id,
+                    }"
+                    :disabled="sendingQueueIds.has(qItem.id)"
+                    :title="
+                      qItem.outboxStatus === 'failed'
+                        ? 'Retry sending queued prompt'
+                        : activeSessionTransport === 'acp'
+                          ? 'Push into active turn without interrupting'
+                          : 'Interrupt current turn & send immediately'
+                    "
+                    @click="quickSendQueuedPrompt(qItem)"
                   >
-                    {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                    <span
+                      v-if="sendingQueueIds.has(qItem.id)"
+                      class="t3-inline-spinner"
+                      aria-hidden="true"
+                    />
+                    <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                      <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    </svg>
+                    <span>
+                      <template v-if="sendingQueueIds.has(qItem.id)">Sending…</template>
+                      <template v-else-if="qItem.outboxStatus === 'failed'">Retry</template>
+                      <template v-else>
+                        Send now<span class="t3-queue-send-hint"> (Ctrl+Enter sends the newest)</span>
+                      </template>
+                    </span>
+                  </button>
+                  <button
+                    v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
+                    type="button"
+                    class="t3-queue-icon-btn"
+                    :disabled="sendingQueueIds.has(qItem.id)"
+                    title="Edit in the prompt box"
+                    aria-label="Edit queued prompt"
+                    @click="startEditQueuedPrompt(qItem)"
+                  >
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                    </svg>
                   </button>
                   <button
                     type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--xs"
-                    @click="cancelEditQueuedPrompt"
-                  >
-                    Cancel
-                  </button>
-                </form>
-
-                <template v-else>
-                  <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                  <span
-                    v-if="qItem.origin === 'pending_spawn'"
-                    class="ae-pill ae-pill--amber"
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
-                  >
-                    starting…
-                  </span>
-                  <span
-                    v-else-if="qItem.origin === 'offline_outbox'"
-                    class="ae-pill"
-                    :class="
-                      qItem.outboxStranded
-                        ? 'ae-pill--amber'
-                        : qItem.outboxStatus === 'failed'
-                          ? 'ae-pill--rose'
-                          : qItem.outboxStatus === 'ambiguous_retry'
-                            ? 'ae-pill--violet'
-                            : qItem.outboxStatus === 'in_flight'
-                              ? 'ae-pill--blue'
-                              : 'ae-pill--amber'
-                    "
+                    class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                    :disabled="sendingQueueIds.has(qItem.id)"
                     :title="
                       qItem.outboxStranded
-                        ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
-                        : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
-                          : undefined
+                        ? 'Discard stranded outbox entry'
+                        : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                          ? 'Discard from outbox (may have already reached server)'
+                          : 'Revoke from queue'
                     "
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                    :aria-label="
+                      qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                        ? 'Discard outbox prompt'
+                        : 'Revoke queued prompt'
+                    "
+                    @click="removeQueuedPrompt(qItem)"
                   >
-                    {{
-                      qItem.outboxStranded
-                        ? 'other server'
-                        : qItem.outboxStatus === 'failed'
-                          ? 'send failed'
-                          : qItem.outboxStatus === 'ambiguous_retry'
-                            ? 'verifying'
-                            : qItem.outboxStatus === 'in_flight'
-                              ? 'sending…'
-                              : 'offline'
-                    }}
-                  </span>
-                  <span
-                    v-else-if="qItem.waiting_for_infra"
-                    class="ae-pill ae-pill--amber"
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
-                  >
-                    waiting for machine
-                  </span>
-                  <div class="t3-queue-actions">
-                    <button
-                      v-if="
-                        qItem.origin !== 'pending_spawn' &&
-                        !qItem.outboxStranded &&
-                        (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
-                      "
-                      type="button"
-                      class="t3-queue-send-btn"
-                      :class="{
-                        't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id),
-                        't3-queue-send-btn--armed':
-                          composerCtrlCue.target.kind === 'queued' &&
-                          composerCtrlCue.target.id === qItem.id,
-                      }"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      :title="
-                        qItem.outboxStatus === 'failed'
-                          ? 'Retry sending queued prompt'
-                          : activeSessionTransport === 'acp'
-                            ? 'Push into active turn without interrupting'
-                            : 'Interrupt current turn & send immediately'
-                      "
-                      @click="quickSendQueuedPrompt(qItem)"
-                    >
-                      <span
-                        v-if="sendingQueueIds.has(qItem.id)"
-                        class="t3-inline-spinner"
-                        aria-hidden="true"
-                      />
-                      <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
-                        <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                      </svg>
-                      <span>
-                        <template v-if="sendingQueueIds.has(qItem.id)">Sending…</template>
-                        <template v-else-if="qItem.outboxStatus === 'failed'">Retry</template>
-                        <template v-else>
-                          Send now<span class="t3-queue-send-hint"> (Ctrl+Enter sends the newest)</span>
-                        </template>
-                      </span>
-                    </button>
-                    <button
-                      v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
-                      type="button"
-                      class="t3-queue-icon-btn"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      title="Edit queued prompt inline"
-                      aria-label="Edit queued prompt"
-                      @click="startEditQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      class="t3-queue-icon-btn t3-queue-icon-btn--danger"
-                      :disabled="sendingQueueIds.has(qItem.id)"
-                      :title="
-                        qItem.outboxStranded
-                          ? 'Discard stranded outbox entry'
-                          : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
-                            ? 'Discard from outbox (may have already reached server)'
-                            : 'Revoke from queue'
-                      "
-                      :aria-label="
-                        qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
-                          ? 'Discard outbox prompt'
-                          : 'Revoke queued prompt'
-                      "
-                      @click="removeQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                      </svg>
-                    </button>
-                  </div>
-                </template>
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -15447,13 +15479,31 @@ async function quickApproveSessionReview(approvalId: string) {
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
           >
-            <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+            <!-- Editing a queued prompt: Enter saves it, it does not send -->
             <div v-if="isRecalling" class="t3-recall-bar">
               <span class="t3-recall-bar__dot" aria-hidden="true" />
               <span class="t3-recall-bar__label">
                 Editing queued message <strong>{{ recallLabel }}</strong>
               </span>
-              <span class="t3-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+              <span v-if="queueHoldState === 'paused'" class="t3-recall-bar__state">
+                Paused until you save or cancel
+              </span>
+              <span v-else-if="queueHoldState === 'off'" class="t3-recall-bar__state">
+                Can't be paused, so it may send before you save
+              </span>
+              <span class="t3-recall-bar__actions">
+                <button type="button" class="ae-btn ae-btn--ghost ae-btn--xs" @click="queueEdit.cancel()">
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  :disabled="queueEdit.saving.value"
+                  @click="queueEdit.save()"
+                >
+                  {{ queueEdit.saving.value ? 'Saving…' : 'Save' }}
+                </button>
+              </span>
             </div>
 
             <!-- Subtle /goal Command Hint Pill -->
@@ -15583,6 +15633,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-model="promptText"
                 rows="1"
                 class="t3-composer-textarea"
+                :class="{ 't3-composer-textarea--editing': isRecalling }"
                 placeholder=""
                 aria-label="Message"
                 @focus="onComposerFocus"
@@ -15716,6 +15767,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
                 <button
                   v-if="
+                    !isRecalling &&
                     isSessionActivelyWorking &&
                     activeSession.entityId &&
                     (promptText.trim() || pastedImages.length > 0)
@@ -17333,7 +17385,7 @@ async function quickApproveSessionReview(approvalId: string) {
           </dl>
 
           <p class="hk-foot">
-            Letter keys work whenever you are not typing in a field.
+            Session shortcuts use Alt chords so typing never accidentally spawns sessions or switches tabs.
           </p>
         </div>
       </div>
@@ -18195,10 +18247,6 @@ async function quickApproveSessionReview(approvalId: string) {
   padding-bottom: 1px;
 }
 
-.chrome-tab__dot {
-  flex-shrink: 0;
-}
-
 .chrome-tab__name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -18234,32 +18282,6 @@ async function quickApproveSessionReview(approvalId: string) {
 .chrome-tab-add:hover {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
-}
-
-.tab-pin-btn {
-  width: 26px;
-  height: 26px;
-  margin-bottom: 4px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ae-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.tab-pin-btn:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
-.tab-pin-btn--pinned {
-  color: var(--ae-accent-primary);
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
 }
 
 .work-canvas {
@@ -18316,68 +18338,6 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-accent-primary);
 }
 
-.project-picker-bar {
-  height: 44px;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.project-select {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 5px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-surface);
-  color: var(--ae-text-primary);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.project-select:focus {
-  outline: none;
-  border-color: var(--ae-accent-primary);
-}
-
-.project-empty-btn {
-  flex: 1;
-  height: 28px;
-  border-radius: 5px;
-  border: 1px dashed var(--ae-border-default);
-  background: transparent;
-  color: var(--ae-accent-primary);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.rail-add-btn {
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
-  border: 1px solid var(--ae-border-subtle);
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.rail-add-btn:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
 .rail-scroll {
   flex: 1;
   min-width: 0;
@@ -18429,31 +18389,6 @@ async function quickApproveSessionReview(approvalId: string) {
 .rail-mini-btn:hover {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
-}
-
-.orch-spawn-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 21px;
-  padding: 0 7px;
-  border-radius: var(--ae-radius-full);
-  border: 1px solid var(--ae-violet-border);
-  background: var(--ae-violet-bg);
-  color: var(--ae-violet-fg);
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all var(--ae-duration-instant) var(--ae-ease-standard);
-}
-
-.orch-spawn-pill:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
-
-.orch-spawn-pill:disabled {
-  opacity: 0.6;
-  cursor: default;
 }
 
 .session-row--orchestrator {
@@ -19114,23 +19049,7 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 450;
 }
 
-.resource-row {
-  width: 100%;
-  text-align: left;
-  border: none;
-  background: transparent;
-  padding: 7px 8px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  color: var(--ae-text-secondary);
-  transition: background var(--ae-duration-instant) var(--ae-ease-standard);
-}
-
-.session-row:hover,
-.resource-row:hover {
+.session-row:hover {
   background: var(--ae-bg-surface);
   border-color: var(--ae-border-subtle);
   color: var(--ae-text-primary);
@@ -19152,16 +19071,6 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row--active .session-row__name {
   font-weight: 600;
-}
-
-.res-icon {
-  width: 14px;
-  height: 14px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ae-text-muted);
-  flex-shrink: 0;
 }
 
 .session-row__name {
@@ -19277,19 +19186,6 @@ async function quickApproveSessionReview(approvalId: string) {
   opacity: 0.72;
   font-size: 12px;
   line-height: 1;
-}
-
-.unauth-banner {
-  padding: 8px 16px;
-  background: var(--ae-amber-bg);
-  border-bottom: 1px solid var(--ae-amber-border);
-  color: var(--ae-amber-fg);
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-shrink: 0;
 }
 
 .stage-status {
@@ -20707,34 +20603,6 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 }
 
-.t3-bubble-images {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.t3-bubble-images:last-child {
-  margin-bottom: 0;
-}
-
-.t3-bubble-img-btn {
-  padding: 0;
-  border: 1px solid var(--ae-border-default);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--ae-bg-sunken);
-  cursor: zoom-in;
-  display: block;
-}
-
-.t3-bubble-img {
-  display: block;
-  max-width: 240px;
-  max-height: 180px;
-  object-fit: cover;
-}
-
 .t3-composer-editor-wrap {
   position: relative;
   width: 100%;
@@ -21119,89 +20987,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-default);
 }
 
-.msg-line {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 11px 14px;
-  border-radius: 7px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  font-size: 13.5px;
-  line-height: 1.55;
-}
-
-.msg-line__content {
-  min-width: 0;
-  flex: 1;
-}
-
-.msg-line__who {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ae-text-muted);
-  margin-bottom: 4px;
-}
-
-.msg-line--user {
-  border-left: 2px solid var(--ae-accent-primary);
-}
-
-.msg-line--agent {
-  background: var(--ae-bg-elevated);
-}
-
-.msg-line--error {
-  border-left: 2px solid var(--ae-rose-fg);
-  background: var(--ae-rose-bg);
-}
-
-.working-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  padding: 10px 14px;
-  font-size: 12.5px;
-  color: var(--ae-text-secondary);
-}
-
-.msg-line--sys {
-  background: transparent;
-  border-color: transparent;
-  padding: 4px 8px;
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-}
-
-.msg-line--queued {
-  border-style: dashed;
-  border-color: var(--ae-amber-border);
-  color: var(--ae-amber-fg);
-}
-
-.activity-group {
-  border-radius: 7px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  overflow: hidden;
-}
-
-.activity-group--with-text {
-  margin-bottom: 10px;
-}
-
-.activity-thought {
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--ae-text-secondary);
-  white-space: pre-wrap;
-  padding: 6px 8px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.02);
-  border-left: 2px solid var(--ae-border-strong);
-}
-
 .topbar-voice {
   display: inline-flex;
   align-items: center;
@@ -21264,67 +21049,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-accent-primary);
 }
 
-.activity-toggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  border: none;
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  text-align: left;
-}
-
-.activity-toggle:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
-.activity-toggle--working {
-  color: var(--ae-accent-primary);
-}
-
-.activity-chevron {
-  font-size: 11px;
-  color: var(--ae-text-muted);
-  transition: transform 0.14s ease;
-  display: inline-block;
-}
-
-.activity-chevron--open {
-  transform: rotate(90deg);
-}
-
-.activity-label {
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.activity-latest {
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.activity-body {
-  padding: 8px 12px 10px;
-  border-top: 1px solid var(--ae-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.activity-note {
-  font-size: 12px;
-  color: var(--ae-text-secondary);
-  font-style: italic;
-}
-
 .tool-pills {
   display: flex;
   flex-direction: column;
@@ -21376,56 +21100,6 @@ async function quickApproveSessionReview(approvalId: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.msg-line__ts {
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
-  flex-shrink: 0;
-}
-
-.stage-composer {
-  padding: 12px 18px 16px;
-  border-top: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-canvas);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 920px;
-  width: 100%;
-  margin: 0 auto;
-}
-
-.composer-mic {
-  width: 36px;
-  height: 36px;
-  border-radius: 6px;
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-surface);
-  color: var(--ae-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.composer-mic:hover {
-  color: var(--ae-text-primary);
-  border-color: var(--ae-border-strong);
-}
-
-.composer-mic--rec {
-  background: var(--ae-rose-solid);
-  border-color: var(--ae-rose-solid);
-  color: #ffffff;
-  box-shadow: 0 0 0 3px var(--ae-rose-bg);
-}
-
-.composer-mic--proc {
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-primary);
-  color: var(--ae-accent-primary);
 }
 
 .voice-live-bar {
@@ -21494,20 +21168,10 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: pointer;
 }
 
-.voice-hotkey-chip:hover,
-.voice-hotkey-chip--open {
+.voice-hotkey-chip:hover {
   border-color: var(--ae-border-strong);
   color: var(--ae-text-primary);
   background: var(--ae-bg-hover);
-}
-
-.voice-hotkey-kbd {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-text-secondary);
-  font-size: 10px;
 }
 
 .voice-popover {
@@ -21739,8 +21403,7 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
-.stage-bg-btn--open,
-.stage-notes-btn--open {
+.stage-bg-btn--open {
   background: var(--ae-accent-primary-soft);
   border-color: var(--ae-accent-border);
   color: var(--ae-accent-primary);
@@ -21749,15 +21412,6 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-bg-btn--active {
   border-color: var(--ae-accent-border);
   color: var(--ae-text-primary);
-}
-
-.stage-bg-count {
-  padding: 0 5px;
-  border-radius: 99px;
-  background: var(--ae-accent-primary-soft);
-  color: var(--ae-accent-primary);
-  font-size: 10px;
-  font-weight: 700;
 }
 
 /* Active /goal Status Strip */
@@ -22051,39 +21705,7 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 11.5px;
 }
 
-.t3-queued-edit-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 220px;
-}
 
-.t3-queued-edit-input {
-  font-size: 13px;
-  padding: 6px 8px;
-}
-
-.t3-queued-edit-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.t3-queue-edit-form {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.t3-queue-edit-input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  font-size: 12px;
-}
 
 /* Subtle Assistant Skeleton while waiting on the final reply after working -> idle */
 .t3-finalizing-skeleton {
@@ -22496,10 +22118,25 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 600;
 }
 
-.t3-recall-bar__keys {
+.t3-recall-bar__state {
+  color: var(--ae-text-secondary);
+}
+
+.t3-recall-bar__actions {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
+}
+
+.t3-queue-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+/* A queued message is often long; give it room to be read, not a four-line slot. */
+.t3-composer-textarea--editing {
+  max-height: 50vh;
 }
 
 .t3-goal-hint-bar {
@@ -22658,79 +22295,6 @@ async function quickApproveSessionReview(approvalId: string) {
   border: 1px solid var(--ae-border-subtle);
   font-size: 12px;
   word-break: break-all;
-}
-
-.git-rail-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 9px;
-  border-radius: var(--ae-radius-sm);
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-}
-
-.git-rail-branch-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.git-branch-chip {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ae-text-primary);
-  background: var(--ae-bg-hover);
-  padding: 1px 6px;
-  border-radius: 4px;
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.git-delta-chip {
-  font-size: 10.5px;
-  color: var(--ae-accent-primary);
-}
-
-.git-dirty-chip {
-  font-size: 10.5px;
-  color: var(--ae-amber-fg);
-}
-
-.git-rail-commit {
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.git-rail-actions {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
-}
-
-.git-hook-btn {
-  width: 100%;
-  text-align: left;
-  padding: 7px 9px;
-  font-size: 12px;
-  border-radius: var(--ae-radius-sm);
-  border: 1px dashed var(--ae-border-default);
-  background: transparent;
-  color: var(--ae-text-secondary);
-  cursor: pointer;
-  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
-}
-
-.git-hook-btn:hover {
-  border-color: var(--ae-accent-border);
-  color: var(--ae-accent-primary);
-  background: var(--ae-accent-primary-soft);
 }
 
 .project-modal-wide {

@@ -266,12 +266,12 @@ export class AeApiClient {
     return this.request<DashboardOverview>(
       '/api/v1/dashboard/overview',
       signal ? { signal } : undefined,
-      6_000
+      10_000
     );
   }
 
   async sync(req: SyncRequest, signal?: AbortSignal): Promise<SyncResponse> {
-    // Tight 10s timeout so subway tunnel blackholes fail fast into durable ambiguous_retry
+    // 15s timeout: survives brief remote SSD/SQLite spikes while still failing fast on blackholes
     return this.request<SyncResponse>(
       '/api/v1/sync',
       {
@@ -279,7 +279,7 @@ export class AeApiClient {
         body: JSON.stringify(req),
         signal,
       },
-      10_000
+      15_000
     );
   }
 
@@ -293,7 +293,7 @@ export class AeApiClient {
     const data = await this.request<{ projects: Project[] }>(
       '/api/v1/projects',
       signal ? { signal } : undefined,
-      6_000
+      10_000
     );
     return data.projects ?? [];
   }
@@ -350,7 +350,7 @@ export class AeApiClient {
     const data = await this.request<{ agents: AgentSessionSpec[] }>(
       '/api/v1/agents',
       signal ? { signal } : undefined,
-      6_000
+      10_000
     );
     return data.agents ?? [];
   }
@@ -602,6 +602,22 @@ export class AeApiClient {
         method: 'PATCH',
         body: JSON.stringify({ prompt }),
       }
+    );
+  }
+
+  /** Pause a queued prompt while it is edited (repeat to renew the lease), or release it. */
+  async holdAgentQueuedPrompt(
+    agentId: string,
+    queueId: string,
+    hold: boolean
+  ): Promise<{
+    ok: boolean;
+    items?: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
+    seq?: number;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(queueId)}/hold`,
+      { method: 'POST', body: JSON.stringify({ hold }) }
     );
   }
 

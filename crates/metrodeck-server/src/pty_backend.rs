@@ -55,8 +55,40 @@ fn has_explicit_tmux_socket_env() -> bool {
     false
 }
 
+fn has_explicit_pty_socket_env() -> bool {
+    std::env::var("METRODECK_PTY_SOCKET")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Resolve the `metrodeck-pty` socket path for this process.
+///
+/// Honors `METRODECK_PTY_SOCKET` when set. Under `cargo test` (unit OR integration tests)
+/// without an explicit `METRODECK_PTY_SOCKET`, returns a per-PID isolated temp path so test
+/// processes can never connect to or inject prompts into the host's live `metrodeck-pty` daemon.
+pub fn effective_pty_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("METRODECK_PTY_SOCKET") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if crate::tmux::is_cargo_test_binary() {
+        return std::env::temp_dir().join(format!("metrodeck-pty-test-{}.sock", std::process::id()));
+    }
+    default_socket_path()
+}
+
+fn should_isolate_pty_in_test() -> bool {
+    crate::tmux::is_cargo_test_binary() && !has_explicit_pty_socket_env()
+}
+
 /// True when `metrodeck-pty` should be used to spawn new/restarted native sessions.
 pub fn use_pty_for_native(tmux_installed: bool) -> bool {
+    if should_isolate_pty_in_test() {
+        return false;
+    }
     match configured_backend() {
         TerminalBackendKind::Pty => true,
         TerminalBackendKind::Tmux => false,
@@ -76,6 +108,9 @@ pub fn use_pty_for_native(tmux_installed: bool) -> bool {
 /// Fast synchronous check (no subprocesses) for whether `metrodeck-pty` is preferred for new
 /// native sessions on this host.
 pub fn is_pty_preferred_for_new_native_sessions() -> bool {
+    if should_isolate_pty_in_test() {
+        return false;
+    }
     match configured_backend() {
         TerminalBackendKind::Pty => true,
         TerminalBackendKind::Tmux => false,
@@ -83,13 +118,16 @@ pub fn is_pty_preferred_for_new_native_sessions() -> bool {
             if has_explicit_tmux_socket_env() {
                 return false;
             }
-            resolve_pty_launch().is_some() || default_socket_path().exists()
+            resolve_pty_launch().is_some() || effective_pty_socket_path().exists()
         }
     }
 }
 
 /// Fast synchronous check for whether we should query `metrodeck-pty` for existing sessions.
 pub fn is_pty_enabled_or_running() -> bool {
+    if should_isolate_pty_in_test() {
+        return false;
+    }
     match configured_backend() {
         TerminalBackendKind::Tmux => false,
         TerminalBackendKind::Pty => true,
@@ -97,7 +135,7 @@ pub fn is_pty_enabled_or_running() -> bool {
             if has_explicit_tmux_socket_env() {
                 return false;
             }
-            default_socket_path().exists() || resolve_pty_launch().is_some()
+            effective_pty_socket_path().exists() || resolve_pty_launch().is_some()
         }
     }
 }
@@ -333,7 +371,7 @@ impl PtyPool {
 
     pub fn global() -> &'static Arc<Self> {
         static POOL: std::sync::OnceLock<Arc<PtyPool>> = std::sync::OnceLock::new();
-        POOL.get_or_init(|| PtyPool::new(default_socket_path()))
+        POOL.get_or_init(|| PtyPool::new(effective_pty_socket_path()))
     }
 
     pub fn socket_path(&self) -> &PathBuf {
@@ -718,6 +756,7 @@ impl PtyPool {
                     }
                     match msg {
                         Some(Ok(Message::Binary(data))) => {
+                            crate::tmux::record_live_ws_input(bare);
                             if pty_wr.send_bytes(&data).await.is_err() {
                                 break;
                             }
@@ -729,6 +768,7 @@ impl PtyPool {
                                         let _ = pty_wr.resize(cols, rows).await;
                                     }
                                     WsCtrl::Input { data } => {
+                                        crate::tmux::record_live_ws_input(bare);
                                         if pty_wr.send_bytes(data.as_bytes()).await.is_err() {
                                             break;
                                         }
@@ -739,8 +779,11 @@ impl PtyPool {
                                         }
                                     }
                                 }
-                            } else if pty_wr.send_bytes(text.as_bytes()).await.is_err() {
-                                break;
+                            } else {
+                                crate::tmux::record_live_ws_input(bare);
+                                if pty_wr.send_bytes(text.as_bytes()).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
@@ -60,6 +60,7 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   catalog_visible: true,
   catalog_requires_approval: true,
   allow_isolated_builds: true,
+  isolated_builds_require_approval: true,
   allow_direct_ssh: false,
   allow_container_network: false,
   max_cpu_pct: 75,
@@ -74,6 +75,7 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   default_container_image: null,
   preferred_container_runtime: null,
   max_cache_mb: null,
+  job_priority: 50,
   updated_at: null,
 });
 
@@ -87,7 +89,12 @@ const caches = ref<ComputeCacheEntry[]>([]);
 const hostGrants = ref<PermissionRule[]>([]);
 const loading = ref(false);
 const busy = ref(false);
+const liveSaveStatus = ref<'idle' | 'saving' | 'saved' | 'error'>('idle');
+const liveSaveNote = ref<string>('');
 const showAdvanced = ref(false);
+let liveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let liveSavedClearTimer: ReturnType<typeof setTimeout> | null = null;
+let queuedLiveSave = false;
 const maxMemoryInput = ref<string>(
   props.initialPolicy?.max_memory_mb != null ? String(props.initialPolicy.max_memory_mb) : ''
 );
@@ -268,9 +275,20 @@ async function refreshComputeState() {
   }
 }
 
-async function patchPolicy(patch: Record<string, unknown>, toastTitle?: string) {
-  if (busy.value) return;
+async function patchPolicy(
+  patch: Record<string, unknown>,
+  toastTitle?: string,
+  silent = false
+) {
+  if (busy.value) {
+    queuedLiveSave = true;
+    return;
+  }
   busy.value = true;
+  if (silent) {
+    liveSaveStatus.value = 'saving';
+    liveSaveNote.value = 'Applying live…';
+  }
   try {
     const url =
       props.isLocal || props.infraId === 'local-pc'
@@ -286,6 +304,8 @@ async function patchPolicy(patch: Record<string, unknown>, toastTitle?: string) 
       throw new Error(data.error || `HTTP ${resp.status}`);
     }
     if (data.policy) applyPolicy(data.policy);
+    if (data.job_budget !== undefined) jobBudget.value = data.job_budget ?? null;
+    if (data.job_budget_in_use !== undefined) jobBudgetInUse.value = data.job_budget_in_use ?? null;
     if (toastTitle) {
       const killed = Number(data.jobs_terminated ?? 0);
       app.addToast(
@@ -294,12 +314,35 @@ async function patchPolicy(patch: Record<string, unknown>, toastTitle?: string) 
         killed > 0 ? `Stopped ${killed} active agent build(s) on this machine.` : undefined
       );
     }
+    if (silent) {
+      liveSaveStatus.value = 'saved';
+      liveSaveNote.value =
+        props.isLocal || props.infraId === 'local-pc'
+          ? 'Applied live'
+          : data.remote_synced
+            ? 'Applied live · synced to host'
+            : 'Saved locally';
+      if (liveSavedClearTimer) clearTimeout(liveSavedClearTimer);
+      liveSavedClearTimer = setTimeout(() => {
+        if (liveSaveStatus.value === 'saved') liveSaveStatus.value = 'idle';
+      }, 2600);
+    }
     emit('updated');
-    void refreshComputeState();
+    if (!silent) {
+      void refreshComputeState();
+    }
   } catch (err) {
+    if (silent) {
+      liveSaveStatus.value = 'error';
+      liveSaveNote.value = String(err);
+    }
     app.addToast('danger', 'Failed to update machine policy', String(err));
   } finally {
     busy.value = false;
+    if (queuedLiveSave) {
+      queuedLiveSave = false;
+      void saveAdvancedQuotas(true);
+    }
   }
 }
 
@@ -468,30 +511,84 @@ function formatGrantRemaining(expiresAt?: string | null): string {
   return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
 }
 
-async function saveAdvancedQuotas() {
+function buildQuotasPatch(): Record<string, unknown> {
   const parsedMem = maxMemoryInput.value.trim() ? Number(maxMemoryInput.value.trim()) : null;
   const parsedCache = maxCacheInput.value.trim() ? Number(maxCacheInput.value.trim()) : null;
   const prefRt = preferredRuntimeInput.value === 'auto' ? null : preferredRuntimeInput.value;
+  return {
+    catalog_visible: policy.catalog_visible,
+    catalog_requires_approval: policy.catalog_requires_approval,
+    allow_isolated_builds: policy.allow_isolated_builds,
+    isolated_builds_require_approval: policy.isolated_builds_require_approval ?? true,
+    allow_direct_ssh: policy.allow_direct_ssh,
+    allow_container_network: policy.allow_container_network,
+    reclaim_on_owner_active: policy.reclaim_on_owner_active,
+    max_cpu_pct: Math.max(10, Math.min(100, Number(policy.max_cpu_pct) || 75)),
+    max_concurrent_jobs: Math.max(1, Math.min(32, Number(policy.max_concurrent_jobs) || 2)),
+    max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
+    max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
+    preferred_container_runtime: prefRt,
+    job_priority: Math.max(0, Math.min(100, Math.round(Number(policy.job_priority ?? 50)))),
+    total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
+    total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
+    total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
+  };
+}
+
+async function saveAdvancedQuotas(silent = false) {
+  if (liveDebounceTimer) {
+    clearTimeout(liveDebounceTimer);
+    liveDebounceTimer = null;
+  }
   await patchPolicy(
-    {
-      catalog_visible: policy.catalog_visible,
-      catalog_requires_approval: policy.catalog_requires_approval,
-      allow_isolated_builds: policy.allow_isolated_builds,
-      allow_direct_ssh: policy.allow_direct_ssh,
-      allow_container_network: policy.allow_container_network,
-      reclaim_on_owner_active: policy.reclaim_on_owner_active,
-      max_cpu_pct: Number(policy.max_cpu_pct) || 75,
-      max_concurrent_jobs: Number(policy.max_concurrent_jobs) || 2,
-      max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
-      max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
-      preferred_container_runtime: prefRt,
-      total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
-      total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
-      total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
-    },
-    'Machine access & limits saved'
+    buildQuotasPatch(),
+    silent ? undefined : 'Machine access & limits saved',
+    silent
   );
 }
+
+function scheduleLiveSave(immediate = false) {
+  if (liveDebounceTimer) {
+    clearTimeout(liveDebounceTimer);
+    liveDebounceTimer = null;
+  }
+  if (immediate) {
+    void saveAdvancedQuotas(true);
+    return;
+  }
+  liveSaveStatus.value = 'saving';
+  liveSaveNote.value = 'Applying live…';
+  liveDebounceTimer = setTimeout(() => {
+    liveDebounceTimer = null;
+    void saveAdvancedQuotas(true);
+  }, 450);
+}
+
+function setPriorityPreset(value: number) {
+  policy.job_priority = value;
+  scheduleLiveSave(true);
+}
+
+onUnmounted(() => {
+  if (liveDebounceTimer) clearTimeout(liveDebounceTimer);
+  if (liveSavedClearTimer) clearTimeout(liveSavedClearTimer);
+});
+
+const priorityPresets: Array<{ label: string; value: number }> = [
+  { label: 'Primary', value: 90 },
+  { label: 'High', value: 75 },
+  { label: 'Normal', value: 50 },
+  { label: 'Fallback', value: 20 },
+];
+
+const priorityTierLabel = computed(() => {
+  const p = Number(policy.job_priority ?? 50);
+  if (p >= 85) return 'Primary';
+  if (p >= 65) return 'High';
+  if (p >= 35) return 'Normal';
+  if (p >= 15) return 'Fallback';
+  return 'Last Resort';
+});
 
 const modeOptions: Array<{ id: HostComputeMode; label: string; hint: string }> = [
   { id: 'active', label: 'Always', hint: 'Agents with permission can use this machine anytime' },
@@ -630,6 +727,18 @@ onMounted(() => {
       <span v-if="policy.catalog_requires_approval" class="ae-pill">
         Catalog Prompt Required
       </span>
+      <span
+        v-if="policy.allow_isolated_builds && policy.isolated_builds_require_approval === false"
+        class="ae-pill ae-pill--emerald"
+      >
+        Auto-Allow Isolated Builds
+      </span>
+      <span
+        class="ae-pill"
+        :class="(policy.job_priority ?? 50) >= 75 ? 'ae-pill--emerald' : (policy.job_priority ?? 50) <= 25 ? 'ae-pill--amber' : ''"
+      >
+        Priority {{ policy.job_priority ?? 50 }} · {{ priorityTierLabel }}
+      </span>
       <template v-if="capabilities">
         <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
         <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
@@ -648,31 +757,89 @@ onMounted(() => {
 
     <!-- Collapsible Machine Access & Resource Limits -->
     <div v-if="showAdvanced" class="compute-advanced">
-      <div class="overline">How Agents Can Use This Machine</div>
+      <div class="compute-advanced__head">
+        <div class="overline">How Agents Can Use This Machine</div>
+        <span
+          v-if="liveSaveStatus !== 'idle'"
+          class="ae-pill mono"
+          :class="
+            liveSaveStatus === 'saved'
+              ? 'ae-pill--emerald'
+              : liveSaveStatus === 'error'
+                ? 'ae-pill--rose'
+                : 'ae-pill--cyan'
+          "
+        >
+          {{ liveSaveNote }}
+        </span>
+      </div>
       <div class="compute-toggles-grid">
         <label class="compute-check">
-          <input v-model="policy.catalog_visible" type="checkbox" />
+          <input v-model="policy.catalog_visible" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Show this machine in the agent machine catalog</span>
         </label>
         <label class="compute-check">
-          <input v-model="policy.catalog_requires_approval" type="checkbox" />
+          <input v-model="policy.catalog_requires_approval" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Ask my permission before agents browse my machines</span>
         </label>
         <label class="compute-check">
-          <input v-model="policy.allow_isolated_builds" type="checkbox" />
+          <input v-model="policy.allow_isolated_builds" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Allow isolated builds (VM / container — resources only, no host shell)</span>
         </label>
         <label class="compute-check">
-          <input v-model="policy.allow_direct_ssh" type="checkbox" />
+          <input
+            v-model="policy.isolated_builds_require_approval"
+            type="checkbox"
+            :disabled="!policy.allow_isolated_builds"
+            @change="scheduleLiveSave(true)"
+          />
+          <span>Ask my permission before agents run isolated builds</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.allow_direct_ssh" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Allow elevated Direct SSH requests (time-limited, Vault-brokered — keys stay hidden)</span>
         </label>
         <label class="compute-check">
-          <input v-model="policy.allow_container_network" type="checkbox" />
+          <input v-model="policy.allow_container_network" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Allow internet inside build containers (for cargo / npm fetch)</span>
         </label>
         <label class="compute-check">
-          <input v-model="policy.reclaim_on_owner_active" type="checkbox" />
+          <input v-model="policy.reclaim_on_owner_active" type="checkbox" @change="scheduleLiveSave(true)" />
           <span>Cut off agent builds automatically when I return (in When Away mode)</span>
+        </label>
+      </div>
+
+      <div class="overline" style="margin-top: 2px">Job Routing Priority</div>
+      <div class="compute-budget-hint">
+        Higher-priority machines receive offloaded jobs and long builds first when agents omit
+        <code class="mono">infra_id</code> or pass <code class="mono">infra_id="auto"</code>. Changes apply live.
+      </div>
+      <div class="compute-priority-row">
+        <div class="ae-segmented" role="group" aria-label="Job routing priority presets">
+          <button
+            v-for="preset in priorityPresets"
+            :key="preset.value"
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': Number(policy.job_priority ?? 50) === preset.value }"
+            @click="setPriorityPreset(preset.value)"
+          >
+            {{ preset.label }} ({{ preset.value }})
+          </button>
+        </div>
+        <label class="compute-priority-input">
+          <span class="ae-label" style="margin: 0">Score (0–100)</span>
+          <input
+            v-model.number="policy.job_priority"
+            type="number"
+            min="0"
+            max="100"
+            class="ae-input ae-input--sm mono"
+            style="width: 78px"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
+          />
         </label>
       </div>
 
@@ -686,6 +853,9 @@ onMounted(() => {
             min="10"
             max="100"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
@@ -696,6 +866,9 @@ onMounted(() => {
             min="1"
             max="32"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
@@ -706,6 +879,9 @@ onMounted(() => {
             min="256"
             placeholder="e.g. 16384"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
@@ -716,11 +892,18 @@ onMounted(() => {
             min="256"
             placeholder="e.g. 16384"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
           <label class="ae-label">Container Engine</label>
-          <select v-model="preferredRuntimeInput" class="ae-input ae-input--sm">
+          <select
+            v-model="preferredRuntimeInput"
+            class="ae-input ae-input--sm"
+            @change="scheduleLiveSave(true)"
+          >
             <option value="auto">Auto (recommended)</option>
             <option value="wsl_docker">WSL 2 Docker</option>
             <option value="docker_desktop">Docker Desktop / Native</option>
@@ -732,9 +915,8 @@ onMounted(() => {
 
       <div class="overline" style="margin-top: 2px">Shared by All Builds Running at Once</div>
       <div class="compute-budget-hint">
-        The most this machine gives to all agent builds together. Leave a field blank for no
-        combined limit. A build that asks for more memory or disk than is left waits until one
-        finishes.
+        The most this machine gives to all agent builds together. Changes apply live and wake queued
+        builds immediately. Leave a field blank for no combined limit.
       </div>
       <div v-if="budgetUsageLine" class="compute-budget-usage mono">In use now: {{ budgetUsageLine }}</div>
       <div class="compute-quotas-grid">
@@ -747,6 +929,9 @@ onMounted(() => {
             max="100"
             placeholder="No limit"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
@@ -758,6 +943,9 @@ onMounted(() => {
             step="0.5"
             placeholder="No limit"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field">
@@ -768,16 +956,19 @@ onMounted(() => {
             min="1"
             placeholder="No limit"
             class="ae-input ae-input--sm mono"
+            @input="scheduleLiveSave(false)"
+            @blur="scheduleLiveSave(true)"
+            @keydown.enter="scheduleLiveSave(true)"
           />
         </div>
         <div class="ae-field" style="justify-content: flex-end">
           <button
             type="button"
-            class="ae-btn ae-btn--primary ae-btn--sm"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
             :disabled="busy"
-            @click="saveAdvancedQuotas"
+            @click="saveAdvancedQuotas(false)"
           >
-            Save Machine Policy
+            {{ busy ? 'Applying…' : 'Apply Now' }}
           </button>
         </div>
       </div>
@@ -1033,6 +1224,14 @@ onMounted(() => {
   border-top: 1px solid var(--ae-border);
 }
 
+.compute-advanced__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .compute-toggles-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
@@ -1053,6 +1252,20 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 10px;
   align-items: end;
+}
+
+.compute-priority-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compute-priority-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .compute-budget-hint {

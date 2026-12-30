@@ -137,6 +137,13 @@ struct ActiveJobEntry {
     cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
 }
 
+struct QueuedJobCancelEntry {
+    /// Target `infra_id` (`None` when queued in fleet-wide `"auto"` mode).
+    target_infra_id: Option<String>,
+    requester_entity_id: Option<String>,
+    cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedRevokedDelegatedGrants {
     #[serde(default)]
@@ -150,6 +157,8 @@ struct PersistedRevokedDelegatedGrants {
 #[derive(Clone, Default)]
 pub struct ComputeManager {
     active: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
+    queued_cancels: Arc<Mutex<HashMap<String, QueuedJobCancelEntry>>>,
+    slot_notify: Arc<tokio::sync::Notify>,
     jobs: Arc<Mutex<VecDeque<ComputeJobRecord>>>,
     fetched_jobs: Arc<Mutex<HashSet<String>>>,
     persisted_jobs_loaded: Arc<AtomicBool>,
@@ -470,6 +479,11 @@ impl ComputeManager {
         guard.insert(infra_id.to_string(), (Utc::now(), caps));
     }
 
+    pub(crate) fn invalidate_remote_capabilities(&self, infra_id: &str) {
+        let mut guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(infra_id);
+    }
+
     pub fn list_jobs(
         &self,
         infra_id: Option<&str>,
@@ -602,8 +616,28 @@ impl ComputeManager {
         guard.values().filter(|e| e.infra_id == infra_id).count() as u32
     }
 
+    /// Count active jobs on `infra_id` that have been running for at least 60 seconds,
+    /// signaling to agents that the machine is already occupied by a long-running build.
+    pub fn active_long_jobs_count_for_infra(&self, infra_id: &str) -> u32 {
+        let now = Utc::now();
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .filter(|j| {
+                j.infra_id == infra_id
+                    && j.status == ComputeJobStatus::Running
+                    && j.started_at
+                        .map(|s| (now - s).num_seconds() >= 60)
+                        .unwrap_or(false)
+            })
+            .count() as u32
+    }
+
     pub(crate) fn insert_job(&self, record: ComputeJobRecord) {
         let mut guard = self.jobs.lock().unwrap();
+        if let Some(existing) = guard.iter_mut().find(|j| j.job_id == record.job_id) {
+            *existing = record;
+            return;
+        }
         guard.push_front(record);
         if guard.len() > MAX_RETAINED_JOBS {
             let fetched = self
@@ -672,7 +706,40 @@ impl ComputeManager {
     }
 
     fn unregister_active(&self, job_id: &str) {
-        let mut guard = self.active.lock().unwrap();
+        {
+            let mut guard = self.active.lock().unwrap();
+            guard.remove(job_id);
+        }
+        self.notify_slots_changed();
+    }
+
+    /// Wake any jobs waiting in the fleet spillover queue because a job finished or an operator
+    /// updated machine limits, availability, or kill-switch state.
+    pub fn notify_slots_changed(&self) {
+        self.slot_notify.notify_waiters();
+    }
+
+    fn register_queued(
+        &self,
+        job_id: &str,
+        target_infra_id: Option<String>,
+        requester_entity_id: Option<String>,
+    ) -> watch::Receiver<Option<(ComputeJobStatus, String)>> {
+        let (tx, rx) = watch::channel(None);
+        let mut guard = self.queued_cancels.lock().unwrap();
+        guard.insert(
+            job_id.to_string(),
+            QueuedJobCancelEntry {
+                target_infra_id,
+                requester_entity_id,
+                cancel_tx: tx,
+            },
+        );
+        rx
+    }
+
+    fn unregister_queued(&self, job_id: &str) {
+        let mut guard = self.queued_cancels.lock().unwrap();
         guard.remove(job_id);
     }
 
@@ -705,12 +772,22 @@ impl ComputeManager {
         reason: &str,
     ) -> usize {
         let targets: Vec<watch::Sender<Option<(ComputeJobStatus, String)>>> = {
-            let guard = self.active.lock().unwrap();
-            guard
-                .values()
-                .filter(|e| e.infra_id == infra_id)
-                .map(|e| e.cancel_tx.clone())
-                .collect()
+            let mut list: Vec<_> = {
+                let guard = self.active.lock().unwrap();
+                guard
+                    .values()
+                    .filter(|e| e.infra_id == infra_id)
+                    .map(|e| e.cancel_tx.clone())
+                    .collect()
+            };
+            let q_guard = self.queued_cancels.lock().unwrap();
+            list.extend(
+                q_guard
+                    .values()
+                    .filter(|e| e.target_infra_id.as_deref() == Some(infra_id))
+                    .map(|e| e.cancel_tx.clone()),
+            );
+            list
         };
         let mut count = 0;
         for tx in targets {
@@ -720,7 +797,7 @@ impl ComputeManager {
         count
     }
 
-    /// Cancel a single active compute job. If `requester_entity_id` is supplied (agent caller),
+    /// Cancel a single active or queued compute job. If `requester_entity_id` is supplied (agent caller),
     /// only allows cancelling jobs started by that same agent.
     pub fn cancel_job(
         &self,
@@ -728,8 +805,26 @@ impl ComputeManager {
         requester_entity_id: Option<&str>,
         reason: &str,
     ) -> Result<bool, String> {
-        let tx = {
+        let active_tx = {
             let guard = self.active.lock().unwrap();
+            if let Some(entry) = guard.get(job_id) {
+                if let Some(req_id) = requester_entity_id {
+                    if entry.requester_entity_id.as_deref() != Some(req_id) {
+                        return Err("cannot cancel a compute job started by another session".into());
+                    }
+                }
+                Some(entry.cancel_tx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = active_tx {
+            let _ = tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
+            return Ok(true);
+        }
+
+        let queued_tx = {
+            let guard = self.queued_cancels.lock().unwrap();
             let Some(entry) = guard.get(job_id) else {
                 return Ok(false);
             };
@@ -740,7 +835,7 @@ impl ComputeManager {
             }
             entry.cancel_tx.clone()
         };
-        let _ = tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
+        let _ = queued_tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
         Ok(true)
     }
 
@@ -1343,13 +1438,17 @@ pub fn compute_exec_request_binding_sha256(
         "cache_volume",
         req.cache_volume.as_deref().unwrap_or(""),
     );
+    if req.cleanup_image {
+        push_binding_lp(&mut canonical, "cleanup_image", "true");
+    }
     let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
     hex_encode_lower(digest.as_ref())
 }
 
 /// Compute a canonical SHA-256 request binding hash for a dispatched `ContainerEngineRequest`.
-/// Binds `action`, normalized `profile`, `cpus`, `memory_gb`, and `disk_gb` so a captured grant
-/// for `start`/`setup` can never be mutated into `teardown` or a different profile/sizing.
+/// Binds `action`, normalized `profile`, `cpus`, `memory_gb`, `disk_gb`, and (when present)
+/// `image` so a captured grant for `start`/`setup`/`remove_image` can never be mutated into
+/// `teardown` or a different image/profile/sizing.
 pub fn compute_container_engine_binding_sha256(req: &ContainerEngineRequest) -> String {
     let mut canonical = String::from("bind-v1;kind=container_engine;");
     push_binding_lp(&mut canonical, "action", req.action.as_str());
@@ -1367,6 +1466,10 @@ pub fn compute_container_engine_binding_sha256(req: &ContainerEngineRequest) -> 
     push_binding_lp(&mut canonical, "memory_gb", &mem_s);
     let disk_s = req.disk_gb.map(|v| v.to_string()).unwrap_or_default();
     push_binding_lp(&mut canonical, "disk_gb", &disk_s);
+    if req.action == ContainerEngineAction::RemoveImage || req.image.is_some() {
+        let image_norm = req.image.as_deref().map(str::trim).unwrap_or("");
+        push_binding_lp(&mut canonical, "image", image_norm);
+    }
     let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
     hex_encode_lower(digest.as_ref())
 }
@@ -2102,6 +2205,62 @@ pub fn check_compute_authorization(
 
     decision
 }
+
+    /// Returns true when the host owner explicitly turned OFF `isolated_builds_require_approval`
+    /// on a host that allows isolated builds, is NOT in Strict Mode, and has no explicit Deny
+    /// rule matching the caller. Direct SSH, Container Engine setup, explicit `sandbox_dir`
+    /// downgrade, Kill Switch, Pause/Away mode, and resource caps remain strictly enforced.
+    pub fn host_auto_allows_isolated_build(
+        state: &AppState,
+        policy: &ComputeHostPolicy,
+        strict_mode: bool,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: &str,
+    ) -> bool {
+        if !policy.allow_isolated_builds || policy.isolated_builds_require_approval || strict_mode {
+            return false;
+        }
+        let dec = check_compute_authorization(
+            state,
+            requester_entity_id,
+            project_id,
+            ComputeAccessTier::IsolatedBuild,
+            Some(infra_id),
+        );
+        !(dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some())
+    }
+
+    /// Convenience lookup wrapper around `host_auto_allows_isolated_build` for `infra_id`.
+    pub fn infra_auto_allows_isolated_build(
+        state: &AppState,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: &str,
+    ) -> bool {
+        if infra_id == "local-pc" {
+            let cfg = get_local_infra_config(state);
+            return host_auto_allows_isolated_build(
+                state,
+                &cfg.compute_policy,
+                false,
+                requester_entity_id,
+                project_id,
+                "local-pc",
+            );
+        }
+        let Ok(spec) = state.store.get_managed_infra(infra_id) else {
+            return false;
+        };
+        host_auto_allows_isolated_build(
+            state,
+            &spec.compute_policy,
+            spec.strict_mode,
+            requester_entity_id,
+            project_id,
+            &spec.id,
+        )
+    }
 
 /// Check whether the caller has an explicit operator-approved `sandbox_dir` grant
 /// (`compute.exec.sandbox_dir.<infra_id>`) — wildcard `"*"` rules are NEVER accepted here.
@@ -3217,6 +3376,9 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
     if let Some(allow_iso) = req.allow_isolated_builds {
         policy.allow_isolated_builds = allow_iso;
     }
+    if let Some(req_iso) = req.isolated_builds_require_approval {
+        policy.isolated_builds_require_approval = req_iso;
+    }
     if let Some(allow_ssh) = req.allow_direct_ssh {
         policy.allow_direct_ssh = allow_ssh;
     }
@@ -3269,6 +3431,9 @@ pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateCo
     }
     if let Some(cache_opt) = req.max_cache_mb {
         policy.max_cache_mb = cache_opt.map(|m| m.clamp(256, 1_048_576));
+    }
+    if let Some(prio) = req.job_priority {
+        policy.job_priority = prio.clamp(0, 100);
     }
     policy.updated_at = Some(Utc::now());
 }
@@ -3334,6 +3499,7 @@ pub fn update_local_compute_policy(
             .compute
             .kill_all_for_infra("local-pc", ComputeJobStatus::KilledBySwitch, reason);
     }
+    state.compute.notify_slots_changed();
 
     let _ = state.store.append_event(
         "compute.policy_updated",
@@ -3479,6 +3645,10 @@ pub async fn set_host_kill_switch(
         }),
     );
 
+    if !req.engage {
+        state.compute.notify_slots_changed();
+    }
+
     Ok(KillSwitchResponse {
         ok: true,
         infra_id: clean_id.to_string(),
@@ -3501,9 +3671,62 @@ pub struct CatalogQueryOptions {
     pub project_id: Option<String>,
     pub toolchain: Option<String>,
     pub min_memory_mb: Option<u64>,
+    /// Optional workload hint: `"quick"` or `"long_build"`. When `"long_build"`, higher-priority
+    /// remote offload machines with free slots are boosted over `local-pc` and busy hosts.
+    pub workload_kind: Option<String>,
     pub include_paused: bool,
     /// True for operator REST UI calls (always sees full fleet); false for agent MCP calls.
     pub operator_mode: bool,
+}
+
+fn describe_priority_tier(priority: u8) -> &'static str {
+    if priority >= 85 {
+        "Primary"
+    } else if priority >= 65 {
+        "High"
+    } else if priority >= 35 {
+        "Normal"
+    } else if priority >= 15 {
+        "Fallback"
+    } else {
+        "Last Resort"
+    }
+}
+
+fn build_entry_routing_hint(
+    job_priority: u8,
+    is_local: bool,
+    accepting_jobs: bool,
+    active_jobs: u32,
+    max_concurrent_jobs: u32,
+    active_long_jobs: u32,
+    has_other_accepting_remote: bool,
+) -> String {
+    let tier = describe_priority_tier(job_priority);
+    if !accepting_jobs {
+        if active_jobs >= max_concurrent_jobs {
+            return format!(
+                "Priority {job_priority} ({tier}) · full ({active_jobs}/{max_concurrent_jobs} slots busy) — pick another machine"
+            );
+        }
+        return format!("Priority {job_priority} ({tier}) · not currently accepting jobs");
+    }
+    if active_long_jobs > 0 {
+        return format!(
+            "Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots ({active_long_jobs} long build active) — prefer a free machine for another long build"
+        );
+    }
+    if is_local && has_other_accepting_remote && job_priority <= 50 {
+        return format!(
+            "Priority {job_priority} ({tier}) · local session host ({active_jobs}/{max_concurrent_jobs} slots) — prefer a higher-priority offload PC for long builds"
+        );
+    }
+    if job_priority >= 75 {
+        return format!(
+            "Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots busy · preferred for offloaded & long builds"
+        );
+    }
+    format!("Priority {job_priority} ({tier}) · {active_jobs}/{max_concurrent_jobs} slots busy")
 }
 
 fn score_catalog_entry(
@@ -3516,6 +3739,10 @@ fn score_catalog_entry(
     requested_toolchain: Option<&str>,
     min_memory_mb: Option<u64>,
     supported_isolations: &[ComputeIsolationMode],
+    job_priority: u8,
+    is_local: bool,
+    workload_kind: Option<&str>,
+    active_long_jobs: u32,
 ) -> u8 {
     if !accepting_jobs || health == HealthState::Offline || active_jobs >= max_concurrent_jobs {
         return 0;
@@ -3529,6 +3756,24 @@ fn score_catalog_entry(
     };
     if score == 0 {
         return 0;
+    }
+
+    // Operator-configured machine priority (0..=100, neutral 50 -> +/- 30 points).
+    let priority_delta = ((job_priority as i32 - 50) * 3) / 5;
+    score += priority_delta;
+
+    // Penalize machines already carrying active jobs / long builds so concurrent work spreads out.
+    score -= (active_jobs as i32) * 4;
+    let is_long_build = workload_kind
+        .map(|w| matches!(w.trim().to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
+        .unwrap_or(false);
+    if is_long_build {
+        if !is_local {
+            score += 12;
+        } else {
+            score -= 10;
+        }
+        score -= (active_long_jobs as i32) * 12;
     }
 
     if let Some(t) = telemetry {
@@ -3576,7 +3821,7 @@ fn score_catalog_entry(
         score += 10;
     }
 
-    score.clamp(0, 100) as u8
+    score.clamp(1, 100) as u8
 }
 
 async fn fetch_remote_capabilities_inner(
@@ -3780,7 +4025,15 @@ pub async fn build_compute_catalog(
                         Some("local-pc"),
                     )
                     .effect
-                        == PolicyEffect::Allow;
+                        == PolicyEffect::Allow
+                    || host_auto_allows_isolated_build(
+                        state,
+                        policy,
+                        false,
+                        opts.requester_entity_id.as_deref(),
+                        opts.project_id.as_deref(),
+                        "local-pc",
+                    );
                 if iso_ok && policy.allow_isolated_builds {
                     authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
                 }
@@ -3798,6 +4051,7 @@ pub async fn build_compute_catalog(
                     authorized_tiers.push(ComputeAccessTier::DirectSsh);
                 }
 
+                let active_long_jobs = state.compute.active_long_jobs_count_for_infra("local-pc");
                 let score = score_catalog_entry(
                     HealthState::Healthy,
                     accepting,
@@ -3808,6 +4062,10 @@ pub async fn build_compute_catalog(
                     opts.toolchain.as_deref(),
                     opts.min_memory_mb,
                     &supported,
+                    policy.job_priority,
+                    true,
+                    opts.workload_kind.as_deref(),
+                    active_long_jobs,
                 );
 
                 let isolation_posture = Some(if caps.docker_available {
@@ -3856,6 +4114,9 @@ pub async fn build_compute_catalog(
                     authorized_tiers,
                     requires_approval_for_isolated: !iso_ok,
                     requires_approval_for_direct_ssh: !ssh_ok,
+                    job_priority: policy.job_priority,
+                    active_long_jobs,
+                    routing_hint: String::new(),
                     recommendation_score: score,
                     tags: vec!["local".into(), "host".into()],
                     ssh_configured: false,
@@ -3988,7 +4249,15 @@ pub async fn build_compute_catalog(
                 Some(&infra.id),
             )
             .effect
-                == PolicyEffect::Allow;
+                == PolicyEffect::Allow
+            || host_auto_allows_isolated_build(
+                state,
+                policy,
+                infra.strict_mode,
+                opts.requester_entity_id.as_deref(),
+                opts.project_id.as_deref(),
+                &infra.id,
+            );
         if iso_ok && policy.allow_isolated_builds {
             authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
         }
@@ -4020,6 +4289,7 @@ pub async fn build_compute_catalog(
         let active_transport = active_endpoint
             .as_deref()
             .map(|u| classify_endpoint_transport(u).to_string());
+        let active_long_jobs = state.compute.active_long_jobs_count_for_infra(&infra.id);
         let score = score_catalog_entry(
             infra.health,
             accepting,
@@ -4030,6 +4300,10 @@ pub async fn build_compute_catalog(
             opts.toolchain.as_deref(),
             opts.min_memory_mb,
             &supported,
+            policy.job_priority,
+            false,
+            opts.workload_kind.as_deref(),
+            active_long_jobs,
         );
 
         let remote_iso_posture = caps.as_ref().map(|c| {
@@ -4081,15 +4355,33 @@ pub async fn build_compute_catalog(
             authorized_tiers,
             requires_approval_for_isolated: !iso_ok,
             requires_approval_for_direct_ssh: !ssh_ok,
+            job_priority: policy.job_priority,
+            active_long_jobs,
+            routing_hint: String::new(),
             recommendation_score: score,
             tags: infra.tags.clone(),
             ssh_configured,
         });
     }
 
+    let has_accepting_remote = entries.iter().any(|e| !e.is_local && e.accepting_jobs);
+    for entry in &mut entries {
+        entry.routing_hint = build_entry_routing_hint(
+            entry.job_priority,
+            entry.is_local,
+            entry.accepting_jobs,
+            entry.active_jobs,
+            entry.max_concurrent_jobs,
+            entry.active_long_jobs,
+            has_accepting_remote,
+        );
+    }
+
     entries.sort_by(|a, b| {
-        b.recommendation_score
-            .cmp(&a.recommendation_score)
+        b.accepting_jobs
+            .cmp(&a.accepting_jobs)
+            .then_with(|| b.recommendation_score.cmp(&a.recommendation_score))
+            .then_with(|| b.job_priority.cmp(&a.job_priority))
             .then_with(|| a.is_local.cmp(&b.is_local))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -4098,6 +4390,57 @@ pub async fn build_compute_catalog(
         .iter()
         .find(|e| e.accepting_jobs && e.recommendation_score > 0)
         .map(|e| e.infra_id.clone());
+
+    // Dedicated recommendation for long builds / heavy test suites:
+    // Strongly prefers higher-priority remote offload machines with free slots and zero active
+    // long builds over local-pc or machines already busy with a long build.
+    let recommended_for_long_builds_infra_id = entries
+        .iter()
+        .filter(|e| e.accepting_jobs && e.recommendation_score > 0)
+        .max_by_key(|e| {
+            let remote_bonus: i32 = if !e.is_local { 20 } else { 0 };
+            let free_long_bonus: i32 = if e.active_long_jobs == 0 { 15 } else { -15 * (e.active_long_jobs as i32) };
+            let prio_weight: i32 = (e.job_priority as i32) * 2;
+            let score_weight: i32 = e.recommendation_score as i32;
+            (
+                prio_weight + score_weight + remote_bonus + free_long_bonus,
+                e.job_priority,
+                !e.is_local,
+            )
+        })
+        .map(|e| e.infra_id.clone());
+
+    let routing_guidance = {
+        let accepting: Vec<&ComputeCatalogEntry> =
+            entries.iter().filter(|e| e.accepting_jobs).collect();
+        if accepting.is_empty() {
+            "No Operator Fleet machines are currently accepting new jobs.".to_string()
+        } else {
+            let order = accepting
+                .iter()
+                .take(4)
+                .map(|e| {
+                    format!(
+                        "{} (id={}, priority {}, {}/{} slots)",
+                        e.name, e.infra_id, e.job_priority, e.active_jobs, e.max_concurrent_jobs
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" > ");
+            if let Some(ref long_id) = recommended_for_long_builds_infra_id {
+                let long_name = entries
+                    .iter()
+                    .find(|e| &e.infra_id == long_id)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or(long_id.as_str());
+                format!(
+                    "Priority order: {order}. For long builds or heavy test suites (>60s), offload to '{long_name}' (infra_id='{long_id}') or pass infra_id='auto' with workload_kind='long_build' to operator_fleet_run."
+                )
+            } else {
+                format!("Priority order: {order}.")
+            }
+        }
+    };
 
     let catalog_authorized = opts.operator_mode
         || global_catalog_decision.effect == PolicyEffect::Allow
@@ -4129,6 +4472,8 @@ pub async fn build_compute_catalog(
         entries,
         gated_station_count,
         recommended_infra_id,
+        recommended_for_long_builds_infra_id,
+        routing_guidance,
         generated_at: Utc::now(),
     }
 }
@@ -6060,7 +6405,7 @@ pub async fn start_compute_job(
     req: ComputeExecRequest,
     operator_bypass: bool,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
-    start_compute_job_inner(state, req, operator_bypass, None, None, None).await
+    start_compute_job_inner(state, req, operator_bypass, None, None, None, None).await
 }
 
 /// Start a compute job with an optional cap on how long a synchronous (`wait: true`) caller waits
@@ -6073,7 +6418,393 @@ pub async fn start_compute_job_with_wait_cap(
     operator_bypass: bool,
     max_sync_wait: Option<Duration>,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
-    start_compute_job_inner(state, req, operator_bypass, None, None, max_sync_wait).await
+    start_compute_job_inner(state, req, operator_bypass, None, None, max_sync_wait, None).await
+}
+
+/// Choose an open slot from the catalog for an auto-routed job:
+/// 1. Only considers machines that are currently accepting jobs AND authorized for `access_tier`.
+/// 2. Ranks by machine `job_priority`, `recommendation_score`, long-build offload preference, and
+///    lowest slot utilization (`active_jobs / max_concurrent_jobs`).
+/// 3. Among tied top-tier machines (same `job_priority`, within 4 score points, same utilization
+///    bucket), picks one randomly so concurrent jobs fan out naturally across free PCs.
+pub fn pick_best_open_slot_host<'a>(
+    catalog: &'a ComputeCatalogResponse,
+    access_tier: ComputeAccessTier,
+    prefer_long_build: bool,
+) -> Option<&'a ComputeCatalogEntry> {
+    let candidates: Vec<&ComputeCatalogEntry> = catalog
+        .entries
+        .iter()
+        .filter(|e| e.accepting_jobs && e.authorized_tiers.contains(&access_tier))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let rank_entry = |e: &ComputeCatalogEntry| -> (i32, i32) {
+        let remote_bonus: i32 = if prefer_long_build && !e.is_local { 20 } else { 0 };
+        let free_long_bonus: i32 = if prefer_long_build {
+            if e.active_long_jobs == 0 {
+                15
+            } else {
+                -15 * (e.active_long_jobs as i32)
+            }
+        } else {
+            0
+        };
+        let total = (e.job_priority as i32) * 2
+            + (e.recommendation_score as i32)
+            + remote_bonus
+            + free_long_bonus;
+        let max_slots = e.max_concurrent_jobs.max(1) as i32;
+        let util_pct = ((e.active_jobs as i32) * 100) / max_slots;
+        (total, -util_pct)
+    };
+
+    let best = candidates
+        .iter()
+        .copied()
+        .max_by_key(|e| (rank_entry(e), e.job_priority))?;
+    let (best_score, best_neg_util) = rank_entry(best);
+
+    let tied: Vec<&ComputeCatalogEntry> = candidates
+        .into_iter()
+        .filter(|e| {
+            let (s, neg_u) = rank_entry(e);
+            e.job_priority == best.job_priority
+                && best_score - s <= 4
+                && (best_neg_util - neg_u).abs() <= 10
+        })
+        .collect();
+
+    if tied.len() <= 1 {
+        return Some(best);
+    }
+    let idx = (uuid::Uuid::new_v4().as_u128() as usize) % tied.len();
+    Some(tied[idx])
+}
+
+/// Returns true when `catalog` has at least one authorized machine that is enabled (not paused,
+/// not cut-off, not draining, not offline) and is only temporarily unavailable because all of its
+/// `max_concurrent_jobs` slots are currently full.
+fn has_busy_authorized_host(
+    catalog: &ComputeCatalogResponse,
+    access_tier: ComputeAccessTier,
+) -> bool {
+    catalog.entries.iter().any(|e| {
+        e.authorized_tiers.contains(&access_tier)
+            && e.health != HealthState::Offline
+            && !e.kill_switch_engaged
+            && e.compute_mode != HostComputeMode::Paused
+            && e.compute_mode != HostComputeMode::Draining
+            && !(e.compute_mode == HostComputeMode::IdleOnly && e.owner_present)
+            && e.active_jobs >= e.max_concurrent_jobs
+    })
+}
+
+/// Submit a compute job with optional auto-routing (`infra_id` omitted or `"auto"`) and automatic
+/// FIFO spillover queueing when all eligible authorized machines are temporarily at capacity.
+///
+/// Queued jobs appear immediately in `GET /api/v1/compute/jobs` (status `queued`), can be rejected
+/// anytime via `DELETE /api/v1/compute/jobs/{job_id}`, and wake up the moment a running job ends
+/// or the operator raises machine job limits live.
+pub async fn submit_auto_or_queued_compute_job(
+    state: &AppState,
+    mut req: ComputeExecRequest,
+    workload_kind: Option<String>,
+    toolchain: Option<String>,
+    queue_if_busy: bool,
+    max_sync_wait: Option<Duration>,
+) -> Result<(ComputeJobRecord, bool), (StatusCode, String)> {
+    let raw_id = req.infra_id.trim().to_string();
+    let is_auto = raw_id.is_empty() || raw_id.eq_ignore_ascii_case("auto");
+    let prefer_long = workload_kind
+        .as_deref()
+        .map(|w| matches!(w.trim().to_ascii_lowercase().as_str(), "long" | "long_build" | "heavy"))
+        .unwrap_or(false)
+        || req.timeout_secs.unwrap_or(0) >= 180;
+
+    let command_text = req.command.trim().to_string();
+    if command_text.is_empty() || command_text.len() > 16_384 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "command must be 1..=16384 characters".into(),
+        ));
+    }
+
+    // 1. Try immediate slot dispatch first.
+    let should_queue_target: Option<(String, String)> = if is_auto {
+        let cat = build_compute_catalog(
+            state,
+            &CatalogQueryOptions {
+                requester_entity_id: req.requester_entity_id.clone(),
+                project_id: req.project_id.clone(),
+                toolchain: toolchain.clone(),
+                min_memory_mb: req.max_memory_mb,
+                workload_kind: workload_kind.clone(),
+                include_paused: true,
+                operator_mode: false,
+            },
+        )
+        .await;
+
+        if let Some(chosen) = pick_best_open_slot_host(&cat, req.access_tier, prefer_long) {
+            req.infra_id = chosen.infra_id.clone();
+            match start_compute_job_inner(
+                state,
+                req.clone(),
+                false,
+                None,
+                None,
+                max_sync_wait,
+                None,
+            )
+            .await
+            {
+                Ok(job) => return Ok((job, false)),
+                Err((StatusCode::TOO_MANY_REQUESTS, _)) if queue_if_busy => {
+                    Some(("auto".into(), "Any Available Machine (Auto Queue)".into()))
+                }
+                Err(e) => return Err(e),
+            }
+        } else if queue_if_busy && has_busy_authorized_host(&cat, req.access_tier) {
+            Some(("auto".into(), "Any Available Machine (Auto Queue)".into()))
+        } else if let Some(best) = cat
+            .recommended_for_long_builds_infra_id
+            .as_deref()
+            .or(cat.recommended_infra_id.as_deref())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required: highest-priority available machine '{best}' requires operator approval for '{}' — call operator_fleet_request_access(access_tier='{}', infra_id='{best}', reason='...') first. {}",
+                    req.access_tier.as_str(),
+                    req.access_tier.as_str(),
+                    cat.routing_guidance
+                ),
+            ));
+        } else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "no available Operator Fleet machine is currently accepting jobs for auto-routing. {}",
+                    cat.routing_guidance
+                ),
+            ));
+        }
+    } else {
+        match start_compute_job_inner(
+            state,
+            req.clone(),
+            false,
+            None,
+            None,
+            max_sync_wait,
+            None,
+        )
+        .await
+        {
+            Ok(job) => return Ok((job, false)),
+            Err((StatusCode::TOO_MANY_REQUESTS, _)) if queue_if_busy => {
+                let host_name = if raw_id == "local-pc" {
+                    "Local Host (This Machine)".to_string()
+                } else {
+                    state
+                        .store
+                        .get_managed_infra(&raw_id)
+                        .map(|s| s.name)
+                        .unwrap_or_else(|_| raw_id.clone())
+                };
+                Some((raw_id.clone(), host_name))
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    // 2. All eligible slots are full -> enqueue FIFO and dispatch as soon as a slot opens!
+    let (queue_infra_id, queue_infra_name) = should_queue_target.unwrap();
+    let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
+    let now = Utc::now();
+    let orig_wait = req.wait;
+    let effective_timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    let queue_record = ComputeJobRecord {
+        job_id: job_id.clone(),
+        infra_id: queue_infra_id.clone(),
+        infra_name: queue_infra_name.clone(),
+        project_id: req.project_id.clone(),
+        requester_entity_id: req.requester_entity_id.clone(),
+        access_tier: req.access_tier,
+        isolation_used: req.isolation,
+        command: command_text.clone(),
+        workdir: req.workdir.clone(),
+        status: ComputeJobStatus::Queued,
+        exit_code: None,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        artifacts_fetched: Vec::new(),
+        artifacts_archive_b64: None,
+        error: None,
+        kill_reason: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+        duration_ms: None,
+        timeout_secs: Some(effective_timeout_secs),
+        effective_cpus: req.max_cpus,
+        effective_memory_mb: req.max_memory_mb,
+        effective_disk_mb: req.max_disk_mb,
+        priority: req.priority,
+        cache_volume: req.cache_volume.clone(),
+        limits_enforcement: None,
+        isolation_details: None,
+        sync_manifest: None,
+        container_runtime: None,
+        host_version: None,
+    };
+    state.compute.insert_job(queue_record.clone());
+    let mut cancel_rx = state.compute.register_queued(
+        &job_id,
+        if is_auto { None } else { Some(raw_id.clone()) },
+        req.requester_entity_id.clone(),
+    );
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<ComputeJobRecord>();
+    let st = state.clone();
+    let jid_bg = job_id.clone();
+    let bg_req = req;
+    let bg_workload = workload_kind;
+    let bg_toolchain = toolchain;
+    let queue_timeout = Duration::from_secs(
+        bg_req
+            .timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
+    );
+
+    let bg_queue_record = queue_record.clone();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + queue_timeout;
+        let finish_queued = |status: ComputeJobStatus, err: Option<String>, kill: Option<String>| {
+            st.compute.unregister_queued(&jid_bg);
+            let done_at = Utc::now();
+            let final_rec = st
+                .compute
+                .update_job(&jid_bg, |j| {
+                    j.status = status;
+                    j.error = err.clone();
+                    j.kill_reason = kill.clone();
+                    j.finished_at = Some(done_at);
+                    j.duration_ms = Some((done_at - j.created_at).num_milliseconds().max(0) as u64);
+                })
+                .unwrap_or_else(|| bg_queue_record.clone());
+            st.compute.persist_recent_jobs_to_store(&st);
+            final_rec
+        };
+
+        loop {
+            // Check cancellation first
+            if let Some((c_status, c_reason)) = cancel_rx.borrow().clone() {
+                let rec = finish_queued(c_status, None, Some(c_reason));
+                let _ = done_tx.send(rec);
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let rec = finish_queued(
+                    ComputeJobStatus::TimedOut,
+                    Some("timed out waiting in compute queue for an open slot".into()),
+                    None,
+                );
+                let _ = done_tx.send(rec);
+                return;
+            }
+
+            // Try to claim an open slot
+            let candidate_id: Option<String> = if is_auto {
+                let cat = build_compute_catalog(
+                    &st,
+                    &CatalogQueryOptions {
+                        requester_entity_id: bg_req.requester_entity_id.clone(),
+                        project_id: bg_req.project_id.clone(),
+                        toolchain: bg_toolchain.clone(),
+                        min_memory_mb: bg_req.max_memory_mb,
+                        workload_kind: bg_workload.clone(),
+                        include_paused: true,
+                        operator_mode: false,
+                    },
+                )
+                .await;
+                pick_best_open_slot_host(&cat, bg_req.access_tier, prefer_long)
+                    .map(|e| e.infra_id.clone())
+            } else {
+                Some(raw_id.clone())
+            };
+
+            if let Some(chosen_id) = candidate_id {
+                let mut dispatch_req = bg_req.clone();
+                dispatch_req.infra_id = chosen_id;
+                dispatch_req.wait = true;
+                match start_compute_job_inner(
+                    &st,
+                    dispatch_req,
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(jid_bg.clone()),
+                )
+                .await
+                {
+                    Ok(completed_job) => {
+                        st.compute.unregister_queued(&jid_bg);
+                        let _ = done_tx.send(completed_job);
+                        return;
+                    }
+                    Err((StatusCode::TOO_MANY_REQUESTS, _)) => {
+                        // Still full — keep waiting until notified
+                    }
+                    Err((StatusCode::SERVICE_UNAVAILABLE, _)) if is_auto => {
+                        // Host went away mid-dispatch in auto mode — retry on another available host
+                    }
+                    Err((_, msg)) => {
+                        let st_kind = if msg.contains("host_paused_or_cut_off") {
+                            ComputeJobStatus::KilledBySwitch
+                        } else {
+                            ComputeJobStatus::Failed
+                        };
+                        let rec = finish_queued(st_kind, Some(msg), None);
+                        let _ = done_tx.send(rec);
+                        return;
+                    }
+                }
+            }
+
+            let notified = st.compute.slot_notify.notified();
+            tokio::select! {
+                _ = cancel_rx.changed() => {}
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
+        }
+    });
+
+    if !orig_wait {
+        return Ok((
+            state.compute.get_job(&job_id).unwrap_or(queue_record),
+            true,
+        ));
+    }
+
+    let wait_budget = max_sync_wait.unwrap_or(queue_timeout);
+    match tokio::time::timeout(wait_budget, done_rx).await {
+        Ok(Ok(final_job)) => Ok((final_job, true)),
+        _ => Ok((
+            state.compute.get_job(&job_id).unwrap_or(queue_record),
+            true,
+        )),
+    }
 }
 
 async fn start_compute_job_inner(
@@ -6083,6 +6814,7 @@ async fn start_compute_job_inner(
     verified_delegated: Option<ComputeDelegatedGrant>,
     remote_caller_host_label: Option<String>,
     max_sync_wait: Option<Duration>,
+    reuse_job_id: Option<String>,
 ) -> Result<ComputeJobRecord, (StatusCode, String)> {
     let infra_id = validate_infra_id(&req.infra_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
@@ -6284,35 +7016,49 @@ async fn start_compute_job_inner(
                 ));
             }
         } else if dec.effect != PolicyEffect::Allow {
-            let _ = state.store.append_event(
-                "compute.denied",
-                Some(infra_id.clone()),
-                req.project_id.clone(),
-                json!({
-                    "infra_id": infra_id,
-                    "access_tier": req.access_tier,
-                    "reason": dec.reason,
-                    "requester": req.requester_entity_id,
-                }),
-            );
-            if let Some(ref host_label) = remote_caller_host_label {
+            let strict_mode = remote_spec.as_ref().is_some_and(|s| s.strict_mode);
+            let explicit_deny = dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some();
+            let auto_allowed_isolated = req.access_tier == ComputeAccessTier::IsolatedBuild
+                && !explicit_deny
+                && host_auto_allows_isolated_build(
+                    state,
+                    &policy,
+                    strict_mode,
+                    req.requester_entity_id.as_deref(),
+                    req.project_id.as_deref(),
+                    &infra_id,
+                );
+            if !auto_allowed_isolated {
+                let _ = state.store.append_event(
+                    "compute.denied",
+                    Some(infra_id.clone()),
+                    req.project_id.clone(),
+                    json!({
+                        "infra_id": infra_id,
+                        "access_tier": req.access_tier,
+                        "reason": dec.reason,
+                        "requester": req.requester_entity_id,
+                    }),
+                );
+                if let Some(ref host_label) = remote_caller_host_label {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated approval for this session",
+                            dec.reason
+                        ),
+                    ));
+                }
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated approval for this session",
-                        dec.reason
+                        "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
+                        dec.reason,
+                        req.access_tier.as_str(),
+                        infra_id
                     ),
                 ));
             }
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
-                    dec.reason,
-                    req.access_tier.as_str(),
-                    infra_id
-                ),
-            ));
         } else if let Some(ref rid) = dec.matched_rule_id {
             matched_rule_for_delegation = state
                 .store
@@ -6462,7 +7208,9 @@ async fn start_compute_job_inner(
         }
     }
 
-    let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
+    let job_id = reuse_job_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("cjob_{}", &crate::short_id::random_hex(12)));
     let now = Utc::now();
 
     // Jobs that run here share this machine's combined budget: take this job's share now (it is
@@ -6648,6 +7396,7 @@ async fn start_compute_job_inner(
         started_at: None,
         finished_at: None,
         duration_ms: None,
+        timeout_secs: Some(timeout_secs),
         effective_cpus: Some((effective_cpus * 100.0).round() / 100.0),
         effective_memory_mb: Some(effective_memory_mb),
         effective_disk_mb: Some(effective_disk_mb),
@@ -7658,7 +8407,7 @@ async fn run_local_compute_job(
                 }
             }
             cmd.arg(image).args(["sh", "-lc", &req.command]);
-            spawn_and_watch_command(
+            let container_out = spawn_and_watch_command(
                 cmd,
                 timeout,
                 cancel_rx,
@@ -7679,7 +8428,19 @@ async fn run_local_compute_job(
                     job_id: job_id.to_string(),
                 }),
             )
-            .await
+            .await;
+            if req.cleanup_image {
+                if let Some(explicit_image) = req.container_image.as_deref() {
+                    let _ = run_container_runtime_subcommand(
+                        runtime,
+                        local_caps.container_docker_host.as_deref(),
+                        &["image", "rm", explicit_image],
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                }
+            }
+            container_out
         }
         ComputeIsolationMode::SandboxDir => {
             let os_sbx_allowed = !os_sandbox_disabled_by_env();
@@ -8040,6 +8801,9 @@ async fn run_remote_compute_job(
             }
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
+            // Always forward the effective hard time limit so the remote MetroDeck daemon
+            // automatically kills runaway processes/containers when `timeout_secs` expires.
+            forwarded.timeout_secs = Some(timeout.as_secs());
             // `run_remote_compute_job` already runs inside the coordinator's background task
             // (the caller returned immediately if `req.wait == false`). Always wait for the
             // remote host's terminal job result here so async (`wait=false`) remote jobs never
@@ -8334,18 +9098,34 @@ async fn run_remote_compute_job(
                     );
                 }
                 Some(Err(e)) => {
+                    let is_timeout = e.is_timeout();
                     let clean_err =
                         crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
                     return (
                         ExecOutcome {
-                            status: ComputeJobStatus::Failed,
+                            status: if is_timeout {
+                                ComputeJobStatus::TimedOut
+                            } else {
+                                ComputeJobStatus::Failed
+                            },
                             exit_code: None,
                             stdout: String::new(),
                             stderr: String::new(),
-                            kill_reason: None,
-                            error: Some(format!(
-                                "remote /infra/v1/compute/exec transport error: {clean_err}"
-                            )),
+                            kill_reason: if is_timeout {
+                                Some(format!(
+                                    "remote compute job exceeded {}s timeout",
+                                    timeout.as_secs()
+                                ))
+                            } else {
+                                None
+                            },
+                            error: Some(if is_timeout {
+                                format!("timed out after {}s on '{}'", timeout.as_secs(), spec.name)
+                            } else {
+                                format!(
+                                    "remote /infra/v1/compute/exec transport error: {clean_err}"
+                                )
+                            }),
                         },
                         Vec::new(),
                     );
@@ -8533,6 +9313,8 @@ pub struct ComputeCatalogQuery {
     #[serde(default)]
     pub min_memory_mb: Option<u64>,
     #[serde(default)]
+    pub workload_kind: Option<String>,
+    #[serde(default)]
     pub include_paused: Option<bool>,
 }
 
@@ -8548,6 +9330,7 @@ pub async fn api_compute_catalog(
             project_id: q.project_id,
             toolchain: q.toolchain,
             min_memory_mb: q.min_memory_mb,
+            workload_kind: q.workload_kind,
             include_paused: q.include_paused.unwrap_or(true),
             operator_mode: true,
         },
@@ -8706,6 +9489,8 @@ pub async fn api_update_local_compute_policy(
         )
     })?;
     let (accepting, reason) = policy.availability();
+    let caps = state.compute.probe_local_capabilities();
+    let budget = HostJobBudget::from_policy(&policy, caps.cpu_cores as f64);
     Ok(Json(json!({
         "ok": true,
         "infra_id": "local-pc",
@@ -8713,6 +9498,8 @@ pub async fn api_update_local_compute_policy(
         "accepting_jobs": accepting,
         "availability_reason": reason,
         "jobs_terminated": terminated,
+        "job_budget": budget,
+        "job_budget_in_use": state.compute.budget_in_use("local-pc"),
     })))
 }
 
@@ -8792,6 +9579,10 @@ pub async fn api_update_infra_compute_policy(
             &reason,
         );
     }
+    if req.preferred_container_runtime.is_some() {
+        state.compute.invalidate_remote_capabilities(&saved.id);
+    }
+    state.compute.notify_slots_changed();
 
     let _ = state.store.append_event(
         "compute.policy_updated",
@@ -8804,8 +9595,8 @@ pub async fn api_update_infra_compute_policy(
         }),
     );
 
-    // Best-effort propagate updated compute policy (e.g. preferred_container_runtime, max_cache_mb,
-    // allow_container_network) to the remote MetroDeck station so it takes effect immediately.
+    // Best-effort propagate updated compute policy (limits, priority, preferred_container_runtime,
+    // max_cache_mb, allow_container_network, etc.) to the remote MetroDeck station immediately.
     let mut remote_synced = false;
     let base = resolve_active_infra_base_url(&state, &saved).await;
     if !base.is_empty() {
@@ -8813,15 +9604,34 @@ pub async fn api_update_infra_compute_policy(
             if let Ok(client) =
                 crate::net_security::build_lan_http_client(Duration::from_secs(5), false)
             {
-                let mut http_req = client
-                    .put(format!("{base}/infra/v1/compute/policy"))
-                    .json(&req);
-                if let Some(tok) =
-                    resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, false).await
-                {
-                    http_req = http_req.bearer_auth(tok);
-                }
-                if let Ok(resp) = http_req.send().await {
+                let send_policy = |tok: Option<String>| {
+                    let mut http_req = client
+                        .put(format!("{base}/infra/v1/compute/policy"))
+                        .json(&req);
+                    if let Some(t) = tok {
+                        if !t.is_empty() {
+                            http_req = http_req.bearer_auth(t);
+                        }
+                    }
+                    http_req.send()
+                };
+                let tok =
+                    resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, false).await;
+                if let Ok(mut resp) = send_policy(tok).await {
+                    if !resp.status().is_success()
+                        && effective_infra_auth_mode(&saved) == InfraAuthMode::Oidc
+                    {
+                        if let Ok(Some(fresh)) = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            resolve_infra_auth_token_fresh_for_endpoint(&state, &saved, &base, true),
+                        )
+                        .await
+                        {
+                            if let Ok(retry_resp) = send_policy(Some(fresh)).await {
+                                resp = retry_resp;
+                            }
+                        }
+                    }
                     remote_synced = resp.status().is_success();
                 }
             }
@@ -9197,6 +10007,8 @@ pub async fn infra_v1_compute_update_policy(
         )
     })?;
     let (accepting, reason) = policy.availability();
+    let caps = state.compute.probe_local_capabilities();
+    let budget = HostJobBudget::from_policy(&policy, caps.cpu_cores as f64);
     Ok(Json(json!({
         "ok": true,
         "infra_id": "local-pc",
@@ -9204,6 +10016,8 @@ pub async fn infra_v1_compute_update_policy(
         "accepting_jobs": accepting,
         "availability_reason": reason,
         "jobs_terminated": terminated,
+        "job_budget": budget,
+        "job_budget_in_use": state.compute.budget_in_use("local-pc"),
     })))
 }
 
@@ -9353,7 +10167,15 @@ pub async fn infra_v1_compute_exec(
     // (never blind operator_bypass).
     sanitize_remote_compute_exec_request(&mut req, &tenant);
     let host_label = local_host_display_name(&state);
-    match start_compute_job_inner(&state, req, false, verified_delegated, Some(host_label), None)
+    match start_compute_job_inner(
+        &state,
+        req,
+        false,
+        verified_delegated,
+        Some(host_label),
+        None,
+        None,
+    )
         .await
     {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
@@ -9685,6 +10507,79 @@ async fn start_windows_installed_container_engine(
     false
 }
 
+async fn run_container_runtime_subcommand(
+    runtime: &str,
+    docker_host: Option<&str>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut cmd = if let Some((wsl_distro, wsl_engine, as_root)) =
+        parse_wsl_container_runtime(runtime)
+    {
+        let wsl_bin =
+            crate::interop::resolve_wsl_exe().unwrap_or_else(|| PathBuf::from("wsl.exe"));
+        let mut c = Command::new(&wsl_bin);
+        #[cfg(target_os = "windows")]
+        {
+            c.creation_flags(0x0800_0000);
+        }
+        c.args(["-d", wsl_distro]);
+        if as_root {
+            c.args(["-u", "root"]);
+        }
+        c.args([
+            "--",
+            "env",
+            "-u",
+            "DOCKER_CONTEXT",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ]);
+        if let Some(dh) = docker_host {
+            c.arg(format!("DOCKER_HOST={dh}"));
+        }
+        c.arg(wsl_engine);
+        c
+    } else {
+        let runtime_bin = resolve_host_binary(runtime).unwrap_or_else(|| PathBuf::from(runtime));
+        let mut c = Command::new(&runtime_bin);
+        #[cfg(target_os = "windows")]
+        {
+            c.creation_flags(0x0800_0000);
+        }
+        if let Some(dh) = docker_host {
+            c.env("DOCKER_HOST", dh);
+        }
+        c
+    };
+    cmd.args(args);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| {
+            format!(
+                "container command '{runtime} {}' timed out after {}s",
+                args.join(" "),
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("failed to spawn container runtime '{runtime}': {e}"))?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if combined.len() > 16 * 1024 {
+        let skip_chars = combined.chars().count().saturating_sub(16 * 1024);
+        combined = combined.chars().skip(skip_chars).collect();
+    }
+    Ok((output.status.success(), combined))
+}
+
 async fn run_local_container_engine_action(
     state: &AppState,
     infra_id: &str,
@@ -9699,6 +10594,7 @@ async fn run_local_container_engine_action(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let mut output_parts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
     let mut action_ok = true;
     let message: String;
 
@@ -9975,10 +10871,108 @@ async fn run_local_container_engine_action(
                 format!("Failed to remove container engine profile '{profile}' on '{host_name}'.")
             };
         }
+        ContainerEngineAction::ListImages => {
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"],
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            action_ok = ok;
+            if ok {
+                for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    images.push(line.to_string());
+                }
+                message = format!(
+                    "Found {} cached container image(s) on '{host_name}'.",
+                    images.len()
+                );
+            } else {
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                message = format!("Failed to list container images on '{host_name}'.");
+            }
+        }
+        ContainerEngineAction::RemoveImage => {
+            let raw_image = req.image.as_deref().unwrap_or("");
+            let valid_image =
+                validate_container_image(raw_image).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["image", "rm", valid_image],
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if !out.trim().is_empty() {
+                output_parts.push(out.trim().to_string());
+            }
+            action_ok = ok;
+            message = if action_ok {
+                format!("Removed container image '{valid_image}' on '{host_name}'.")
+            } else {
+                format!(
+                    "Failed to remove container image '{valid_image}' on '{host_name}' (if another container is using it, wait for it to finish)."
+                )
+            };
+        }
+        ContainerEngineAction::PruneImages => {
+            let Some(runtime) = caps_before.container_runtime.as_deref() else {
+                let note = caps_before
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("start Docker Desktop, WSL 2 Docker, Colima, or Podman first");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Docker isn't running on '{host_name}': {note}"),
+                ));
+            };
+            let (ok, out) = run_container_runtime_subcommand(
+                runtime,
+                caps_before.container_docker_host.as_deref(),
+                &["image", "prune", "-f"],
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if !out.trim().is_empty() {
+                output_parts.push(out.trim().to_string());
+            }
+            action_ok = ok;
+            message = if action_ok {
+                format!("Pruned dangling container image layers on '{host_name}'.")
+            } else {
+                format!("Failed to prune dangling container images on '{host_name}'.")
+            };
+        }
     }
 
     let caps_final = state.compute.probe_local_capabilities();
-    if req.action != ContainerEngineAction::Status {
+    if !req.action.is_read_only() {
         let _ = state.store.append_event(
             "compute.container_engine_changed",
             Some(infra_id.to_string()),
@@ -9987,6 +10981,7 @@ async fn run_local_container_engine_action(
                 "infra_id": infra_id,
                 "action": req.action,
                 "profile": profile,
+                "image": req.image,
                 "ok": action_ok,
                 "container_engine_running": caps_final.container_engine_running,
                 "container_runtime": caps_final.container_runtime,
@@ -10013,6 +11008,7 @@ async fn run_local_container_engine_action(
         configured_cpus: Some(cpus),
         configured_memory_gb: Some(memory_gb),
         configured_disk_gb: Some(disk_gb),
+        images,
         message,
         output_tail: output_parts.join("\n\n"),
     })
@@ -10039,6 +11035,12 @@ async fn manage_container_engine_inner(
         .to_string();
     let _ = validate_container_profile(req.profile.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if req.action == ContainerEngineAction::RemoveImage {
+        validate_container_image(req.image.as_deref().unwrap_or(""))
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    } else if let Some(ref img) = req.image {
+        validate_container_image(img).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
 
     let (is_local, infra_name, policy, remote_spec) = if infra_id == "local-pc" {
         let cfg = get_local_infra_config(state);
@@ -10063,7 +11065,8 @@ async fn manage_container_engine_inner(
         )
     };
 
-    let is_mutating = req.action != ContainerEngineAction::Status;
+    let is_mutating = !req.action.is_read_only();
+    let is_image_cleanup = req.action.is_image_cleanup();
     if is_mutating {
         let (accepting, avail_reason) = policy.availability();
         if !accepting {
@@ -10075,9 +11078,9 @@ async fn manage_container_engine_inner(
             ));
         }
     } else if !operator_bypass {
-        // Security (CAP-R8-H4): Non-operator `status` queries must respect the Kill Switch,
-        // `catalog_visible`, and `catalog_requires_approval` (requiring `Catalog` or
-        // `ContainerEngineSetup` authorization).
+        // Security (CAP-R8-H4): Non-operator `status` / `list_images` queries must respect the
+        // Kill Switch, `catalog_visible`, and `catalog_requires_approval` (requiring `Catalog`,
+        // `IsolatedBuild`, or `ContainerEngineSetup` authorization).
         if policy.kill_switch_engaged || policy.compute_mode == HostComputeMode::Paused {
             let (_, avail_reason) = policy.availability();
             return Err((
@@ -10104,6 +11107,13 @@ async fn manage_container_engine_inner(
                 ComputeAccessTier::Catalog,
                 Some(&infra_id),
             );
+            let iso_dec = check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::IsolatedBuild,
+                Some(&infra_id),
+            );
             let ce_dec = check_compute_authorization(
                 state,
                 req.requester_entity_id.as_deref(),
@@ -10113,45 +11123,83 @@ async fn manage_container_engine_inner(
             );
             let explicit_deny = (cat_dec.effect == PolicyEffect::Deny
                 && cat_dec.matched_rule_id.is_some())
+                || (iso_dec.effect == PolicyEffect::Deny && iso_dec.matched_rule_id.is_some())
                 || (ce_dec.effect == PolicyEffect::Deny && ce_dec.matched_rule_id.is_some());
+            let auto_iso = host_auto_allows_isolated_build(
+                state,
+                &policy,
+                strict_mode,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                &infra_id,
+            );
             let allowed = !explicit_deny
-                && (cat_dec.effect == PolicyEffect::Allow || ce_dec.effect == PolicyEffect::Allow);
+                && (cat_dec.effect == PolicyEffect::Allow
+                    || iso_dec.effect == PolicyEffect::Allow
+                    || ce_dec.effect == PolicyEffect::Allow
+                    || auto_iso);
             if !allowed {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required: inspecting container engine status on '{infra_id}' requires 'catalog' or 'container_engine_setup' access — call operator_fleet_request_access(access_tier='catalog', infra_id='{infra_id}', reason='...') first"
+                        "permission_required: inspecting container engine status/images on '{infra_id}' requires 'catalog', 'isolated_build', or 'container_engine_setup' access — call operator_fleet_request_access(access_tier='catalog', infra_id='{infra_id}', reason='...') first"
                     ),
                 ));
             }
         }
     }
 
-    let mut matched_rule_for_delegation: Option<PermissionRule> = None;
+    let mut matched_rule_for_delegation: Option<(PermissionRule, ComputeAccessTier)> = None;
+    let mut auto_allowed_image_cleanup = false;
     if !operator_bypass && is_mutating {
-        let dec = check_compute_authorization(
+        let strict_mode = remote_spec.as_ref().is_some_and(|s| s.strict_mode);
+        let ce_dec = check_compute_authorization(
             state,
             req.requester_entity_id.as_deref(),
             req.project_id.as_deref(),
             ComputeAccessTier::ContainerEngineSetup,
             Some(&infra_id),
         );
+        let iso_dec = if is_image_cleanup {
+            Some(check_compute_authorization(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                ComputeAccessTier::IsolatedBuild,
+                Some(&infra_id),
+            ))
+        } else {
+            None
+        };
+        let explicit_local_deny = (ce_dec.effect == PolicyEffect::Deny
+            && ce_dec.matched_rule_id.is_some())
+            || iso_dec
+                .as_ref()
+                .is_some_and(|d| d.effect == PolicyEffect::Deny && d.matched_rule_id.is_some());
+
         if let Some(ref delegated) = verified_delegated {
-            if dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some() {
+            if explicit_local_deny {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
                         "permission_required on host '{}': explicitly denied by local policy ({})",
                         remote_caller_host_label.as_deref().unwrap_or(&infra_name),
-                        dec.reason
+                        ce_dec.reason
                     ),
                 ));
             }
+            let delegated_tier = if is_image_cleanup
+                && delegated.access_tier == ComputeAccessTier::IsolatedBuild
+            {
+                ComputeAccessTier::IsolatedBuild
+            } else {
+                ComputeAccessTier::ContainerEngineSetup
+            };
             let delegated_dec = check_compute_authorization(
                 state,
                 Some(&delegated.requester_entity_id),
                 delegated.project_id.as_deref(),
-                ComputeAccessTier::ContainerEngineSetup,
+                delegated_tier,
                 Some(&infra_id),
             );
             if delegated_dec.effect == PolicyEffect::Deny && delegated_dec.matched_rule_id.is_some()
@@ -10165,29 +11213,67 @@ async fn manage_container_engine_inner(
                     ),
                 ));
             }
-        } else if dec.effect != PolicyEffect::Allow {
+        } else if !explicit_local_deny && ce_dec.effect == PolicyEffect::Allow {
+            if let Some(ref rid) = ce_dec.matched_rule_id {
+                matched_rule_for_delegation = state
+                    .store
+                    .list_permission_rules()
+                    .ok()
+                    .and_then(|rules| rules.into_iter().find(|r| r.id == *rid))
+                    .map(|r| (r, ComputeAccessTier::ContainerEngineSetup));
+            }
+        } else if !explicit_local_deny
+            && iso_dec
+                .as_ref()
+                .is_some_and(|d| d.effect == PolicyEffect::Allow)
+        {
+            if let Some(ref rid) = iso_dec.as_ref().and_then(|d| d.matched_rule_id.clone()) {
+                matched_rule_for_delegation = state
+                    .store
+                    .list_permission_rules()
+                    .ok()
+                    .and_then(|rules| rules.into_iter().find(|r| r.id == *rid))
+                    .map(|r| (r, ComputeAccessTier::IsolatedBuild));
+            }
+        } else if !explicit_local_deny
+            && is_image_cleanup
+            && host_auto_allows_isolated_build(
+                state,
+                &policy,
+                strict_mode,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                &infra_id,
+            )
+        {
+            auto_allowed_image_cleanup = true;
+        } else {
+            let needed_tier = if is_image_cleanup {
+                "isolated_build' or 'container_engine_setup"
+            } else {
+                "container_engine_setup"
+            };
             if let Some(ref host_label) = remote_caller_host_label {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated container_engine_setup approval",
-                        dec.reason
+                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated {needed_tier} approval",
+                        ce_dec.reason
                     ),
                 ));
             }
+            let request_tier = if is_image_cleanup {
+                "isolated_build"
+            } else {
+                "container_engine_setup"
+            };
             return Err((
                 StatusCode::FORBIDDEN,
                 format!(
-                    "permission_required: {} — call operator_fleet_request_access(access_tier='container_engine_setup', infra_id='{}', reason='...') to request operator approval",
-                    dec.reason, infra_id
+                    "permission_required: {} — call operator_fleet_request_access(access_tier='{request_tier}', infra_id='{infra_id}', reason='...') to request operator approval",
+                    ce_dec.reason
                 ),
             ));
-        } else if let Some(ref rid) = dec.matched_rule_id {
-            matched_rule_for_delegation = state
-                .store
-                .list_permission_rules()
-                .ok()
-                .and_then(|rules| rules.into_iter().find(|r| r.id == *rid));
         }
     }
 
@@ -10223,13 +11309,14 @@ async fn manage_container_engine_inner(
     let mut resp_opt = None;
     for attempt in 0..2 {
         outbound.delegated_grant = if is_mutating {
-            if let (Some(ref rule), Some(requester)) = (
-                matched_rule_for_delegation.as_ref(),
-                req.requester_entity_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) {
+            let requester_opt = req
+                .requester_entity_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some((rule, grant_tier)), Some(requester)) =
+                (matched_rule_for_delegation.as_ref(), requester_opt)
+            {
                 let now = Utc::now();
                 let target_host = state
                     .compute
@@ -10246,9 +11333,8 @@ async fn manage_container_engine_inner(
                     project_id: req.project_id.clone(),
                     target_infra_id: spec.id.clone(),
                     target_host,
-                    access_tier: ComputeAccessTier::ContainerEngineSetup,
-                    capability: ComputeAccessTier::ContainerEngineSetup
-                        .capability_for(Some(&spec.id)),
+                    access_tier: *grant_tier,
+                    capability: grant_tier.capability_for(Some(&spec.id)),
                     approved_isolation: None,
                     issued_at: now,
                     expires_at: rule_exp,
@@ -10257,6 +11343,34 @@ async fn manage_container_engine_inner(
                         (now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS))
                             .min(rule_exp),
                     ),
+                    request_binding_sha256: Some(compute_container_engine_binding_sha256(&outbound)),
+                    signature: String::new(),
+                };
+                sign_delegated_compute_grant(&mut grant, auth_token.as_deref())
+                    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+                Some(grant)
+            } else if auto_allowed_image_cleanup && is_image_cleanup {
+                let now = Utc::now();
+                let target_host = state
+                    .compute
+                    .cached_remote_capabilities(&spec.id)
+                    .map(|c| c.hostname)
+                    .unwrap_or_else(|| spec.name.clone());
+                let exp = now + chrono::Duration::seconds(MAX_DELEGATED_PROOF_WINDOW_SECS);
+                let mut grant = ComputeDelegatedGrant {
+                    rule_id: format!("auto_img_{}", crate::short_id::random_hex(8)),
+                    approval_id: None,
+                    requester_entity_id: requester_opt.unwrap_or("operator").to_string(),
+                    project_id: req.project_id.clone(),
+                    target_infra_id: spec.id.clone(),
+                    target_host,
+                    access_tier: ComputeAccessTier::IsolatedBuild,
+                    capability: ComputeAccessTier::IsolatedBuild.capability_for(Some(&spec.id)),
+                    approved_isolation: None,
+                    issued_at: now,
+                    expires_at: exp,
+                    jti: Some(generate_delegated_grant_jti()),
+                    proof_expires_at: Some(exp),
                     request_binding_sha256: Some(compute_container_engine_binding_sha256(&outbound)),
                     signature: String::new(),
                 };
@@ -10414,7 +11528,7 @@ pub async fn infra_v1_compute_container_engine(
 
     let incoming_requester = req.requester_entity_id.clone();
     let incoming_grant = req.delegated_grant.take();
-    let verified_delegated = if req.action != ContainerEngineAction::Status {
+    let verified_delegated = if !req.action.is_read_only() {
         let (accepting, avail_reason) = local_cfg.compute_policy.availability();
         if !accepting {
             return Err((
@@ -10429,10 +11543,17 @@ pub async fn infra_v1_compute_container_engine(
         }
         if let Some(grant) = incoming_grant {
             let expected_binding = compute_container_engine_binding_sha256(&req);
+            let expected_tier = if req.action.is_image_cleanup()
+                && grant.access_tier == ComputeAccessTier::IsolatedBuild
+            {
+                ComputeAccessTier::IsolatedBuild
+            } else {
+                ComputeAccessTier::ContainerEngineSetup
+            };
             verify_delegated_compute_grant(
                 &state,
                 &grant,
-                ComputeAccessTier::ContainerEngineSetup,
+                expected_tier,
                 incoming_requester.as_deref(),
                 provided_bearer.as_deref(),
                 Some(expected_binding.as_str()),
@@ -10453,7 +11574,7 @@ pub async fn infra_v1_compute_container_engine(
     req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
     req.project_id = None;
     req.delegated_grant = None;
-    let is_read_only = req.action == ContainerEngineAction::Status;
+    let is_read_only = req.action.is_read_only();
     manage_container_engine_inner(&state, req, is_read_only, verified_delegated, Some(host_label))
         .await
         .map(Json)
@@ -10649,6 +11770,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             true,
         )
@@ -10815,6 +11937,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             };
             let (_tx, rx) = watch::channel(None);
             let (outcome, _) = run_remote_compute_job(
@@ -10909,6 +12032,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let (_tx, rx) = watch::channel(None);
         let (outcome_404, _) = run_remote_compute_job(
@@ -10991,6 +12115,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             true,
         )
@@ -11125,6 +12250,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -11161,6 +12287,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -11200,6 +12327,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: Some("H4sIAAAAAAAA/w==".into()),
             delegated_grant: None,
+            cleanup_image: false,
         };
         sanitize_remote_compute_exec_request(&mut req, "peer-tenant-1");
         assert_eq!(req.infra_id, "local-pc");
@@ -11310,6 +12438,7 @@ mod tests {
             temperature_c: None,
             uptime_sec: Some(3600),
             active_vms: None,
+            ..Default::default()
         };
 
         // First sample recorded
@@ -11444,6 +12573,7 @@ mod tests {
                 project_id: None,
                 toolchain: None,
                 min_memory_mb: None,
+                workload_kind: None,
                 include_paused: true,
                 operator_mode: true,
             },
@@ -11732,6 +12862,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let first = start_compute_job(&state, req("sleep 2", 3000, false), true)
             .await
@@ -11932,6 +13063,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -11952,6 +13084,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: None,
                 project_id: None,
                 delegated_grant: None,
@@ -11984,6 +13117,7 @@ mod tests {
                 memory_gb: None,
                 disk_gb: None,
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -12017,6 +13151,7 @@ mod tests {
                 memory_gb: Some(8),
                 disk_gb: Some(60),
                 profile: None,
+                image: None,
                 requester_entity_id: Some("agt-ce-1".into()),
                 project_id: None,
                 delegated_grant: None,
@@ -12050,6 +13185,7 @@ mod tests {
             memory_gb: Some(8),
             disk_gb: Some(60),
             profile: Some("metrodeck".into()),
+            image: None,
             requester_entity_id: Some("agt-ce-1".into()),
             project_id: None,
             delegated_grant: None,
@@ -12174,6 +13310,7 @@ mod tests {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
         let binding = compute_exec_request_binding_sha256(&sample_req, None);
 
@@ -12374,6 +13511,7 @@ mod tests {
             sync_archive_path: Some(path.to_string_lossy().into_owned()),
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
 
         // 1. Own upload file is allowed
@@ -12518,6 +13656,7 @@ mod tests {
             workspace_patch: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         };
 
         // 1. Default memory limit is 16 GiB (16_384 MiB), clamped only if host policy sets lower
@@ -12727,6 +13866,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(1234),
+            timeout_secs: Some(600),
             effective_cpus: Some(4.0),
             effective_memory_mb: Some(16384),
             effective_disk_mb: Some(65536),
@@ -12910,6 +14050,7 @@ mod tests {
                 project_id: Some("ore-proj".into()),
                 toolchain: None,
                 min_memory_mb: None,
+                workload_kind: None,
                 include_paused: true,
                 operator_mode: false,
             },
@@ -12972,6 +14113,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -13044,6 +14186,7 @@ mod tests {
                 sync_archive_path: None,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image: false,
             },
             false,
         )
@@ -13066,6 +14209,805 @@ mod tests {
 
         srv1.abort();
         srv2.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn container_image_cleanup_validates_binds_and_authorizes_with_isolated_build() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-img-cleanup-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. `remove_image` rejects missing, flag-like, or shell-metachar image refs with 400
+        for bad_img in [None, Some(""), Some("--force"), Some("rust:1.85;rm -rf /")] {
+            let (code, _) = manage_container_engine(
+                &state,
+                ContainerEngineRequest {
+                    infra_id: "local-pc".into(),
+                    action: ContainerEngineAction::RemoveImage,
+                    cpus: None,
+                    memory_gb: None,
+                    disk_gb: None,
+                    profile: None,
+                    image: bad_img.map(String::from),
+                    requester_entity_id: Some("agt-img-1".into()),
+                    project_id: None,
+                    delegated_grant: None,
+                },
+                false,
+            )
+            .await
+            .expect_err("invalid image ref must be rejected");
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+
+        // 2. Without any grant, `remove_image` and `prune_images` fail closed (403)
+        let (code, err) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::RemoveImage,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: Some("rust:1.85-slim".into()),
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("unapproved remove_image must be denied");
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(err.contains("isolated_build"), "got: {err}");
+
+        // 3. Request binding hash binds `image` so a grant for `rust:1.85-slim` cannot be mutated
+        //    to remove `ubuntu:24.04` or turned into `teardown`.
+        let req_rust = ContainerEngineRequest {
+            infra_id: "local-pc".into(),
+            action: ContainerEngineAction::RemoveImage,
+            cpus: None,
+            memory_gb: None,
+            disk_gb: None,
+            profile: None,
+            image: Some("rust:1.85-slim".into()),
+            requester_entity_id: Some("agt-img-1".into()),
+            project_id: None,
+            delegated_grant: None,
+        };
+        let mut req_ubuntu = req_rust.clone();
+        req_ubuntu.image = Some("ubuntu:24.04".into());
+        assert_ne!(
+            compute_container_engine_binding_sha256(&req_rust),
+            compute_container_engine_binding_sha256(&req_ubuntu),
+            "remove_image binding hash must bind image name"
+        );
+
+        // 4. Granting ONLY `isolated_build` allows `remove_image` & `list_images` (forwarding to
+        //    a mock remote host with a signed delegated `IsolatedBuild` grant!) while STILL
+        //    denying `teardown` / `setup` (403).
+        use axum::{routing::post, Router};
+        let mock_remote = Router::new().route(
+            "/infra/v1/compute/container-engine",
+            post(|Json(body): Json<ContainerEngineRequest>| async move {
+                assert_eq!(body.action, ContainerEngineAction::RemoveImage);
+                assert_eq!(body.image.as_deref(), Some("rust:1.85-slim"));
+                let grant = body
+                    .delegated_grant
+                    .expect("delegated grant must be attached for remote remove_image");
+                assert_eq!(grant.access_tier, ComputeAccessTier::IsolatedBuild);
+                assert!(grant.request_binding_sha256.is_some());
+                Json(ContainerEngineResponse {
+                    ok: true,
+                    infra_id: "local-pc".into(),
+                    host_name: "WORKSTATION".into(),
+                    os: "windows".into(),
+                    action: ContainerEngineAction::RemoveImage,
+                    profile: "metrodeck".into(),
+                    container_engine_running: true,
+                    container_runtime: Some("docker".into()),
+                    docker_host: None,
+                    brew_available: false,
+                    colima_available: false,
+                    lima_available: false,
+                    docker_cli_installed: true,
+                    podman_cli_installed: false,
+                    configured_cpus: Some(8),
+                    configured_memory_gb: Some(16),
+                    configured_disk_gb: Some(60),
+                    images: vec![],
+                    message: "Removed container image 'rust:1.85-slim' on 'WORKSTATION'.".into(),
+                    output_tail: "Untagged: rust:1.85-slim".into(),
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_remote).await;
+        });
+
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-workstation-img".into(),
+                name: "WORKSTATION".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: format!("http://{addr}"),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: InfraAuthMode::PairingToken,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: true,
+                health: HealthState::Healthy,
+                version: Some("0.4.2".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy::default(),
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        crate::infra_registry::save_infra_token(&state, "host-workstation-img", "tok-img-test")
+            .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule-iso-img".into(),
+                subject: "entity:agt-img-1".into(),
+                capability: ComputeAccessTier::IsolatedBuild
+                    .capability_for(Some("host-workstation-img")),
+                effect: PolicyEffect::Allow,
+                expires_at: Some(now + chrono::Duration::hours(2)),
+                reason: "approved isolated_build".into(),
+            })
+            .unwrap();
+
+        let res = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "host-workstation-img".into(),
+                action: ContainerEngineAction::RemoveImage,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: Some("rust:1.85-slim".into()),
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect("isolated_build grant must authorize remove_image");
+        assert!(res.ok);
+        assert!(res.message.contains("rust:1.85-slim"));
+
+        // `teardown` must STILL be forbidden with only `isolated_build`
+        let (td_code, _) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "host-workstation-img".into(),
+                action: ContainerEngineAction::Teardown,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                requester_entity_id: Some("agt-img-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("teardown must still require container_engine_setup");
+        assert_eq!(td_code, StatusCode::FORBIDDEN);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn isolated_builds_require_approval_toggle_defaults_closed_and_gates_strict_and_ssh() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-iso-toggle-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Default is fail-closed (`isolated_builds_require_approval == true`)
+        assert!(ComputeHostPolicy::default().isolated_builds_require_approval);
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // 2. Owner disables `isolated_builds_require_approval` on local-pc via policy patch
+        let (pol, _) = update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                isolated_builds_require_approval: Some(false),
+                catalog_requires_approval: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!pol.isolated_builds_require_approval);
+        assert!(infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // Catalog reports `requires_approval_for_isolated == false` and includes `IsolatedBuild`
+        let cat = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: Some("agt-1".into()),
+                project_id: None,
+                toolchain: None,
+                min_memory_mb: None,
+                workload_kind: None,
+                include_paused: true,
+                operator_mode: false,
+            },
+        )
+        .await;
+        let local_entry = cat
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "local-pc")
+            .expect("local-pc in catalog");
+        assert!(!local_entry.requires_approval_for_isolated);
+        assert!(local_entry
+            .authorized_tiers
+            .contains(&ComputeAccessTier::IsolatedBuild));
+
+        // 3. Direct SSH and ContainerEngineSetup MUST still fail closed (403)
+        let (ce_code, _) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Setup,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                requester_entity_id: Some("agt-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("setup must remain gated when isolated_builds_require_approval=false");
+        assert_eq!(ce_code, StatusCode::FORBIDDEN);
+
+        // 4. Explicit Deny rule overrides `isolated_builds_require_approval == false`
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule-deny-agt1".into(),
+                subject: "entity:agt-1".into(),
+                capability: ComputeAccessTier::IsolatedBuild.capability_for(Some("local-pc")),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "explicit deny".into(),
+            })
+            .unwrap();
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-1"),
+            None,
+            "local-pc"
+        ));
+
+        // 5. Strict Mode on a remote host ALWAYS overrides `isolated_builds_require_approval == false`
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-strict-iso".into(),
+                name: "StrictHost".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: "http://127.0.0.1:9".into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: HealthState::Healthy,
+                version: Some("0.4.2".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: true,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy {
+                    isolated_builds_require_approval: false,
+                    ..ComputeHostPolicy::default()
+                },
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        assert!(!infra_auto_allows_isolated_build(
+            &state,
+            Some("agt-2"),
+            None,
+            "host-strict-iso"
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn machine_job_priority_and_long_build_routing_rank_higher_priority_and_avoid_busy_hosts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-job-prio-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        // 1. Default job_priority is 50; patch clamps to 0..=100
+        assert_eq!(ComputeHostPolicy::default().job_priority, 50);
+        let mut local_pol = ComputeHostPolicy::default();
+        apply_compute_policy_patch(
+            &mut local_pol,
+            &UpdateComputePolicyRequest {
+                job_priority: Some(150),
+                ..Default::default()
+            },
+        );
+        assert_eq!(local_pol.job_priority, 100);
+
+        // Set local-pc to low/fallback priority (20)
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                job_priority: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Register two remote machines: primary workstation (priority 90) and secondary laptop (priority 65)
+        for (id, name, prio) in [
+            ("host-primary-pc", "PrimaryBuildPC", 90u8),
+            ("host-secondary-pc", "SecondaryBuildPC", 65u8),
+        ] {
+            state
+                .store
+                .upsert_managed_infra(ManagedInfraSpec {
+                    id: id.into(),
+                    name: name.into(),
+                    mode: ManagedInfraMode::HostNode,
+                    endpoint: "http://127.0.0.1:9".into(),
+                    endpoints: vec![],
+                    connectivity: Default::default(),
+                    auth_mode: InfraAuthMode::Disabled,
+                    oidc: None,
+                    allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                    drivers: vec!["docker".into()],
+                    has_credentials: false,
+                    health: HealthState::Healthy,
+                    version: Some("0.4.3".into()),
+                    last_seen_at: Some(now),
+                    setup_state: None,
+                    setup_error: None,
+                    setup_steps: vec![],
+                    last_setup_at: None,
+                    strict_mode: false,
+                    ssh_target: None,
+                    ssh_port: None,
+                    ssh_secret_id: None,
+                    compute_policy: ComputeHostPolicy {
+                        job_priority: prio,
+                        max_concurrent_jobs: 2,
+                        ..ComputeHostPolicy::default()
+                    },
+                    tags: vec![],
+                    metadata: BTreeMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // 2. Catalog ranks PrimaryBuildPC (90) > SecondaryBuildPC (65) > local-pc (20)
+        let cat = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                workload_kind: Some("long_build".into()),
+                include_paused: true,
+                operator_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(cat.recommended_infra_id.as_deref(), Some("host-primary-pc"));
+        assert_eq!(
+            cat.recommended_for_long_builds_infra_id.as_deref(),
+            Some("host-primary-pc")
+        );
+        assert!(
+            cat.routing_guidance.contains("PrimaryBuildPC"),
+            "routing_guidance should name highest-priority offload PC: {}",
+            cat.routing_guidance
+        );
+        let primary = cat
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "host-primary-pc")
+            .unwrap();
+        assert_eq!(primary.job_priority, 90);
+        assert!(primary.routing_hint.contains("Primary"));
+
+        // 3. Simulate a long build already chewing away on PrimaryBuildPC (>60s elapsed) + full slots ->
+        // SecondaryBuildPC becomes recommended for the next long build!
+        for idx in 0..2 {
+            let jid = format!("cjob_long_{idx}");
+            let _rx = state
+                .compute
+                .register_active(&jid, "host-primary-pc", None);
+            state.compute.insert_job(ComputeJobRecord {
+                job_id: jid,
+                infra_id: "host-primary-pc".into(),
+                infra_name: "PrimaryBuildPC".into(),
+                project_id: None,
+                requester_entity_id: None,
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation_used: ComputeIsolationMode::Container,
+                command: "cargo build --release".into(),
+                workdir: None,
+                status: ComputeJobStatus::Running,
+                exit_code: None,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                artifacts_fetched: vec![],
+                artifacts_archive_b64: None,
+                error: None,
+                kill_reason: None,
+                created_at: now - chrono::Duration::seconds(180),
+                started_at: Some(now - chrono::Duration::seconds(175)),
+                finished_at: None,
+                duration_ms: None,
+                timeout_secs: Some(600),
+                effective_cpus: None,
+                effective_memory_mb: None,
+                effective_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                limits_enforcement: None,
+                isolation_details: None,
+                sync_manifest: None,
+                container_runtime: None,
+                host_version: None,
+            });
+        }
+
+        let cat_busy = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                workload_kind: Some("long_build".into()),
+                include_paused: true,
+                operator_mode: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            cat_busy.recommended_for_long_builds_infra_id.as_deref(),
+            Some("host-secondary-pc"),
+            "when PrimaryBuildPC is full with long builds, long builds must route to SecondaryBuildPC"
+        );
+        let primary_busy = cat_busy
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "host-primary-pc")
+            .unwrap();
+        assert_eq!(primary_busy.active_long_jobs, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_queue_wakes_immediately_when_live_limits_increase_and_supports_reject() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-auto-queue-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Allow isolated builds without approval on local-pc with 1 concurrent slot, plus
+        // explicit sandbox_dir approval so the unit test runs quickly without pulling a Docker image.
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                catalog_requires_approval: Some(false),
+                allow_isolated_builds: Some(true),
+                isolated_builds_require_approval: Some(false),
+                max_concurrent_jobs: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_auto_queue_sbx".into(),
+                subject: "entity:agt-auto".into(),
+                capability: "compute.exec.sandbox_dir.local-pc".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "unit test explicit sandbox_dir grant".into(),
+            })
+            .unwrap();
+
+        // Occupy the single slot on local-pc with a dummy active job
+        let _active_rx = state
+            .compute
+            .register_active("cjob_blocker", "local-pc", Some("agt-auto".into()));
+
+        // 1. Submit an auto-routed job with omitted infra_id -> queues automatically (FIFO)
+        let (queued_job, was_queued) = submit_auto_or_queued_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: String::new(),
+                command: "echo auto-slot-ran".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-auto".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("auto-routed job should enqueue when all slots are busy");
+        assert!(was_queued);
+        assert_eq!(queued_job.status, ComputeJobStatus::Queued);
+
+        // 2. Submit a second auto-routed job and reject it while still queued
+        let (rejected_job, _) = submit_auto_or_queued_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "auto".into(),
+                command: "echo should-be-rejected".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(30),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-auto".into()),
+                workspace_patch: None,
+                wait: false,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("second queued job should enqueue");
+        let cancelled = state
+            .compute
+            .cancel_job(&rejected_job.job_id, None, "Rejected from Kanban")
+            .unwrap();
+        assert!(cancelled, "cancel_job must cancel queued jobs too");
+
+        // Wait briefly for cancelled status to land
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let rej_state = state.compute.get_job(&rejected_job.job_id).unwrap();
+        assert_eq!(rej_state.status, ComputeJobStatus::Cancelled);
+
+        // 3. Raise max_concurrent_jobs live from 1 -> 2 -> queued_job wakes immediately and runs!
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                max_concurrent_jobs: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut finished = None;
+        for _ in 0..80 {
+            if let Some(j) = state.compute.get_job(&queued_job.job_id) {
+                if j.status.is_terminal() {
+                    finished = Some(j);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = finished.expect("queued job should wake immediately when max_concurrent_jobs rises live");
+        assert_eq!(done.infra_id, "local-pc");
+        assert_eq!(done.status, ComputeJobStatus::Succeeded);
+        assert!(done.stdout_tail.contains("auto-slot-ran"));
+
+        state.compute.unregister_active("cjob_blocker");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn job_exceeding_agent_timeout_secs_is_automatically_killed_by_daemon() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-timeout-kill-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        update_local_compute_policy(
+            &state,
+            &UpdateComputePolicyRequest {
+                allow_isolated_builds: Some(true),
+                isolated_builds_require_approval: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_timeout_sbx".into(),
+                subject: "entity:agt-timeout".into(),
+                capability: "compute.exec.sandbox_dir.local-pc".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "unit test explicit sandbox_dir grant".into(),
+            })
+            .unwrap();
+
+        let job = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "local-pc".into(),
+                command: "sleep 30".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(5),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-timeout".into()),
+                workspace_patch: None,
+                wait: true,
+                max_cpus: None,
+                max_memory_mb: None,
+                max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
+                cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
+                delegated_grant: None,
+                cleanup_image: false,
+            },
+            false,
+        )
+        .await
+        .expect("timed out job should return Completed record with TimedOut status");
+
+        assert_eq!(job.status, ComputeJobStatus::TimedOut);
+        assert_eq!(job.timeout_secs, Some(5));
+        assert!(
+            job.kill_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("exceeded 5s timeout"),
+            "expected timeout kill_reason, got: {:?}",
+            job.kill_reason
+        );
+        assert_eq!(
+            state.compute.active_count_for_infra("local-pc"),
+            0,
+            "timed out job must release its machine slot immediately"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

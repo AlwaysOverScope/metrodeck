@@ -244,6 +244,7 @@ async fn direct_ssh_cannot_be_bypassed_by_wildcard_rule_and_requires_host_opt_in
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -351,6 +352,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -389,6 +391,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -460,6 +463,7 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -516,6 +520,7 @@ async fn laptop_idle_only_mode_reclaims_active_jobs_when_owner_returns() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -579,6 +584,7 @@ async fn artifact_path_traversal_is_rejected() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -720,7 +726,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         Store::open_in_memory().unwrap(),
     );
 
-    // Enable local hosting on Machine B (target host, e.g. WORKSTATION / MacBook)
+    // Enable local hosting on Machine B (target host, e.g. WORKSTATION-B / MacBook)
     let app_b = build_router(state_b.clone());
     let (st_cfg, _) = json_request(
         &app_b,
@@ -779,13 +785,13 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         let _ = axum::serve(listener, app_b).await;
     });
 
-    // Register the requesting agent session locally on Machine A (just like ore-2-44ddd920 on Homelab)
+    // Register the requesting agent session locally on Machine A (just like test-agent-delegated-1 on Homelab)
     let now = Utc::now();
     state_a
         .store
         .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
-            entity_id: "ore-2-44ddd920".into(),
-            name: "ore-2".into(),
+            entity_id: "test-agent-delegated-1".into(),
+            name: "test-agent".into(),
             runtime: metrodeck_protocol::AgentRuntime::Claude,
             transport: Default::default(),
             role: "worker".into(),
@@ -795,10 +801,10 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sandbox_id: "local".into(),
             lockai_session_id: None,
             conversation_id: None,
-            project_id: Some("ore-de252e01".into()),
+            project_id: Some("test-proj-delegated-1".into()),
             integration_id: None,
             mcp_ids: vec![],
-            clawtree_session: Some("ore-2-44ddd920".into()),
+            clawtree_session: None,
             worktree_mode: Default::default(),
             worktree_path: None,
             worktree_branch: None,
@@ -817,7 +823,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         .unwrap();
 
     // Register Machine B on Machine A with its real hostname
-    let target_infra_id = "host-workstation-01a27b77";
+    let target_infra_id = "host-test-remote-b";
     state_a
         .store
         .upsert_managed_infra(ManagedInfraSpec {
@@ -869,8 +875,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(15),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
-            requester_entity_id: Some("ore-2-44ddd920".into()),
+            project_id: Some("test-proj-delegated-1".into()),
+            requester_entity_id: Some("test-agent-delegated-1".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: None,
@@ -883,6 +889,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -900,7 +907,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo no-grant",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "wait": true
         }))
         .send()
@@ -921,7 +928,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     let (_, req_res) = json_request(
         &app_a,
         Method::POST,
-        "/mcp?agent_id=ore-2-44ddd920&project_id=ore-de252e01",
+        "/mcp?agent_id=test-agent-delegated-1&project_id=test-proj-delegated-1",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -969,8 +976,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(30),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
-            requester_entity_id: Some("ore-2-44ddd920".into()),
+            project_id: Some("test-proj-delegated-1".into()),
+            requester_entity_id: Some("test-agent-delegated-1".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: Some(1.0),
@@ -983,6 +990,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1019,8 +1027,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(30),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
-            requester_entity_id: Some("ore-2-44ddd920".into()),
+            project_id: Some("test-proj-delegated-1".into()),
+            requester_entity_id: Some("test-agent-delegated-1".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: None,
@@ -1033,6 +1041,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1063,8 +1072,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(15),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
-            requester_entity_id: Some("ore-2-44ddd920".into()),
+            project_id: Some("test-proj-delegated-1".into()),
+            requester_entity_id: Some("test-agent-delegated-1".into()),
             wait: false,
             workspace_patch: None,
             max_cpus: None,
@@ -1077,6 +1086,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1119,7 +1129,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(15),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
+            project_id: Some("test-proj-delegated-1".into()),
             requester_entity_id: Some("different-session-999".into()),
             workspace_patch: None,
             wait: true,
@@ -1133,6 +1143,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1153,7 +1164,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         env: BTreeMap::new(),
         fetch_artifacts: vec![],
         project_id: None,
-        requester_entity_id: Some("ore-2-44ddd920".into()),
+        requester_entity_id: Some("test-agent-delegated-1".into()),
         workspace_patch: None,
         wait: true,
         max_cpus: None,
@@ -1166,6 +1177,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         sync_archive_path: None,
         workspace_archive_b64: None,
         delegated_grant: None,
+        cleanup_image: false,
     };
     let make_valid_grant = |cmd: &str| {
         let req_for_bind = make_bound_req(cmd);
@@ -1174,8 +1186,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         let mut g = ComputeDelegatedGrant {
             rule_id: approved_rule_id.clone(),
             approval_id: Some(approval_id.to_string()),
-            requester_entity_id: "ore-2-44ddd920".into(),
-            project_id: Some("ore-de252e01".into()),
+            requester_entity_id: "test-agent-delegated-1".into(),
+            project_id: Some("test-proj-delegated-1".into()),
             target_infra_id: target_infra_id.into(),
             target_host: host_b_name.clone(),
             access_tier: ComputeAccessTier::IsolatedBuild,
@@ -1211,7 +1223,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo exp",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": expired_grant,
             "wait": true
         }))
@@ -1256,7 +1268,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo wrong-host",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": wrong_host_grant,
             "wait": true
         }))
@@ -1274,7 +1286,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo base",
             "access_tier": "direct_ssh",
             "isolation": "direct_ssh",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": valid_grant,
             "wait": true
         }))
@@ -1294,7 +1306,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo tampered",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": tampered_grant,
             "wait": true
         }))
@@ -1312,7 +1324,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo MUTATED-EVIL-COMMAND",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": valid_grant,
             "wait": true
         }))
@@ -1331,7 +1343,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo replay-once",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": replayable_grant,
             "wait": true
         }))
@@ -1347,7 +1359,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo replay-once",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": replayable_grant,
             "wait": true
         }))
@@ -1374,7 +1386,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo base",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": valid_grant,
             "wait": true
         }))
@@ -1400,7 +1412,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo base",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": valid_grant,
             "wait": true
         }))
@@ -1437,7 +1449,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             "command": "echo revoked",
             "access_tier": "isolated_build",
             "isolation": "auto",
-            "requester_entity_id": "ore-2-44ddd920",
+            "requester_entity_id": "test-agent-delegated-1",
             "delegated_grant": fresh_grant,
             "wait": true
         }))
@@ -1460,8 +1472,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             timeout_secs: Some(15),
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
-            project_id: Some("ore-de252e01".into()),
-            requester_entity_id: Some("ore-2-44ddd920".into()),
+            project_id: Some("test-proj-delegated-1".into()),
+            requester_entity_id: Some("test-agent-delegated-1".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: None,
@@ -1474,6 +1486,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1505,26 +1518,26 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
     );
     let app = build_router(state.clone());
 
-    // Approve isolated_build on local-pc for session `ore-2`
+    // Approve isolated_build on local-pc for session `test-agent`
     let now_s = Utc::now();
     state
         .store
         .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
-            entity_id: "ore-2".into(),
-            name: "ore-2".into(),
+            entity_id: "test-agent".into(),
+            name: "test-agent".into(),
             runtime: metrodeck_protocol::AgentRuntime::Claude,
             transport: Default::default(),
             role: "worker".into(),
             host_id: "local-default".into(),
             infra_id: None,
             environment_id: None,
-            sandbox_id: "sbx-ore-2".into(),
+            sandbox_id: "sbx-test-agent".into(),
             lockai_session_id: None,
             conversation_id: None,
             project_id: None,
             integration_id: None,
             mcp_ids: vec![],
-            clawtree_session: Some("ore-2".into()),
+            clawtree_session: Some("test-agent".into()),
             worktree_mode: Default::default(),
             worktree_path: None,
             worktree_branch: None,
@@ -1545,7 +1558,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
         .store
         .upsert_permission_rule(PermissionRule {
             id: "rule_local_iso".into(),
-            subject: "entity:ore-2".into(),
+            subject: "entity:test-agent".into(),
             capability: "compute.exec.isolated.local-pc".into(),
             effect: PolicyEffect::Allow,
             expires_at: None,
@@ -1582,7 +1595,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
         .store
         .upsert_permission_rule(PermissionRule {
             id: "rule_mbp_iso".into(),
-            subject: "entity:ore-2".into(),
+            subject: "entity:test-agent".into(),
             capability: "compute.exec.isolated.host-mbp-01".into(),
             effect: PolicyEffect::Allow,
             expires_at: None,
@@ -1658,7 +1671,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
             project_id: None,
-            requester_entity_id: Some("ore-2".into()),
+            requester_entity_id: Some("test-agent".into()),
             workspace_patch: None,
             wait: false,
             max_cpus: None,
@@ -1671,6 +1684,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1687,7 +1701,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
         .store
         .upsert_permission_rule(PermissionRule {
             id: "rule_run_iso".into(),
-            subject: "entity:ore-2".into(),
+            subject: "entity:test-agent".into(),
             capability: "compute.exec.isolated.host-running-docker".into(),
             effect: PolicyEffect::Allow,
             expires_at: None,
@@ -1710,7 +1724,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
             project_id: None,
-            requester_entity_id: Some("ore-2".into()),
+            requester_entity_id: Some("test-agent".into()),
             workspace_patch: None,
             wait: false,
             max_cpus: None,
@@ -1723,6 +1737,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1734,7 +1749,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
     let (_, req_sbx) = json_request(
         &app,
         Method::POST,
-        "/mcp?agent_id=ore-2",
+        "/mcp?agent_id=test-agent",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1764,7 +1779,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
     assert_eq!(dec_st, StatusCode::OK);
     assert!(metrodeck_server::compute::has_explicit_sandbox_dir_approval(
         &state,
-        Some("ore-2"),
+        Some("test-agent"),
         None,
         "host-running-docker"
     ));
@@ -1784,7 +1799,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
             project_id: None,
-            requester_entity_id: Some("ore-2".into()),
+            requester_entity_id: Some("test-agent".into()),
             workspace_patch: None,
             wait: false,
             max_cpus: None,
@@ -1797,6 +1812,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -1811,7 +1827,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
 #[tokio::test]
 async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_authorized() {
     let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
-    seed_remote_station(&state, "host-workstation-01", "WORKSTATION", false);
+    seed_remote_station(&state, "host-workstation-b-01", "WORKSTATION-B", false);
     let app = build_router(state.clone());
 
     let mut ids = Vec::new();
@@ -1819,7 +1835,7 @@ async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_au
         let (_, res) = json_request(
             &app,
             Method::POST,
-            "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+            "/mcp?agent_id=test-agent-delegated-1&project_id=ore-proj",
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": i + 1,
@@ -1828,8 +1844,8 @@ async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_au
                     "name": "operator_fleet_request_access",
                     "arguments": {
                         "access_tier": "isolated_build",
-                        "infra_id": "host-workstation-01",
-                        "reason": "Run Rust build on WORKSTATION"
+                        "infra_id": "host-workstation-b-01",
+                        "reason": "Run Rust build on WORKSTATION-B"
                     }
                 }
             })),
@@ -1864,7 +1880,7 @@ async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_au
     let (_, after_res) = json_request(
         &app,
         Method::POST,
-        "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+        "/mcp?agent_id=test-agent-delegated-1&project_id=ore-proj",
         Some(json!({
             "jsonrpc": "2.0",
             "id": 99,
@@ -1873,7 +1889,7 @@ async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_au
                 "name": "operator_fleet_request_access",
                 "arguments": {
                     "access_tier": "isolated_build",
-                    "infra_id": "host-workstation-01",
+                    "infra_id": "host-workstation-b-01",
                     "reason": "Retry after approval"
                 }
             }
@@ -1895,7 +1911,7 @@ async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_au
         let (_, r) = json_request(
             &app,
             Method::POST,
-            "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+            "/mcp?agent_id=test-agent-delegated-1&project_id=ore-proj",
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": 200 + i,
@@ -1975,7 +1991,7 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
     // Issue #4: 32-core host allows 16 cores, 16 GB RAM, 100 GB disk, low priority without local clamping
     let policy = ComputeHostPolicy::default(); // max_cpu_pct=75 -> 24 cores on 32-core host
     let big_req = ComputeExecRequest {
-        infra_id: "host-workstation".into(),
+        infra_id: "host-workstation-b".into(),
         command: "cargo test".into(),
         access_tier: ComputeAccessTier::IsolatedBuild,
         isolation: ComputeIsolationMode::Auto,
@@ -1999,6 +2015,7 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
         sync_archive_path: None,
         workspace_archive_b64: None,
         delegated_grant: None,
+        cleanup_image: false,
     };
     let (cpus, mem, disk) =
         metrodeck_server::compute::validate_job_resource_limits(&big_req, &policy, Some(32.0))
@@ -2058,6 +2075,7 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
     )
@@ -2121,7 +2139,7 @@ async fn issue_7_mcp_token_revocation_and_key_rotation() {
     );
     let app = build_router(state.clone());
     let now = chrono::Utc::now();
-    for (aid, name) in [("ore-2-44ddd920", "ore-2"), ("ore-7-999", "ore-7")] {
+    for (aid, name) in [("test-agent-delegated-1", "test-agent"), ("test-agent-other-999", "test-agent-other")] {
         state
             .store
             .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
@@ -2160,22 +2178,22 @@ async fn issue_7_mcp_token_revocation_and_key_rotation() {
 
     let tok_ore2 = metrodeck_server::mcp::sign_mcp_session_token(
         &state,
-        Some("ore-2-44ddd920"),
+        Some("test-agent-delegated-1"),
         Some("ore-proj"),
-        Some("ore-2"),
+        Some("test-agent"),
         "worker",
     );
     let tok_ore7 = metrodeck_server::mcp::sign_mcp_session_token(
         &state,
-        Some("ore-7-999"),
+        Some("test-agent-other-999"),
         Some("ore-proj"),
-        Some("ore-7"),
+        Some("test-agent-other"),
         "worker",
     );
     assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore2).is_ok());
     assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore7).is_ok());
 
-    // 1. Revoke ONLY ore-2's exposed token -> ore-2 rejected, ore-7 still valid
+    // 1. Revoke ONLY test-agent's exposed token -> test-agent rejected, test-agent-other still valid
     let (st, body) = json_request(
         &app,
         Method::POST,
@@ -2188,7 +2206,7 @@ async fn issue_7_mcp_token_revocation_and_key_rotation() {
     assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore2).is_err());
     assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore7).is_ok());
 
-    // 2. Rotate signing key -> ALL previous tokens (including ore-7) immediately invalidated;
+    // 2. Rotate signing key -> ALL previous tokens (including test-agent-other) immediately invalidated;
     // newly minted tokens verify cleanly!
     let (st_rot, rot_body) = json_request(
         &app,
@@ -2203,9 +2221,9 @@ async fn issue_7_mcp_token_revocation_and_key_rotation() {
 
     let fresh_tok = metrodeck_server::mcp::sign_mcp_session_token(
         &state,
-        Some("ore-7-999"),
+        Some("test-agent-other-999"),
         Some("ore-proj"),
-        Some("ore-7"),
+        Some("test-agent-other"),
         "worker",
     );
     assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &fresh_tok).is_ok());
@@ -2261,16 +2279,16 @@ async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() 
     state
         .store
         .upsert_agent_session(make_agent(
-            "ore-7-sender",
-            "ore-7",
+            "test-agent-other-sender",
+            "test-agent-other",
             metrodeck_protocol::EntityStatus::Idle,
         ))
         .unwrap();
     state
         .store
         .upsert_agent_session(make_agent(
-            "ore-2-stopped",
-            "ore-2",
+            "test-agent-stopped",
+            "test-agent",
             metrodeck_protocol::EntityStatus::Stopped,
         ))
         .unwrap();
@@ -2280,9 +2298,9 @@ async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() 
         &state,
         "proj-msg",
         metrodeck_server::orchestrator::OrchestratorSendRequest {
-            target: "ore-2-stopped".into(),
-            prompt: "[From ore-7 (worker, id=ore-7-sender)]: hello".into(),
-            from_orchestrator_id: Some("ore-7-sender".into()),
+            target: "test-agent-stopped".into(),
+            prompt: "[From test-agent-other (worker, id=test-agent-other-sender)]: hello".into(),
+            from_orchestrator_id: Some("test-agent-other-sender".into()),
             note_path: None,
             allow_orchestrator_target: true,
             mode: Default::default(),
@@ -2293,20 +2311,20 @@ async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() 
     assert!(err.contains("stopped"));
 
     // 2. Durable in-flight prompt survives simulated daemon restart via SQLite rehydration
-    let msg = "[From ore-7 (worker, id=ore-7-sender)]: don't lose this across restart";
+    let msg = "[From test-agent-other (worker, id=test-agent-other-sender)]: don't lose this across restart";
     let item_json = json!({
         "id": "inflight_test_1",
-        "agent_id": "ore-2-stopped",
+        "agent_id": "test-agent-stopped",
         "prompt": msg,
         "source": "orchestrator",
-        "sender_entity_id": "ore-7-sender",
+        "sender_entity_id": "test-agent-other-sender",
         "created_at": now,
     });
     state
         .store
         .upsert_agent_prompt_queue_item(
             "inflight_test_1",
-            "ore-2-stopped",
+            "test-agent-stopped",
             -1,
             &item_json,
             &now.to_rfc3339(),
@@ -2314,10 +2332,10 @@ async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() 
         .unwrap();
     // Simulate daemon restart -> rehydrate from SQLite
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
-    let restored = metrodeck_server::engine::list_queued_prompts("ore-2-stopped");
+    let restored = metrodeck_server::engine::list_queued_prompts("test-agent-stopped");
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].id, "inflight_test_1");
-    assert_eq!(restored[0].sender_entity_id.as_deref(), Some("ore-7-sender"));
+    assert_eq!(restored[0].sender_entity_id.as_deref(), Some("test-agent-other-sender"));
     assert_eq!(restored[0].prompt, msg);
 }
 
@@ -2528,6 +2546,7 @@ async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cach
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2563,6 +2582,7 @@ async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cach
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2682,12 +2702,12 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
         .unwrap();
     metrodeck_server::infra_registry::save_infra_token(&state_a, "host-remote-ore", &pairing_token)
         .unwrap();
-    // Approve isolated_build (and explicit sandbox_dir for this host) for ore-2 on host-remote-ore
+    // Approve isolated_build (and explicit sandbox_dir for this host) for test-agent on host-remote-ore
     state_a
         .store
         .upsert_permission_rule(PermissionRule {
             id: "rule_ore_extend".into(),
-            subject: "ore-2".into(),
+            subject: "test-agent".into(),
             capability: "compute.exec.isolated.host-remote-ore".into(),
             effect: PolicyEffect::Allow,
             expires_at: Some(now + chrono::Duration::seconds(3600)),
@@ -2698,7 +2718,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
         .store
         .upsert_permission_rule(PermissionRule {
             id: "rule_ore_sbx".into(),
-            subject: "ore-2".into(),
+            subject: "test-agent".into(),
             capability: "compute.exec.sandbox_dir.host-remote-ore".into(),
             effect: PolicyEffect::Allow,
             expires_at: Some(now + chrono::Duration::seconds(3600)),
@@ -2737,7 +2757,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             env: BTreeMap::new(),
             fetch_artifacts: vec!["out".into(), "top.txt".into()],
             project_id: Some(proj_id.clone()),
-            requester_entity_id: Some("ore-2".into()),
+            requester_entity_id: Some("test-agent".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: None,
@@ -2750,6 +2770,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         false,
     )
@@ -2811,7 +2832,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             env: BTreeMap::new(),
             fetch_artifacts: vec![],
             project_id: Some(proj_id.clone()),
-            requester_entity_id: Some("ore-2".into()),
+            requester_entity_id: Some("test-agent".into()),
             workspace_patch: None,
             wait: true,
             max_cpus: None,
@@ -2824,6 +2845,7 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
             sync_archive_path: None,
             workspace_archive_b64: None,
             delegated_grant: None,
+            cleanup_image: false,
         },
         true,
         Some(std::time::Duration::from_millis(120)),
@@ -2876,4 +2898,29 @@ async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
 
     srv_b.abort();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn integration_tests_are_isolated_from_live_tmux_and_pty_sockets() {
+    // Integration tests link `metrodeck_server` WITHOUT `#[cfg(test)]`.
+    // Verify that `tmux_socket_name()` still isolates to a per-PID socket instead of `None`
+    // (which would target the operator's live tmux server), and that `pty_backend` never
+    // targets the host's live `metrodeck-pty` socket.
+    let sock = metrodeck_server::tmux::tmux_socket_name();
+    assert!(
+        sock.as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
+        "integration test binary must NEVER hit the default live tmux socket: got {sock:?}"
+    );
+    let pty_sock = metrodeck_server::pty_backend::effective_pty_socket_path();
+    assert_ne!(
+        pty_sock,
+        metrodeck_pty::default_socket_path(),
+        "integration test binary must NEVER hit the live default metrodeck-pty socket"
+    );
+    assert!(
+        !metrodeck_server::pty_backend::is_pty_enabled_or_running(),
+        "integration test binary without explicit METRODECK_PTY_SOCKET must not probe live metrodeck-pty"
+    );
 }

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  analyzeSlideGuardrails,
   buildHtmlSlideSrcdoc,
   createDefaultDeck,
   createSlideFromLayout,
   deckDisplayName,
+  formatHtmlSnippet,
   isDeckPath,
   normalizeSlide,
   parsePresentationDeck,
@@ -234,4 +236,51 @@ test('WEB-R8-H1 & WEB-R8-M1: srcdoc injects offline-only CSP, escapes whitespace
   badExportDeck.slides[0].background = 'image-set(url(https://evil.example/b) 1x)';
   const exported = buildStandalonePresentationHtml(badExportDeck);
   assert.equal(exported.includes('evil.example'), false);
+});
+
+test('presentation guardrails lock 1280x720 auto-fit iframe, detect overcrowded slides, and format minified HTML', () => {
+  const deck = createDefaultDeck({ title: 'Guardrails', mode: 'html', theme: 'obsidian' });
+  const denseRows = Array.from(
+    { length: 8 },
+    (_, i) =>
+      `<div class="n">${i + 1}</div><div class="who">Stage ${i + 1}</div><div class="b">Detailed explanation of step ${i + 1} with lots of prose describing what happens on the yard and how conflicts are settled across every node.</div>`
+  ).join('');
+  deck.slides[0].html = `<div class="s"><h1>One landing, step by step</h1><div class="seq">${denseRows}</div></div>`;
+  deck.slides[0].css = '.s { min-width: 1440px; min-height: 960px; font-size: 10px; }';
+
+  // 1. buildHtmlSlideSrcdoc locks #ae-slide-frame to exact 1280x720 and includes auto-fit + telemetry
+  const srcdoc = buildHtmlSlideSrcdoc(deck.slides[0], deck);
+  assert.ok(srcdoc.includes('min-width: 1280px;'));
+  assert.ok(srcdoc.includes('min-height: 720px;'));
+  assert.ok(srcdoc.includes('<div id="ae-slide-content">'));
+  assert.ok(srcdoc.includes("type: 'metrodeck-slide-metrics'"));
+  assert.ok(srcdoc.includes("content.classList.add('is-autofit')"));
+
+  // 2. analyzeSlideGuardrails catches overcrowded HTML slides
+  const htmlIssues = analyzeSlideGuardrails(deck.slides[0], deck);
+  const codes = htmlIssues.map((i) => i.code);
+  assert.ok(codes.includes('html_text_too_dense'), `missing html_text_too_dense in ${codes}`);
+  assert.ok(codes.includes('html_too_many_rows'), `missing html_too_many_rows in ${codes}`);
+  assert.ok(codes.includes('html_oversized_width'), `missing html_oversized_width in ${codes}`);
+  assert.ok(codes.includes('html_oversized_height'), `missing html_oversized_height in ${codes}`);
+  assert.ok(codes.includes('html_tiny_font'), `missing html_tiny_font in ${codes}`);
+  assert.ok(codes.includes('html_minified_blob'), `missing html_minified_blob in ${codes}`);
+
+  // 3. Clean concise HTML slide has zero warnings
+  const cleanHtmlSlide = createSlideFromLayout('html', 2);
+  assert.equal(analyzeSlideGuardrails(cleanHtmlSlide).length, 0);
+
+  // 4. Structured slide guardrails flag too many bullets / metrics, clean passes
+  const crowdedBullets = createSlideFromLayout('bullets', 1);
+  crowdedBullets.bullets = Array.from({ length: 8 }, (_, i) => `Bullet ${i + 1}`);
+  assert.ok(analyzeSlideGuardrails(crowdedBullets).some((i) => i.code === 'structured_too_many_bullets'));
+
+  const crowdedMetrics = createSlideFromLayout('metrics', 2);
+  crowdedMetrics.metrics = Array.from({ length: 5 }, (_, i) => ({ value: `${i}`, label: `M${i}` }));
+  assert.ok(analyzeSlideGuardrails(crowdedMetrics).some((i) => i.code === 'structured_too_many_metrics'));
+
+  // 5. formatHtmlSnippet pretty-prints minified single-line HTML
+  const formatted = formatHtmlSnippet('<div class="s"><h1>Title</h1><p>Body</p></div>');
+  assert.ok(formatted.includes('\n'));
+  assert.ok(formatted.includes('  <h1>'));
 });

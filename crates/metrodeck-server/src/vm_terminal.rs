@@ -105,8 +105,17 @@ fn tmux_available_for_vm_terminals() -> bool {
 }
 
 #[cfg(unix)]
+fn vm_tmux_std_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("tmux");
+    if let Some(sock) = crate::tmux::tmux_socket_name() {
+        cmd.args(["-L", &sock]);
+    }
+    cmd
+}
+
+#[cfg(unix)]
 fn tmux_session_exists_sync(session_name: &str) -> bool {
-    std::process::Command::new("tmux")
+    vm_tmux_std_command()
         .args(["has-session", "-t", &format!("={session_name}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -122,7 +131,7 @@ fn tmux_session_exists_sync(_session_name: &str) -> bool {
 
 #[cfg(unix)]
 fn kill_tmux_session_sync(session_name: &str) {
-    let _ = std::process::Command::new("tmux")
+    let _ = vm_tmux_std_command()
         .args(["kill-session", "-t", &format!("={session_name}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -134,7 +143,7 @@ fn kill_tmux_session_sync(_session_name: &str) {}
 
 #[cfg(unix)]
 fn capture_tmux_scrollback_sync(session_name: &str) -> Vec<u8> {
-    let Ok(out) = std::process::Command::new("tmux")
+    let Ok(out) = vm_tmux_std_command()
         .args(["capture-pane", "-p", "-e", "-S", "-2000", "-t", &format!("={session_name}")])
         .output()
     else {
@@ -168,7 +177,7 @@ fn ensure_detached_tmux_terminal(
 ) -> Result<(CommandBuilder, bool), String> {
     let already_alive = tmux_session_exists_sync(session_name);
     if !already_alive {
-        let mut create = std::process::Command::new("tmux");
+        let mut create = vm_tmux_std_command();
         create.env_remove("TMUX");
         create.args([
             "new-session",
@@ -217,7 +226,7 @@ fn ensure_detached_tmux_terminal(
             ["set-option", "-t", target.as_str(), "history-limit", "20000"],
             ["set-option", "-t", target.as_str(), "remain-on-exit", "off"],
         ] {
-            let _ = std::process::Command::new("tmux")
+            let _ = vm_tmux_std_command()
                 .args(opts)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -226,6 +235,9 @@ fn ensure_detached_tmux_terminal(
     }
 
     let mut attach = CommandBuilder::new("tmux");
+    if let Some(sock) = crate::tmux::tmux_socket_name() {
+        attach.args(["-L", &sock]);
+    }
     attach.args(["attach-session", "-t", &format!("={session_name}")]);
     attach.env("TERM", "xterm-256color");
     attach.env("COLORTERM", "truecolor");

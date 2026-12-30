@@ -109,6 +109,11 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "description": "Optional minimum free RAM in MiB needed for the workload."
                     },
+                    "workload_kind": {
+                        "type": "string",
+                        "enum": ["quick", "long_build"],
+                        "description": "Optional workload hint. Pass 'long_build' before running long compiles, full test suites, or heavy workloads (>60s) so MetroDeck ranks higher-priority offload PCs with free slots ahead of local-pc or busy machines and populates recommended_for_long_builds_infra_id."
+                    },
                     "include_paused": {
                         "type": "boolean",
                         "description": "Include Operator Fleet hosts currently paused, draining, or in owner-present mode (default true)."
@@ -152,13 +157,26 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_run",
-            "description": "Run an authorized command or workload (builds, tests, cross-arch tasks, or other operator-approved work) on a machine in the MetroDeck Operator Fleet (remote VM, homelab server, shared host, or isolated local sandbox) via MetroDeck's hardened broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). Only target MetroDeck Operator Fleet hosts — do not confuse these with a project's own runtime/data-center compute environment. If denied with permission_required, call operator_fleet_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
+            "description": "Run a command, build, or test suite on the MetroDeck Operator Fleet (the user's own brokered machines). Simple rule: you don't need to pick a machine — omit infra_id (or pass infra_id='auto') and MetroDeck automatically picks an open slot on the highest-priority authorized PC (balancing across equal-priority machines) or queues the job FIFO until a slot opens. For long builds or full test suites (>60s), pass workload_kind='long_build' so MetroDeck routes away from local-pc and busy hosts onto a dedicated build PC. Enforces least-privilege authorization, availability modes, Kill Switch, resource limits, and Vault-brokered SSH.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "infra_id": {
                         "type": "string",
-                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc')."
+                        "description": "Optional target machine ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc'). Omit or pass 'auto' (default) to let MetroDeck automatically pick an open slot on the highest-priority authorized machine or queue until one opens."
+                    },
+                    "workload_kind": {
+                        "type": "string",
+                        "enum": ["quick", "long_build"],
+                        "description": "Optional hint ('quick' or 'long_build'). Pass 'long_build' for compiles or tests expected to take >60s so MetroDeck spawns the job on a higher-priority / dedicated PC instead of local-pc or a busy machine."
+                    },
+                    "queue_if_busy": {
+                        "type": "boolean",
+                        "description": "When true (default), if all eligible machines are at max_concurrent_jobs, hold the job in the FIFO queue and automatically start it on the next open slot instead of failing immediately."
+                    },
+                    "toolchain": {
+                        "type": "string",
+                        "description": "Optional preferred toolchain when infra_id is omitted/'auto' (e.g. 'rust', 'node', 'docker')."
                     },
                     "command": {
                         "type": "string",
@@ -204,9 +222,17 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim'). The host container daemon pulls the image automatically before starting the isolated container, even when container network egress is disabled (--network=none)."
                     },
+                    "cleanup_image": {
+                        "type": "boolean",
+                        "description": "When true with container isolation and an explicit container_image, remove that container image from the host after the job finishes (without --force so active jobs are unaffected) to avoid polluting test hosts."
+                    },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "Max execution timeout in seconds (5..=3600, default 600)."
+                        "description": "Hard time limit in seconds (5..=3600, default 600; alias: time_limit_secs). Always set this to the expected runtime plus headroom (e.g. 60 for quick checks, 300-900 for builds): if the job runs past this limit, the MetroDeck daemon automatically SIGKILLs its process group and stops its container with status='timed_out' and frees the slot."
+                    },
+                    "time_limit_secs": {
+                        "type": "integer",
+                        "description": "Alias for timeout_secs: hard time limit in seconds (5..=3600) after which the MetroDeck daemon automatically kills the job."
                     },
                     "max_cpus": {
                         "type": "number",
@@ -244,7 +270,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "project_id": { "type": "string" }
                 },
-                "required": ["infra_id", "command"]
+                "required": ["command"]
             }
         }),
         json!({
@@ -281,7 +307,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_container_engine",
-            "description": "Inspect, provision, start, stop, or tear down a MetroDeck-managed container engine (e.g. Colima + Docker on macOS) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' is read-only; 'setup', 'start', 'stop', and 'teardown' require operator approval via operator_fleet_request_access(access_tier='container_engine_setup', infra_id=..., reason=...).",
+            "description": "Inspect, provision, start, stop, tear down, or clean up cached images on a MetroDeck-managed container engine (Docker Desktop, WSL 2 Docker, Colima, Podman) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' and 'list_images' are read-only; 'remove_image' (alias 'delete_image') and 'prune_images' work with either 'isolated_build' or 'container_engine_setup' access so test jobs can clean up images they pulled; 'setup', 'start', 'stop', and 'teardown' require 'container_engine_setup' access.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,8 +317,12 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "action": {
                         "type": "string",
-                        "enum": ["status", "setup", "start", "stop", "teardown"],
-                        "description": "Action to perform (default 'status'). 'setup' installs docker & colima via Homebrew on macOS (outside sandbox-exec) if missing and starts the 'metrodeck' Colima VM."
+                        "enum": ["status", "setup", "start", "stop", "teardown", "list_images", "remove_image", "prune_images"],
+                        "description": "Action to perform (default 'status'). Use 'list_images' to inspect cached images, 'remove_image' (with 'image') to delete a specific OCI image without --force, or 'prune_images' to remove dangling/untagged image layers."
+                    },
+                    "image": {
+                        "type": "string",
+                        "description": "Target OCI container image name/tag/digest to delete when action='remove_image' (e.g. 'rust:1.85-slim')."
                     },
                     "cpus": {
                         "type": "integer",
@@ -1314,7 +1344,7 @@ fn canvas_mcp_tool_definitions() -> Vec<Value> {
     }),
     json!({
         "name": "presentation_define",
-        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports both PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND fully custom HTML/CSS/JS slides (kind='html') rendered in a sandboxed 16:9 slide viewport so agents can build bespoke visual/interactive decks. Also supports mixing structured and HTML slides in one deck, speaker notes, custom deck-level CSS, and merge_mode='upsert_slides' to update individual slides by id.",
+        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND custom HTML/CSS/JS slides (kind='html') rendered in a fixed 1280x720 (16:9) sandboxed viewport. GUARDRAILS: (1) Every slide is a fixed 1280x720 canvas with 48px safe margins (1184x624 usable area) — never cram a full webpage onto one slide. (2) Keep ONE idea per slide: max 5-6 bullets or 4-5 rows/cards per slide; split dense sequences or tables across multiple slides (e.g., Part 1 Steps 1-4, Part 2 Steps 5-8). (3) Prefer structured slides (kind='slide') for lists/metrics/comparisons/code/quotes and reserve kind='html' for bespoke diagrams, charts, or visual layouts. (4) For kind='html' slides, fill 100% of 1280x720 (box-sizing: border-box; padding: 48px), keep body text >=15px, never hardcode widths >1184px or heights >624px, include readable newlines in HTML (no single-line minified blobs), and inspect any `warnings` returned by this tool to tighten or split flagged slides. Supports merge_mode='upsert_slides' to update individual slides by id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1631,7 +1661,7 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
         "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
     };
     let instructions = format!(
-        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. When running authorized workloads on the Operator Fleet, call `operator_fleet_catalog` to discover authorized hosts, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated pool of personal PCs, homelab servers, and remote VMs — NOT a project's own deployment/data-center infrastructure. To offload a build or command when you don't care which machine runs it, simply call `operator_fleet_run(command='...', timeout_secs=<limit>)` (omit `infra_id` or pass `infra_id='auto'`): MetroDeck automatically picks an open slot on the highest-priority authorized machine (balancing across equal-priority PCs) or queues it FIFO until a slot opens. Always set `timeout_secs` to the expected runtime plus headroom so runaway jobs are automatically killed by the MetroDeck daemon. For long builds or full test suites (>60s), pass `workload_kind='long_build'` (or check `operator_fleet_catalog(workload_kind='long_build')` -> `recommended_for_long_builds_infra_id`) so the work runs on a dedicated/higher-priority PC instead of hogging a local or busy machine. If a machine needs approval, call `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` when genuinely needed with short TTL), never extract SSH keys, and respect kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -3190,16 +3220,27 @@ async fn execute_mcp_tool_direct(
                 write_note_with_meta(state, &wreq)
             };
             match res {
-                Ok(note) => mcp_tool_ok(json!({
-                    "path": note.rel_path,
-                    "title": upserted.title,
-                    "mode": upserted.mode,
-                    "theme": upserted.theme,
-                    "slide_count": upserted.slide_count,
-                    "html_slide_count": upserted.html_slide_count,
-                    "updated_existing": upserted.updated_existing,
-                    "version_count": note.version_count,
-                })),
+                Ok(note) => {
+                    let has_warnings = !upserted.warnings.is_empty();
+                    let mut payload = json!({
+                        "path": note.rel_path,
+                        "title": upserted.title,
+                        "mode": upserted.mode,
+                        "theme": upserted.theme,
+                        "slide_count": upserted.slide_count,
+                        "html_slide_count": upserted.html_slide_count,
+                        "updated_existing": upserted.updated_existing,
+                        "version_count": note.version_count,
+                        "guardrail_status": if has_warnings { "needs_tightening" } else { "ok" },
+                        "warnings": upserted.warnings,
+                    });
+                    if has_warnings {
+                        payload["hint"] = json!(
+                            "One or more slides triggered 1280x720 layout/density guardrails. Split overcrowded slides into multiple slides (max 5-6 rows/bullets, <=120 words per slide) and call presentation_define with merge_mode='upsert_slides' or 'replace' to tighten them."
+                        );
+                    }
+                    mcp_tool_ok(payload)
+                }
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -5248,6 +5289,12 @@ async fn execute_mcp_tool_direct(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             let min_memory_mb = args.get("min_memory_mb").and_then(|v| v.as_u64());
+            let workload_kind = args
+                .get("workload_kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let include_paused = args
                 .get("include_paused")
                 .and_then(|v| v.as_bool())
@@ -5259,6 +5306,7 @@ async fn execute_mcp_tool_direct(
                     project_id: pid,
                     toolchain,
                     min_memory_mb,
+                    workload_kind,
                     include_paused,
                     operator_mode: false,
                 },
@@ -5342,6 +5390,28 @@ async fn execute_mcp_tool_direct(
                         iid,
                     )
                 });
+            let auto_allowed_isolated = access_tier
+                == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                && sandbox_dir_already_ok
+                && infra_id.as_deref().is_some_and(|iid| {
+                    crate::compute::infra_auto_allows_isolated_build(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        iid,
+                    )
+                });
+            if auto_allowed_isolated {
+                return mcp_tool_ok(json!({
+                    "ok": true,
+                    "already_authorized": true,
+                    "status": "approved",
+                    "access_tier": access_tier,
+                    "infra_id": infra_id,
+                    "auto_allowed_by_host_policy": true,
+                    "note": "This host has 'Ask before isolated builds' disabled in Machine Policy (no Inbox approval needed). Proceed directly with operator_fleet_run.",
+                }));
+            }
             if existing_auth.effect == metrodeck_protocol::PolicyEffect::Allow
                 && sandbox_dir_already_ok
             {
@@ -5514,11 +5584,12 @@ async fn execute_mcp_tool_direct(
             }
         }
         "operator_fleet_run" | "compute_run" => {
-            let infra_id = args
+            let raw_infra_id = args
                 .get("infra_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .unwrap_or("")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto")
                 .to_string();
             let command = args
                 .get("command")
@@ -5526,8 +5597,8 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .unwrap_or("")
                 .to_string();
-            if infra_id.is_empty() || command.is_empty() {
-                return mcp_tool_err("infra_id and command are required");
+            if command.is_empty() {
+                return mcp_tool_err("command is required (infra_id is optional and defaults to 'auto')");
             }
             let access_tier = match args
                 .get("access_tier")
@@ -5537,6 +5608,34 @@ async fn execute_mcp_tool_direct(
                 "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
                 _ => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
             };
+            let timeout_secs_hint = args
+                .get("timeout_secs")
+                .or_else(|| args.get("time_limit_secs"))
+                .and_then(|v| v.as_u64());
+            let workload_kind_arg = args
+                .get("workload_kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    if timeout_secs_hint.unwrap_or(0) >= 180 {
+                        Some("long_build".into())
+                    } else {
+                        None
+                    }
+                });
+            let toolchain_arg = args
+                .get("toolchain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let queue_if_busy = args
+                .get("queue_if_busy")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let infra_id = raw_infra_id;
             let isolation = args
                 .get("isolation")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeIsolationMode>(v.clone()).ok())
@@ -5600,7 +5699,14 @@ async fn execute_mcp_tool_direct(
                 .get("container_image")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let cleanup_image = args
+                .get("cleanup_image")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_secs = args
+                .get("timeout_secs")
+                .or_else(|| args.get("time_limit_secs"))
+                .and_then(|v| v.as_u64());
             let max_cpus = args.get("max_cpus").and_then(|v| v.as_f64());
             let max_memory_mb = args.get("max_memory_mb").and_then(|v| v.as_u64());
             let max_disk_mb = args.get("max_disk_mb").and_then(|v| v.as_u64());
@@ -5655,6 +5761,7 @@ async fn execute_mcp_tool_direct(
                 sync_archive_path,
                 workspace_archive_b64: None,
                 delegated_grant: None,
+                cleanup_image,
             };
             if sync_dry_run {
                 if let Err((status, err)) =
@@ -5675,10 +5782,17 @@ async fn execute_mcp_tool_direct(
                     Err(e) => mcp_tool_err(format!("workspace sync dry-run failed: {e}")),
                 };
             }
-            match crate::compute::start_compute_job_with_wait_cap(state, req, false, max_sync_wait)
-                .await
+            match crate::compute::submit_auto_or_queued_compute_job(
+                state,
+                req,
+                workload_kind_arg,
+                toolchain_arg,
+                queue_if_busy,
+                max_sync_wait,
+            )
+            .await
             {
-                Ok(job) => {
+                Ok((job, was_queued)) => {
                     let still_running = matches!(
                         job.status,
                         metrodeck_protocol::ComputeJobStatus::Queued
@@ -5686,27 +5800,36 @@ async fn execute_mcp_tool_direct(
                             | metrodeck_protocol::ComputeJobStatus::Running
                     );
                     if wait && still_running {
+                        let note = if job.status == metrodeck_protocol::ComputeJobStatus::Queued {
+                            format!(
+                                "All eligible machines are currently busy; job '{}' is queued FIFO and will start automatically on the next open slot. Poll operator_fleet_job_status(job_id='{}') or cancel anytime.",
+                                job.job_id, job.job_id
+                            )
+                        } else {
+                            format!(
+                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
+                                job.job_id, wait_timeout_secs, job.job_id
+                            )
+                        };
                         mcp_tool_ok(json!({
                             "ok": true,
                             "still_running": true,
+                            "queued": was_queued || job.status == metrodeck_protocol::ComputeJobStatus::Queued,
                             "job": job,
-                            "note": format!(
-                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
-                                job.job_id, wait_timeout_secs, job.job_id
-                            ),
+                            "note": note,
                         }))
                     } else {
                         mcp_tool_ok(json!({
                             "ok": true,
+                            "queued": was_queued,
                             "job": job,
                         }))
                     }
                 }
-                Err((status, err)) => mcp_tool_ok(json!({
-                    "ok": false,
-                    "status_code": status.as_u16(),
-                    "error": err,
-                })),
+                Err((status, err)) => mcp_tool_err(format!(
+                    "HTTP {}: {err}",
+                    status.as_u16()
+                )),
             }
         }
         "operator_fleet_job_status" | "compute_job_status" => {
@@ -5789,9 +5912,14 @@ async fn execute_mcp_tool_direct(
                 "start" => metrodeck_protocol::ContainerEngineAction::Start,
                 "stop" => metrodeck_protocol::ContainerEngineAction::Stop,
                 "teardown" => metrodeck_protocol::ContainerEngineAction::Teardown,
+                "list_images" => metrodeck_protocol::ContainerEngineAction::ListImages,
+                "remove_image" | "delete_image" => {
+                    metrodeck_protocol::ContainerEngineAction::RemoveImage
+                }
+                "prune_images" => metrodeck_protocol::ContainerEngineAction::PruneImages,
                 other => {
                     return mcp_tool_err(format!(
-                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown'"
+                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown', 'list_images', 'remove_image', 'prune_images'"
                     ));
                 }
             };
@@ -5809,6 +5937,12 @@ async fn execute_mcp_tool_direct(
                     .map(|n| n as u32),
                 profile: args
                     .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                image: args
+                    .get("image")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -6748,6 +6882,258 @@ struct PresentationDeckUpsert {
     slide_count: usize,
     html_slide_count: usize,
     updated_existing: bool,
+    warnings: Vec<Value>,
+}
+
+fn strip_html_tags_for_lint(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut in_tag = false;
+    while i < bytes.len() {
+        if !in_tag && bytes[i] == b'<' {
+            let rest = &html[i..];
+            let lower = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
+            if lower.starts_with("<style") {
+                if let Some(end) = rest.to_ascii_lowercase().find("</style>") {
+                    i += end + "</style>".len();
+                    out.push(' ');
+                    continue;
+                }
+            } else if lower.starts_with("<script") {
+                if let Some(end) = rest.to_ascii_lowercase().find("</script>") {
+                    i += end + "</script>".len();
+                    out.push(' ');
+                    continue;
+                }
+            }
+            in_tag = true;
+            out.push(' ');
+        } else if in_tag && bytes[i] == b'>' {
+            in_tag = false;
+            out.push(' ');
+        } else if !in_tag {
+            if let Some(ch) = html[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_css_px_values(corpus: &str, prop_prefix: &str) -> Vec<f64> {
+    let lower = corpus.to_ascii_lowercase();
+    let mut vals = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(prop_prefix) {
+        let abs = start + pos;
+        let prev_ok = abs == 0
+            || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[abs - 1] != b'-';
+        let after_prop = abs + prop_prefix.len();
+        start = after_prop;
+        if !prev_ok {
+            continue;
+        }
+        let rest = lower[after_prop..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let num_end = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        if num_end > 0 && rest[num_end..].starts_with("px") {
+            if let Ok(v) = rest[..num_end].parse::<f64>() {
+                vals.push(v);
+            }
+        }
+    }
+    vals
+}
+
+fn lint_presentation_slides(slides: &[Value], custom_css: Option<&str>) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    let shared_css = custom_css.unwrap_or("");
+
+    for (idx, slide) in slides.iter().enumerate() {
+        let slide_id = slide
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("slide");
+        let kind = slide
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("slide");
+        let push_warn = |warnings: &mut Vec<Value>, code: &str, message: String| {
+            warnings.push(json!({
+                "slide_index": idx + 1,
+                "slide_id": slide_id,
+                "code": code,
+                "message": message,
+            }));
+        };
+
+        if kind == "html" {
+            let html = slide.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let slide_css = slide.get("css").and_then(|v| v.as_str()).unwrap_or("");
+            let plain = strip_html_tags_for_lint(html);
+            let words = plain.split_whitespace().count();
+            let char_count = plain.split_whitespace().collect::<Vec<_>>().join(" ").len();
+
+            if words > 140 || char_count > 900 {
+                push_warn(
+                    &mut warnings,
+                    "html_text_too_dense",
+                    format!(
+                        "HTML slide '{}' has {} words ({} chars), which is too dense for a 1280x720 slide. Keep slides <=120 words and split dense sequences across multiple slides.",
+                        slide_id, words, char_count
+                    ),
+                );
+            }
+
+            let html_lower = html.to_ascii_lowercase();
+            let tr_count = html_lower.matches("<tr").count();
+            let li_count = html_lower.matches("<li").count();
+            let step_count = html_lower.matches("class=\"n\"").count()
+                + html_lower.matches("class='n'").count()
+                + html_lower.matches("class=\"step").count()
+                + html_lower.matches("class=\"row").count();
+            let row_count = tr_count.max(li_count).max(step_count);
+            if row_count > 6 {
+                push_warn(
+                    &mut warnings,
+                    "html_too_many_rows",
+                    format!(
+                        "HTML slide '{}' has {} rows/items (recommended max 5-6 per 1280x720 slide). Split into multiple slides so nothing overflows or shrinks unreadable.",
+                        slide_id, row_count
+                    ),
+                );
+            }
+
+            let css_corpus = format!("{shared_css}\n{slide_css}\n{html}");
+            let has_oversized_w = extract_css_px_values(&css_corpus, "width")
+                .into_iter()
+                .chain(extract_css_px_values(&css_corpus, "min-width"))
+                .any(|v| v > 1200.0 && (v - 1280.0).abs() > 0.5);
+            if has_oversized_w {
+                push_warn(
+                    &mut warnings,
+                    "html_oversized_width",
+                    format!(
+                        "HTML slide '{}' specifies a fixed width >1200px; keep inner layouts within the 1184px safe area inside 1280x720.",
+                        slide_id
+                    ),
+                );
+            }
+            let has_oversized_h = extract_css_px_values(&css_corpus, "height")
+                .into_iter()
+                .chain(extract_css_px_values(&css_corpus, "min-height"))
+                .any(|v| v > 700.0 && (v - 720.0).abs() > 0.5);
+            if has_oversized_h {
+                push_warn(
+                    &mut warnings,
+                    "html_oversized_height",
+                    format!(
+                        "HTML slide '{}' specifies a fixed height >700px; keep inner layouts within the 624px safe area inside 1280x720.",
+                        slide_id
+                    ),
+                );
+            }
+            let has_tiny_font = extract_css_px_values(&css_corpus, "font-size")
+                .into_iter()
+                .any(|v| v > 0.0 && v < 12.0);
+            if has_tiny_font {
+                push_warn(
+                    &mut warnings,
+                    "html_tiny_font",
+                    format!(
+                        "HTML slide '{}' uses font-size <12px; keep presentation body text >=15px for readability.",
+                        slide_id
+                    ),
+                );
+            }
+            if html.trim().len() > 400 && !html.contains('\n') {
+                push_warn(
+                    &mut warnings,
+                    "html_minified_blob",
+                    format!(
+                        "HTML slide '{}' is a single minified line ({} chars); include readable newlines so users can inspect or tweak it.",
+                        slide_id,
+                        html.trim().len()
+                    ),
+                );
+            }
+        } else {
+            if let Some(bullets) = slide.get("bullets").and_then(|v| v.as_array()) {
+                if bullets.len() > 7 {
+                    push_warn(
+                        &mut warnings,
+                        "structured_too_many_bullets",
+                        format!(
+                            "Slide '{}' has {} bullets (recommended max 6). Split across multiple slides.",
+                            slide_id,
+                            bullets.len()
+                        ),
+                    );
+                }
+                if let Some(longest) = bullets
+                    .iter()
+                    .filter_map(|b| b.as_str().map(str::len))
+                    .max()
+                    .filter(|&n| n > 180)
+                {
+                    push_warn(
+                        &mut warnings,
+                        "structured_bullet_too_long",
+                        format!(
+                            "Slide '{}' has a {}-char bullet; keep bullets concise (<160 chars).",
+                            slide_id, longest
+                        ),
+                    );
+                }
+            }
+            let left_len = slide
+                .get("leftBullets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let right_len = slide
+                .get("rightBullets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if left_len > 6 || right_len > 6 {
+                push_warn(
+                    &mut warnings,
+                    "structured_column_dense",
+                    format!(
+                        "Two-column slide '{}' has {}/{} bullets (recommended max 5-6 per column).",
+                        slide_id, left_len, right_len
+                    ),
+                );
+            }
+            if let Some(metrics) = slide.get("metrics").and_then(|v| v.as_array()) {
+                if metrics.len() > 4 {
+                    push_warn(
+                        &mut warnings,
+                        "structured_too_many_metrics",
+                        format!(
+                            "Slide '{}' has {} metric cards (recommended max 4).",
+                            slide_id,
+                            metrics.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    warnings
 }
 
 fn normalize_deck_path(raw: &str) -> String {
@@ -7039,6 +7425,8 @@ fn build_presentation_deck_update(
     deck_obj.insert("mode".into(), Value::String(default_mode.clone()));
     deck_obj.insert("theme".into(), Value::String(theme.clone()));
     deck_obj.insert("aspectRatio".into(), Value::String("16:9".into()));
+    let warnings = lint_presentation_slides(&final_slides, custom_css.as_deref());
+
     if let Some(css) = custom_css {
         if !css.trim().is_empty() {
             deck_obj.insert("customCss".into(), Value::String(css));
@@ -7057,6 +7445,7 @@ fn build_presentation_deck_update(
         slide_count: final_slides.len(),
         html_slide_count,
         updated_existing,
+        warnings,
     })
 }
 
@@ -7885,6 +8274,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(10),
+            timeout_secs: Some(600),
             effective_cpus: None,
             effective_memory_mb: None,
             effective_disk_mb: None,
@@ -8785,6 +9175,55 @@ mod tests {
         assert_eq!(slides[0]["id"], "s_cover");
         assert_eq!(slides[1]["title"], "Custom Topology v2");
         assert_eq!(slides[2]["layout"], "metrics");
+        assert!(created.warnings.is_empty());
+        assert!(updated.warnings.is_empty());
+    }
+
+    #[test]
+    fn presentation_define_emits_layout_guardrail_warnings_for_overcrowded_slides() {
+        let mut dense_rows = String::new();
+        for i in 1..=8 {
+            dense_rows.push_str(&format!(
+                "<div class=\"n\">{i}</div><div class=\"who\">Stage {i}</div><div class=\"b\">Detailed explanation of landing step {i} covering sync, checks, access verification, queueing, and disk durability across nodes.</div>"
+            ));
+        }
+        let minified_html = format!(
+            "<div class=\"s\"><h1>One landing, step by step</h1><div class=\"seq\">{dense_rows}</div></div>"
+        );
+        let args = json!({
+            "path": "DenseDeck",
+            "mode": "html",
+            "slides": [
+                {
+                    "id": "s_dense_html",
+                    "kind": "html",
+                    "title": "One landing, step by step",
+                    "html": minified_html,
+                    "css": ".s { min-width: 1440px; min-height: 920px; font-size: 10px; }"
+                },
+                {
+                    "id": "s_dense_bullets",
+                    "kind": "slide",
+                    "layout": "bullets",
+                    "title": "Too Many Bullets",
+                    "bullets": ["1", "2", "3", "4", "5", "6", "7", "8"]
+                }
+            ]
+        });
+
+        let res = build_presentation_deck_update(None, &args, "DenseDeck").unwrap();
+        let codes: Vec<&str> = res
+            .warnings
+            .iter()
+            .filter_map(|w| w.get("code").and_then(|c| c.as_str()))
+            .collect();
+        assert!(codes.contains(&"html_text_too_dense"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_too_many_rows"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_oversized_width"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_oversized_height"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_tiny_font"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_minified_blob"), "codes: {codes:?}");
+        assert!(codes.contains(&"structured_too_many_bullets"), "codes: {codes:?}");
     }
 
     #[tokio::test]
@@ -8796,21 +9235,21 @@ mod tests {
         state
             .store
             .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
-                entity_id: "ore-2-44ddd920".into(),
-                name: "ore-2".into(),
+                entity_id: "test-agent-token-1".into(),
+                name: "test-agent".into(),
                 runtime: metrodeck_protocol::AgentRuntime::Claude,
                 transport: metrodeck_protocol::AgentTransport::Tmux,
                 role: "worker".into(),
                 host_id: "local".into(),
                 infra_id: None,
                 environment_id: None,
-                sandbox_id: "sbx_ore2".into(),
+                sandbox_id: "sbx_test1".into(),
                 lockai_session_id: None,
                 conversation_id: None,
-                project_id: Some("ore-de252e01".into()),
+                project_id: Some("test-proj-token-1".into()),
                 integration_id: None,
                 mcp_ids: vec![],
-                clawtree_session: Some("ore-2-44ddd920".into()),
+                clawtree_session: None,
                 worktree_mode: Default::default(),
                 worktree_path: None,
                 worktree_branch: None,
@@ -8830,9 +9269,9 @@ mod tests {
 
         let token = sign_mcp_session_token(
             &state,
-            Some("ore-2-44ddd920"),
-            Some("ore-de252e01"),
-            Some("ore-2"),
+            Some("test-agent-token-1"),
+            Some("test-proj-token-1"),
+            Some("test-agent"),
             "worker",
         );
 
@@ -8844,8 +9283,8 @@ mod tests {
         );
         let ctx = resolve_verified_mcp_context(&state, &headers, &McpHttpQuery::default())
             .expect("header-carried MCP token must verify");
-        assert_eq!(ctx.agent_id.as_deref(), Some("ore-2-44ddd920"));
-        assert_eq!(ctx.project_id.as_deref(), Some("ore-de252e01"));
+        assert_eq!(ctx.agent_id.as_deref(), Some("test-agent-token-1"));
+        assert_eq!(ctx.project_id.as_deref(), Some("test-proj-token-1"));
 
         // 2. Token passed via `Authorization: Bearer v1...` also authenticates
         let mut bearer_headers = axum::http::HeaderMap::new();
@@ -8855,11 +9294,11 @@ mod tests {
         );
         let ctx2 = resolve_verified_mcp_context(&state, &bearer_headers, &McpHttpQuery::default())
             .expect("bearer MCP token must verify");
-        assert_eq!(ctx2.agent_id.as_deref(), Some("ore-2-44ddd920"));
+        assert_eq!(ctx2.agent_id.as_deref(), Some("test-agent-token-1"));
 
         // 3. Error redaction strips both `?token=` query params and raw `v1.<b64>.<b64>` tokens
         let leaked = format!(
-            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=ore-2-44ddd920): connection refused"
+            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=test-agent-token-1): connection refused"
         );
         let redacted = redact_sensitive_error_text(&leaked);
         assert!(
@@ -8867,7 +9306,7 @@ mod tests {
             "signed token must NEVER appear in redacted error: {redacted}"
         );
         assert!(redacted.contains("token=[REDACTED]"));
-        assert!(redacted.contains("agent_id=ore-2-44ddd920"));
+        assert!(redacted.contains("agent_id=test-agent-token-1"));
 
         let standalone = format!("unexpected auth token {token} in log");
         let redacted2 = redact_sensitive_error_text(&standalone);
@@ -9725,6 +10164,124 @@ mod tests {
             assert_eq!(n.channel, "agent_notifications");
             assert_ne!(n.channel, "approvals");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_operator_fleet_auto_routing_respects_machine_priority_and_long_build_guidance() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-prio-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.db_path = tmp.join("test.db");
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        // Lower local-pc priority to 20 and allow catalog browsing so agent can inspect machines
+        crate::compute::update_local_compute_policy(
+            &state,
+            &metrodeck_protocol::UpdateComputePolicyRequest {
+                catalog_requires_approval: Some(false),
+                job_priority: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Add high-priority remote machine (priority 90)
+        state
+            .store
+            .upsert_managed_infra(metrodeck_protocol::ManagedInfraSpec {
+                id: "host-fast-build".into(),
+                name: "FastBuildPC".into(),
+                mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+                endpoint: "http://127.0.0.1:9".into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: metrodeck_protocol::HealthState::Healthy,
+                version: Some("0.4.3".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: metrodeck_protocol::ComputeHostPolicy {
+                    catalog_requires_approval: false,
+                    job_priority: 90,
+                    ..Default::default()
+                },
+                tags: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let ctx = McpHttpQuery {
+            agent_id: Some("test-agent-prio".into()),
+            project_id: Some("test-proj-prio".into()),
+            agent_name: Some("Builder".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. operator_fleet_catalog with workload_kind='long_build' returns FastBuildPC as recommended_for_long_builds_infra_id
+        let cat_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "operator_fleet_catalog",
+            &json!({ "workload_kind": "long_build" }),
+        )
+        .await;
+        assert_ne!(cat_res["isError"], true);
+        let cat_json: Value =
+            serde_json::from_str(cat_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            cat_json["recommended_for_long_builds_infra_id"],
+            json!("host-fast-build")
+        );
+        assert!(cat_json["routing_guidance"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FastBuildPC"));
+
+        // 2. operator_fleet_run with OMITTED infra_id and workload_kind='long_build' before approval
+        // defaults to 'auto' and prompts with permission_required naming the highest-priority host!
+        let run_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "operator_fleet_run",
+            &json!({
+                "workload_kind": "long_build",
+                "command": "cargo test --workspace"
+            }),
+        )
+        .await;
+        assert_eq!(run_res["isError"], true);
+        let err_text = run_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_text.contains("permission_required") && err_text.contains("host-fast-build"),
+            "auto routing with omitted infra_id should name highest-priority host 'host-fast-build': {err_text}"
+        );
+
+        // 3. Initialize instructions clearly teach agents they can omit infra_id & use workload_kind='long_build'
+        let init = initialize_result(None);
+        let instr = init["instructions"].as_str().unwrap();
+        assert!(instr.contains("workload_kind='long_build'"));
+        assert!(instr.contains("omit `infra_id`"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

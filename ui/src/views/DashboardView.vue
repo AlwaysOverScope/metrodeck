@@ -1012,21 +1012,44 @@ const gitRepoPulses = computed<GitRepoPulseItem[]>(() => {
   });
 });
 
-async function fetchAllGitStatuses() {
+let lastGitFetchByProject: Record<string, number> = {};
+let inFlightGitStatuses: Promise<void> | null = null;
+const GIT_STATUS_TTL_MS = 30_000;
+
+async function fetchAllGitStatuses(force = false) {
+  if (inFlightGitStatuses) return inFlightGitStatuses;
+  const isForce = force === true;
+  const now = Date.now();
+  const projectsToFetch = app.projects.filter(
+    (p) => isForce || !lastGitFetchByProject[p.id] || now - lastGitFetchByProject[p.id] >= GIT_STATUS_TTL_MS
+  );
+  if (projectsToFetch.length === 0) return;
   loadingGit.value = true;
-  try {
-    await Promise.allSettled(
-      app.projects.map(async (p) => {
-        try {
-          gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
-        } catch {
-          gitStatusByProject[p.id] = null;
+  let run!: Promise<void>;
+  run = (async () => {
+    try {
+      const queue = [...projectsToFetch];
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const p = queue.shift();
+          if (!p) break;
+          try {
+            gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
+          } catch {
+            gitStatusByProject[p.id] = null;
+          } finally {
+            lastGitFetchByProject[p.id] = Date.now();
+          }
         }
-      })
-    );
-  } finally {
-    loadingGit.value = false;
-  }
+      });
+      await Promise.allSettled(workers);
+    } finally {
+      loadingGit.value = false;
+      if (inFlightGitStatuses === run) inFlightGitStatuses = null;
+    }
+  })();
+  inFlightGitStatuses = run;
+  return run;
 }
 
 async function runRepoGitAction(repo: GitRepoPulseItem, op: 'fetch' | 'pull' | 'push') {
@@ -1389,9 +1412,11 @@ function stopDashboardTimers() {
   }
 }
 
+let hasCompletedInitialActivation = false;
+
 onMounted(() => {
   void refreshVisibleSnippets(false);
-  void fetchAllGitStatuses();
+  void fetchAllGitStatuses(false);
   void app.refreshUsage().catch(() => null);
   startDashboardTimers();
   window.addEventListener('keydown', onGlobalKeydown);
@@ -1401,9 +1426,13 @@ onMounted(() => {
 
 onActivated(() => {
   isDashboardActive = true;
+  if (!hasCompletedInitialActivation) {
+    hasCompletedInitialActivation = true;
+    return;
+  }
   startDashboardTimers();
   void refreshVisibleSnippets(false);
-  void fetchAllGitStatuses();
+  void fetchAllGitStatuses(false);
 });
 
 onDeactivated(() => {
@@ -2417,7 +2446,7 @@ function openDashboardGitRowContextMenu(
                   type="button"
                   class="icon-action"
                   :disabled="loadingGit"
-                  @click="fetchAllGitStatuses"
+                  @click="fetchAllGitStatuses(true)"
                 >
                   {{ loadingGit ? 'Scanning…' : 'Rescan' }}
                 </button>

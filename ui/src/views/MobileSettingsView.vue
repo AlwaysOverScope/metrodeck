@@ -12,6 +12,7 @@ import {
 import { triggerHaptic } from '@/services/androidBridge';
 import { deliverUserNotification } from '@/services/desktopNotifications';
 import { playNotificationChime } from '@/utils/notificationChime';
+import { isComputeAccessApproval } from '@/utils/computeJobsBoard';
 import AeThemePicker from '@/components/AeThemePicker.vue';
 
 const app = useAppStore();
@@ -25,11 +26,23 @@ const expiredIntegrationsCount = computed(
     ).length
 );
 
+const pendingComputeApprovalsCount = computed(
+  () =>
+    app.approvals.filter(
+      (a) => a.status === 'pending' && isComputeAccessApproval(a)
+    ).length
+);
+
 const configItems = computed(() => [
   {
     path: '/infra',
     label: 'Machines',
     badge: app.criticalUpsNodes.length,
+  },
+  {
+    path: '/infra/jobs',
+    label: 'Jobs Queue',
+    badge: pendingComputeApprovalsCount.value,
   },
   {
     path: '/integrations',

@@ -31,4 +31,16 @@ test('renderMarkdown renders inline code, blockquotes, and fenced code blocks sa
   assert.ok(html.includes('<strong>bold</strong>'));
   assert.ok(html.includes('<div class="md-code-lang mono">rust</div>'));
   assert.ok(html.includes('fn main()'));
+  assert.ok(html.includes('class="md-code-copy-btn"'));
+  assert.ok(html.includes('aria-label="Copy code"'));
+});
+
+test('renderMarkdown injects copy button into untagged and unclosed fenced code blocks but not inline canvas badges', () => {
+  const html = renderMarkdown('```\necho hello\n```\n\n```canvas\n{"nodes":[]}\n```');
+  const copyMatches = html.match(/class="md-code-copy-btn"/g) ?? [];
+  assert.equal(copyMatches.length, 1);
+
+  const unclosed = renderMarkdown('```ts\nconst x = 1;');
+  assert.ok(unclosed.includes('class="md-code-copy-btn"'));
+  assert.ok(unclosed.includes('const x = 1;'));
 });

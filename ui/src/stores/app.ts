@@ -31,6 +31,7 @@ import {
   normalizeQueuedPromptText,
   retainInFlightOptimisticQueueItems,
 } from '@/utils/chatQueueDedup';
+import { createFollowUpRun } from '@/utils/followUpRun';
 import { reconcileVmTerminalsSnapshot } from '@/utils/sessionGrouping';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
@@ -312,6 +313,8 @@ export interface QueuedPromptItem {
   prompt: string;
   source: string;
   waiting_for_infra?: string | null;
+  /** Someone is editing this prompt; it will not be sent before this time unless they finish. */
+  held_until?: string | null;
   created_at: string;
   /** Optional originating outbox command ID for optimistic / tracked queue items. */
   command_id?: string;
@@ -1422,15 +1425,35 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return;
     if (refreshDebounce) clearTimeout(refreshDebounce);
     refreshDebounce = setTimeout(() => {
-      void refreshAll(true);
+      void refreshAll(true, { allowSecondaryCooldown: true });
     }, 220);
   }
 
   function mergeEvents(incoming: ServerEvent[]) {
     if (incoming.length === 0) return;
+    // Skip ephemeral live push events (`seq <= 0`, e.g. broadcast-only `agent.transcript_updated`)
+    // so streaming ticks never churn `eventLog` or trigger sidebar recomputes.
+    const durable = incoming.filter((ev) => typeof ev.seq === 'number' && ev.seq > 0);
+    if (durable.length === 0) return;
+    const current = eventLog.value;
+    const currentHeadSeq = current.length > 0 ? current[0].seq : 0;
+    let strictlyNewer = true;
+    let prevSeq = currentHeadSeq;
+    for (const ev of durable) {
+      if (ev.seq <= prevSeq) {
+        strictlyNewer = false;
+        break;
+      }
+      prevSeq = ev.seq;
+    }
+    if (strictlyNewer) {
+      const prepended = durable.length === 1 ? durable : [...durable].reverse();
+      eventLog.value = [...prepended, ...current].slice(0, 200);
+      return;
+    }
     const map = new Map<number, ServerEvent>();
-    for (const ev of eventLog.value) map.set(ev.seq, ev);
-    for (const ev of incoming) map.set(ev.seq, ev);
+    for (const ev of current) map.set(ev.seq, ev);
+    for (const ev of durable) map.set(ev.seq, ev);
     eventLog.value = Array.from(map.values())
       .sort((a, b) => b.seq - a.seq)
       .slice(0, 200);
@@ -1694,11 +1717,23 @@ export const useAppStore = defineStore('app', () => {
       }
     },
     onSyncSnapshot: (snap) => {
-      lastSeenSeq.value = snap.lastSeenSeq;
-      lastSyncedAt.value = snap.lastSyncedAt;
-      serverTime.value = snap.serverTime;
-      outbox.value = snap.outbox;
-      recentAcks.value = snap.recentAcks;
+      if (lastSeenSeq.value !== snap.lastSeenSeq) {
+        lastSeenSeq.value = snap.lastSeenSeq;
+      }
+      if (lastSyncedAt.value !== snap.lastSyncedAt) {
+        lastSyncedAt.value = snap.lastSyncedAt;
+      }
+      if (serverTime.value !== snap.serverTime) {
+        serverTime.value = snap.serverTime;
+      }
+      // Avoid replacing `outbox.value` with a fresh empty `[]` on every SSE tick, which would
+      // unnecessarily invalidate `feedItems` and bust `AeChatFeed` `v-memo` on every event.
+      if (outbox.value.length > 0 || snap.outbox.length > 0) {
+        outbox.value = snap.outbox;
+      }
+      if (recentAcks.value.length > 0 || snap.recentAcks.length > 0) {
+        recentAcks.value = snap.recentAcks;
+      }
       for (const ack of snap.recentAcks) {
         if (ack.ok && ack.command_id) {
           recordAckedCommandId(ack.command_id);
@@ -2097,12 +2132,20 @@ export const useAppStore = defineStore('app', () => {
               );
             }
           }
-          if (!payload.streaming) {
-            needsFullRefresh = true;
-          }
           continue;
         }
-        needsFullRefresh = true;
+        // Events already applied in-place below do not need a 25-request full refresh sweep.
+        const handledInPlace =
+          ev.event_type === 'agent.queue_updated' ||
+          ev.event_type === 'approval.created' ||
+          ev.event_type === 'approval.updated' ||
+          ev.event_type === 'agent.interactive_prompt' ||
+          ev.event_type === 'agent.approval_responded' ||
+          ev.event_type === 'agent.interactive_prompt_cleared' ||
+          ev.event_type === 'agent.prompted';
+        if (!handledInPlace) {
+          needsFullRefresh = true;
+        }
         if (
           ev.event_type === 'agent.queue_updated' &&
           ev.entity_id &&
@@ -2982,11 +3025,11 @@ export const useAppStore = defineStore('app', () => {
               }
             }
             syncEngine.start();
-            let synced = await withTimeout(refreshAll(true), 4500, false);
+            let synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
             if (!synced && !(isTauriRuntime() && isLocalhostUrl(settings.serverUrl))) {
               const attached = await withTimeout(tryFailoverSavedEndpoint(), 2600, false);
               if (attached) {
-                synced = await withTimeout(refreshAll(true), 3500, false);
+                synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 3500, false);
               }
             }
             if (synced) {
@@ -3047,7 +3090,7 @@ export const useAppStore = defineStore('app', () => {
         if (!settings.simulatedOffline) {
           bootStatus.value = 'Syncing workspace…';
           bootProgress.value = 62;
-          let synced = await withTimeout(refreshAll(true), 4500, false);
+          let synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
 
           // If saved serverUrl failed (e.g., laptop/phone moved between LAN and Tailscale),
           // race known Machines & saved profiles before giving up.
@@ -3058,7 +3101,7 @@ export const useAppStore = defineStore('app', () => {
             if (attached && !initialSyncDone.value) {
               bootStatus.value = 'Syncing workspace…';
               bootProgress.value = 80;
-              synced = await withTimeout(refreshAll(true), 4000, false);
+              synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4000, false);
             }
           }
 
@@ -3111,7 +3154,7 @@ export const useAppStore = defineStore('app', () => {
         if ((attached || !settings.serverUrl.includes('127.0.0.1')) && !initialSyncDone.value) {
           bootStatus.value = 'Syncing workspace…';
           bootProgress.value = 78;
-          const synced = await withTimeout(refreshAll(true), 4200, false);
+          const synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4200, false);
           if (synced && !initialSyncDone.value) {
             bootStatus.value = 'Loading session…';
             bootProgress.value = 90;
@@ -3288,6 +3331,18 @@ export const useAppStore = defineStore('app', () => {
     serverUrl: string;
     epoch: number;
   } | null = null;
+  const refreshAfterInFlight = createFollowUpRun(
+    (next: { silent: boolean; allowSecondaryCooldown: boolean }) =>
+      refreshAll(next.silent, {
+        allowSecondaryCooldown: next.allowSecondaryCooldown,
+        joinInFlight: true,
+      }),
+    (queued, incoming) => ({
+      silent: queued.silent && incoming.silent,
+      allowSecondaryCooldown: queued.allowSecondaryCooldown && incoming.allowSecondaryCooldown,
+    })
+  );
+
   function clearInFlightForEpoch(ep: number) {
     if (inFlightRefreshAll && inFlightRefreshAll.epoch === ep) {
       inFlightRefreshAll = null;
@@ -3296,15 +3351,39 @@ export const useAppStore = defineStore('app', () => {
   }
   let inFlightSecondaryRefresh: Promise<void> | null = null;
   let deferredSettingsTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTier2AServerUrl = '';
+  let lastTier2AAt = 0;
+  let lastTier2BServerUrl = '';
+  let lastTier2BAt = 0;
 
   async function refreshSecondaryState(
     myEpoch: number,
     managedInfraList: ManagedInfraSpec[],
-    cachedCloudBundle: SetupSyncBundle | null
+    cachedCloudBundle: SetupSyncBundle | null,
+    forceAll = false
   ): Promise<void> {
-    if (inFlightSecondaryRefresh) return inFlightSecondaryRefresh;
+    if (forceAll) {
+      lastTier2AAt = 0;
+      lastTier2BAt = 0;
+    }
+    if (inFlightSecondaryRefresh) {
+      if (!forceAll) return inFlightSecondaryRefresh;
+      await inFlightSecondaryRefresh.catch(() => {});
+      if (myEpoch !== refreshEpoch) return;
+    }
+    const nowSec = Date.now();
+    const curUrl = settings.serverUrl;
+    const skipTier2A = !forceAll && lastTier2AServerUrl === curUrl && nowSec - lastTier2AAt < 20_000;
+    const skipTier2B = !forceAll && lastTier2BServerUrl === curUrl && nowSec - lastTier2BAt < 90_000;
+    if (skipTier2A && skipTier2B) {
+      return;
+    }
     const run = (async () => {
       try {
+        if (!skipTier2A) {
+          lastTier2AServerUrl = curUrl;
+          lastTier2AAt = Date.now();
+        }
         // Tier 2A (interactive workspace needs): capped at concurrency 2 so active session
         // transcript + queue ALWAYS win the browser's 5 HTTP/1.1 connection slots!
         let intRes: Awaited<ReturnType<typeof api.listIntegrations>> | null = null;
@@ -3313,6 +3392,7 @@ export const useAppStore = defineStore('app', () => {
         let storageRes: StorageStatusResponse | null = null;
         let taskList: TaskItem[] | null = null;
 
+        if (!skipTier2A) {
         await runWithConcurrency(
           [
             async () => {
@@ -3399,8 +3479,9 @@ export const useAppStore = defineStore('app', () => {
         }
 
         scheduleOfflineSnapshotSave();
+        } // end !skipTier2A
 
-        if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
+        if (!skipTier2A && cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
           void ensureCloudAccountLinkedToDaemon()
             .then(() => {
               if (!daemonClientOnly.value && !isAndroidNativeApp()) {
@@ -3410,6 +3491,7 @@ export const useAppStore = defineStore('app', () => {
             .catch(() => null);
         }
         if (
+          !skipTier2A &&
           isTauriRuntime() &&
           isLocalhostUrl(settings.serverUrl) &&
           !settings.simulatedOffline
@@ -3426,8 +3508,13 @@ export const useAppStore = defineStore('app', () => {
           ).catch(() => null);
         }
 
-        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s and capped at
-        // concurrency 2 so initial chat transcript, queue, and interactive workspace render first.
+        // Tier 2B (settings-only / non-critical endpoints): deferred by ~1.5s, capped at
+        // concurrency 2, and rate-limited to 90s per server so background refreshes stay light.
+        if (skipTier2B) {
+          return;
+        }
+        lastTier2BServerUrl = curUrl;
+        lastTier2BAt = Date.now();
         if (deferredSettingsTimer) {
           clearTimeout(deferredSettingsTimer);
         }
@@ -3524,17 +3611,27 @@ export const useAppStore = defineStore('app', () => {
     return run;
   }
 
-  async function refreshAll(silent = false): Promise<boolean> {
+  async function refreshAll(
+    silent = false,
+    options?: { allowSecondaryCooldown?: boolean; joinInFlight?: boolean }
+  ): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (hasNoDaemonBackend.value) {
       return false;
     }
     const targetServerUrl = settings.serverUrl.trim().replace(/\/+$/, '');
+    // A request made while a refresh is in flight gets one shared follow-up refresh, because the
+    // current one may have read the daemon before the change the caller wants to see. Startup
+    // passes `joinInFlight`: it only needs to know whether the daemon answers.
     // URL-tagged, abortable in-flight guard: coalesce ONLY when targeting the exact same URL;
     // if `settings.serverUrl` changed mid-flight, abort the old controller and start fresh!
     if (inFlightRefreshAll) {
       if (inFlightRefreshAll.serverUrl === targetServerUrl) {
-        return inFlightRefreshAll.promise;
+        if (options?.joinInFlight) return inFlightRefreshAll.promise;
+        return refreshAfterInFlight(inFlightRefreshAll.promise, {
+          silent,
+          allowSecondaryCooldown: options?.allowSecondaryCooldown ?? false,
+        });
       }
       inFlightRefreshAll.controller.abort();
       inFlightRefreshAll = null;
@@ -3691,9 +3788,9 @@ export const useAppStore = defineStore('app', () => {
 
         lastFullRefreshCompletedAt = Date.now();
 
-        // Persist durable offline workspace snapshot so underground cold-starts are instant and
-        // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
-        persistWorkspaceOfflineSnapshotNow();
+        // Debounce offline workspace snapshot serialization so Tier 1 + Tier 2A + Tier 2B coalesce
+        // into a single IndexedDB write instead of 3 deep JSON clones per refresh.
+        scheduleOfflineSnapshotSave();
         // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
         if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
           void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
@@ -3702,7 +3799,8 @@ export const useAppStore = defineStore('app', () => {
         syncEngine.notifyDaemonReachable();
 
         // Tier 2 (non-blocking background hydration of interactive workspace + deferred settings)
-        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle);
+        const forceSecondary = !(options?.allowSecondaryCooldown ?? false);
+        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle, forceSecondary);
         return true;
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -4961,6 +5059,11 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  async function holdQueuedPrompt(agentId: string, queueId: string, hold: boolean) {
+    const res = await api.holdAgentQueuedPrompt(agentId, queueId, hold);
+    if (res.items) setAgentQueue(agentId, res.items, { serverSeq: res.seq });
+  }
+
   async function getAgentGoal(agentId: string) {
     const res = await api.getAgentGoal(agentId);
     const ag = agents.value.find((a) => a.entity_id === agentId);
@@ -5264,6 +5367,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function registerTool(tool: ToolDefinition): Promise<ToolDefinition> {
     const { tool: saved } = await api.registerTool(tool);
+    tools.value = [saved, ...tools.value.filter((t) => t.name !== saved.name)];
     await refreshAll(true);
     addToast('success', `Tool "${saved.name}" registered`, saved.enabled ? 'Enabled' : 'Pending opt-in approval');
     return saved;
@@ -5271,6 +5375,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function upsertPermission(rule: PermissionRule): Promise<PermissionRule> {
     const { rule: saved } = await api.upsertPermission(rule);
+    permissions.value = [saved, ...permissions.value.filter((r) => r.id !== saved.id)];
     await refreshAll(true);
     addToast('success', `Policy rule saved`, `${saved.subject} → ${saved.capability} (${saved.effect})`);
     return saved;
@@ -7130,6 +7235,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deleteTool(name: string) {
     const res = await api.deleteTool(name);
+    tools.value = tools.value.filter((t) => t.name !== name);
     addToast('info', 'Removed tool', name);
     await refreshAll(true);
     return res;
@@ -7137,6 +7243,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function deletePermission(id: string) {
     const res = await api.deletePermission(id);
+    permissions.value = permissions.value.filter((r) => r.id !== id);
     addToast('info', 'Removed policy rule', id);
     await refreshAll(true);
     return res;
@@ -8812,7 +8919,7 @@ export const useAppStore = defineStore('app', () => {
     lastConnectedInfraId.value = null;
     syncEngine.start();
 
-    await withTimeout(refreshAll(true), 4500, false);
+    await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
 
     // Preserve the previously connected remote machine (e.g. homelab) as a federated peer on the
     // local daemon if it isn't already registered locally.
@@ -8880,7 +8987,7 @@ export const useAppStore = defineStore('app', () => {
       if (cloudSession.value) {
         await withTimeout(syncFromGoogleDrive(true).catch(() => null), 3500, null);
       }
-      await withTimeout(refreshAll(true), 3500, false);
+      await withTimeout(refreshAll(true, { joinInFlight: true }), 3500, false);
     }
 
     void refreshHostEnvironments().catch(() => {});
@@ -9323,6 +9430,7 @@ export const useAppStore = defineStore('app', () => {
     sendQueuedPromptNow,
     deleteQueuedPrompt,
     updateAgentQueuedPrompt,
+    holdQueuedPrompt,
     getAgentGoal,
     setAgentGoal,
     stopAgentGoal,

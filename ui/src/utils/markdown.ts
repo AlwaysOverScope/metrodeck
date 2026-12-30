@@ -11,6 +11,7 @@ import {
   renderMarkdownTableHtml,
   splitTableRowCells,
 } from './markdownTables.ts';
+import { CODE_BLOCK_COPY_BTN_HTML } from './codeBlockCopy.ts';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -170,7 +171,7 @@ export function renderMarkdown(source: string): string {
             ? `<div class="md-code-lang mono">${escapeHtml(codeLang)}</div>`
             : '';
           out.push(
-            `<div class="md-code-wrap">${langBadge}<pre class="md-code-block mono"><code>${escapeHtml(
+            `<div class="md-code-wrap">${langBadge}${CODE_BLOCK_COPY_BTN_HTML}<pre class="md-code-block mono"><code>${escapeHtml(
               codeLines.join('\n')
             )}</code></pre></div>`
           );
@@ -328,7 +329,7 @@ export function renderMarkdown(source: string): string {
 
   if (inCode) {
     out.push(
-      `<div class="md-code-wrap"><pre class="md-code-block mono"><code>${escapeHtml(
+      `<div class="md-code-wrap">${CODE_BLOCK_COPY_BTN_HTML}<pre class="md-code-block mono"><code>${escapeHtml(
         codeLines.join('\n')
       )}</code></pre></div>`
     );

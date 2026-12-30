@@ -1,20 +1,38 @@
 <script setup lang="ts">
 import { isEndedSessionResponse, SessionEndedError } from '../utils/sessionEnded';
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Terminal, type ILink } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
   resolveActiveTerminalTheme,
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
-import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
+import { buildTmuxWsUrl } from '@/utils/urlSafety';
+import {
+  createTerminalLinkHandler,
+  registerTerminalLinkProvider,
+} from '@/utils/terminalLinks';
+import {
+  copyTextToClipboard,
+  detectIsMac,
+  isCopyShortcut,
+  isPasteShortcut,
+  sanitizeTerminalPaste,
+} from '@/utils/terminalPaste';
+import {
+  clearPendingTerminalInput,
+  createPendingTerminalInputBuffer,
+  drainPendingTerminalInput,
+  enqueuePendingTerminalInput,
+  type PendingTerminalInputBuffer,
+} from '@/utils/terminalInputBuffer';
 import {
   clearScheduledWrites,
   enqueueScheduledWrite,
@@ -53,6 +71,17 @@ const hasReceivedOutput = ref(false);
 const attachCmd = ref('');
 const copied = ref(false);
 const copiedSelection = ref(false);
+const hasActiveSelection = ref(false);
+const canvasCtxMenu = ref<{ x: number; y: number; selection: string } | null>(null);
+let copiedSelectionTimer: ReturnType<typeof setTimeout> | null = null;
+function flashCopiedSelection() {
+  copiedSelection.value = true;
+  if (copiedSelectionTimer) clearTimeout(copiedSelectionTimer);
+  copiedSelectionTimer = setTimeout(() => {
+    copiedSelection.value = false;
+    copiedSelectionTimer = null;
+  }, 1400);
+}
 const recoveryBanner = ref<string | null>(null);
 /** Name of the remote machine this terminal is waiting on while its host is slow or unreachable. */
 const waitingHost = ref<string | null>(null);
@@ -115,7 +144,6 @@ const TMUX_HISTORY_FALLBACK_MS = 2800;
 const TMUX_RECOVER_FALLBACK_MS = 3600;
 const WS_RESIZE_DEBOUNCE_MS = 120;
 const TOUCH_SCROLL_STEP_PX = 22;
-const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
 interface TerminalPane {
   agentId: string;
@@ -154,6 +182,7 @@ interface TerminalPane {
 }
 
 const panes = new Map<string, TerminalPane>();
+const pendingInputByAgent = new Map<string, PendingTerminalInputBuffer>();
 let resizeObs: ResizeObserver | null = null;
 let resizeRaf: number | null = null;
 let disposed = false;
@@ -185,7 +214,28 @@ function sendPaneInput(pane: TerminalPane | undefined | null, data: string): boo
     pane.ws.send(JSON.stringify({ type: 'input', data }));
     return true;
   }
+  if (
+    pane.connState === 'connecting' ||
+    (pane.ws && pane.ws.readyState === WebSocket.CONNECTING)
+  ) {
+    let buf = pendingInputByAgent.get(pane.agentId);
+    if (!buf) {
+      buf = createPendingTerminalInputBuffer();
+      pendingInputByAgent.set(pane.agentId, buf);
+    }
+    return enqueuePendingTerminalInput(buf, data);
+  }
   return false;
+}
+
+function flushPanePendingInput(pane: TerminalPane) {
+  if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (!buf) return;
+  const chunks = drainPendingTerminalInput(buf);
+  for (const data of chunks) {
+    pane.ws.send(JSON.stringify({ type: 'input', data }));
+  }
 }
 
 function sendActiveKey(data: string, withHaptic = true) {
@@ -281,6 +331,7 @@ function syncHeaderFromPane(pane: TerminalPane) {
     attachCmd.value = pane.attachCmd;
     recoveryBanner.value = pane.recoveryNote;
     waitingHost.value = pane.connState === 'connecting' ? pane.waitingOnHost : null;
+    hasActiveSelection.value = pane.term.hasSelection();
   }
 }
 
@@ -566,6 +617,8 @@ function closePaneSocket(pane: TerminalPane) {
     }
     pane.ws = null;
   }
+  const buf = pendingInputByAgent.get(pane.agentId);
+  if (buf) clearPendingTerminalInput(buf);
 }
 
 function disposePane(pane: TerminalPane) {
@@ -736,6 +789,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       pane.peerRetries = 0;
       pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
       pane.firstByteAt = 0;
+      flushPanePendingInput(pane);
       schedulePaneHistoryFallback(pane, seq, TMUX_HISTORY_FALLBACK_MS);
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.
@@ -1084,78 +1138,17 @@ function attachAndroidTextareaFixes(pane: TerminalPane) {
   });
 }
 
+function openTmuxTerminalLink(url: string) {
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(url);
+    triggerHaptic('tick');
+  } else {
+    void openExternalUrl(url);
+  }
+}
+
 function registerTmuxLinkProvider(pane: TerminalPane) {
-  const disposable = pane.term.registerLinkProvider({
-    provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
-      const buf = pane.term.buffer.active;
-      const lineIdx = bufferLineNumber - 1;
-      if (lineIdx < 0 || lineIdx >= buf.length) {
-        callback(undefined);
-        return;
-      }
-
-      // Join soft-wrapped logical lines so long URLs wrapping across narrow screens remain clickable
-      let firstIdx = lineIdx;
-      while (firstIdx > 0 && buf.getLine(firstIdx)?.isWrapped) {
-        firstIdx -= 1;
-      }
-      let lastIdx = lineIdx;
-      while (lastIdx + 1 < buf.length && buf.getLine(lastIdx + 1)?.isWrapped) {
-        lastIdx += 1;
-      }
-
-      let fullText = '';
-      for (let r = firstIdx; r <= lastIdx; r++) {
-        const l = buf.getLine(r);
-        if (!l) continue;
-        fullText += l.translateToString(r === lastIdx);
-      }
-
-      const cols = Math.max(1, pane.term.cols);
-      const links: ILink[] = [];
-      TMUX_URL_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = TMUX_URL_RE.exec(fullText)) !== null) {
-        const raw = match[0];
-        const candidate = raw.replace(/[.,;:!?]+$/, '');
-        const url = safeHttpUrl(candidate);
-        if (!url) continue;
-
-        const startOffset = match.index;
-        const endOffset = startOffset + candidate.length - 1;
-        const startY = firstIdx + 1 + Math.floor(startOffset / cols);
-        const startX = (startOffset % cols) + 1;
-        const endY = firstIdx + 1 + Math.floor(endOffset / cols);
-        const endX = (endOffset % cols) + 1;
-
-        if (bufferLineNumber < startY || bufferLineNumber > endY) continue;
-
-        links.push({
-          range: {
-            start: { x: startX, y: startY },
-            end: { x: endX, y: endY },
-          },
-          text: url,
-          decorations: {
-            pointerCursor: true,
-            underline: true,
-          },
-          activate(_ev: MouseEvent, text: string) {
-            const safe = safeHttpUrl(text);
-            if (!safe) return;
-            if (isAndroidNativeApp()) {
-              openAuthBrowser(safe);
-            } else {
-              window.open(safe, '_blank', 'noopener,noreferrer');
-            }
-          },
-        });
-      }
-
-      callback(links.length > 0 ? links : undefined);
-    },
-  });
-
+  const disposable = registerTerminalLinkProvider(pane.term, openTmuxTerminalLink);
   pane.cleanupFns.push(() => disposable.dispose());
 }
 
@@ -1183,6 +1176,8 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     fontWeightBold: '700',
     minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     scrollback: isAndroid ? MOBILE_SCROLLBACK : DESKTOP_SCROLLBACK,
+    macOptionClickForcesSelection: true,
+    linkHandler: createTerminalLinkHandler(openTmuxTerminalLink),
     theme: currentTerminalTheme(),
   });
 
@@ -1226,11 +1221,31 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     disposed: false,
   };
 
-  // Hand the paste shortcut back to the browser. Returning `false` here makes xterm bail out of
-  // its keydown handler before it cancels the event, so the native `paste` fires and our capture-phase
-  // paste sanitizer below strips bracketed-paste breakout markers / control chars before calling
-  // `term.paste(cleaned)`. Without this, Ctrl+V was turned into `0x16` and printed `^V`.
+  // Hand copy/paste shortcuts back cleanly:
+  // - Ctrl+C (when text is selected), Ctrl+Shift+C, and Cmd+C copy the xterm selection directly
+  //   with a non-HTTPS / WebView fallback instead of sending `^C` (SIGINT).
+  // - Returning `false` for paste shortcuts makes xterm bail out before cancelling keydown so
+  //   the native `paste` fires and our capture-phase sanitizer cleans it before `term.paste()`.
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCopiedText = '';
+  const triggerInstantCopy = (force = false) => {
+    if (!term.hasSelection()) return;
+    const text = term.getSelection();
+    if (!text || (!force && text === lastCopiedText)) return;
+    lastCopiedText = text;
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) flashCopiedSelection();
+    });
+  };
+
   term.attachCustomKeyEventHandler((ev) => {
+    if (isCopyShortcut(ev, isMacPlatform, term.hasSelection())) {
+      ev.preventDefault();
+      if (term.hasSelection()) {
+        triggerInstantCopy(true);
+      }
+      return false;
+    }
     if (isPasteShortcut(ev, isMacPlatform)) return false;
     return true;
   });
@@ -1247,9 +1262,23 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
         term.paste(cleaned);
       }
     };
+    const onCopyCapture = (ev: ClipboardEvent) => {
+      if (!term.hasSelection()) return;
+      const sel = term.getSelection();
+      if (!sel) return;
+      if (ev.clipboardData) {
+        ev.clipboardData.setData('text/plain', sel);
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        lastCopiedText = sel;
+        flashCopiedSelection();
+      }
+    };
     ta.addEventListener('paste', onPasteCapture, true);
+    ta.addEventListener('copy', onCopyCapture, true);
     pane.cleanupFns.push(() => {
       ta.removeEventListener('paste', onPasteCapture, true);
+      ta.removeEventListener('copy', onCopyCapture, true);
     });
   }
 
@@ -1262,33 +1291,24 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   attachMobileTouchScroll(pane);
   registerTmuxLinkProvider(pane);
 
-  // Select -> instant copy to clipboard (mouse drag, Shift+drag, double/triple-click)
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastCopiedText = '';
-  const triggerInstantCopy = () => {
-    if (!term.hasSelection()) return;
-    const text = term.getSelection();
-    if (!text || text === lastCopiedText) return;
-    lastCopiedText = text;
-    void navigator.clipboard?.writeText(text).then(() => {
-      copiedSelection.value = true;
-      setTimeout(() => {
-        copiedSelection.value = false;
-      }, 1400);
-    }).catch(() => {});
-  };
+  // Select -> instant copy to clipboard (mouse drag, Shift/Option+drag, double/triple-click)
   term.onSelectionChange(() => {
     if (copyTimer) clearTimeout(copyTimer);
-    if (!term.hasSelection()) {
+    const selected = term.hasSelection();
+    if (agentId === activeAgentId.value) {
+      hasActiveSelection.value = selected;
+    }
+    if (!selected) {
       lastCopiedText = '';
       return;
     }
-    copyTimer = setTimeout(triggerInstantCopy, 180);
+    copyTimer = setTimeout(() => triggerInstantCopy(false), 180);
   });
-  const onMouseUp = () => {
+  const onMouseUp = (ev: MouseEvent) => {
+    if (ev.button === 2) return;
     if (copyTimer) clearTimeout(copyTimer);
     if (term.hasSelection()) {
-      triggerInstantCopy();
+      triggerInstantCopy(false);
     }
   };
   el.addEventListener('mouseup', onMouseUp);
@@ -1522,15 +1542,76 @@ function focusActive() {
 
 async function copyAttachCommand() {
   if (!attachCmd.value) return;
-  try {
-    await navigator.clipboard.writeText(attachCmd.value);
+  const ok = await copyTextToClipboard(attachCmd.value);
+  if (ok) {
     copied.value = true;
     setTimeout(() => {
       copied.value = false;
     }, 1800);
-  } catch {
-    // ignore clipboard failures
   }
+}
+
+function getActivePane(): TerminalPane | undefined {
+  return panes.get(props.agentId);
+}
+
+function copyActiveSelection() {
+  const pane = getActivePane();
+  if (!pane) return;
+  const sel = pane.term.getSelection();
+  if (!sel) return;
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) flashCopiedSelection();
+  });
+}
+
+function openTmuxContextMenu(ev: MouseEvent) {
+  const pane = getActivePane();
+  const menuW = 216;
+  const menuH = 220;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  const selection = pane?.term.getSelection() ?? '';
+  canvasCtxMenu.value = { x, y, selection };
+}
+
+function closeTmuxContextMenu() {
+  canvasCtxMenu.value = null;
+}
+
+function ctxCopySelection() {
+  const pane = getActivePane();
+  const sel = canvasCtxMenu.value?.selection || pane?.term.getSelection() || '';
+  closeTmuxContextMenu();
+  if (!sel) return;
+  void copyTextToClipboard(sel).then((ok) => {
+    if (ok) flashCopiedSelection();
+  });
+  pane?.term.focus();
+}
+
+function ctxPasteClipboard() {
+  closeTmuxContextMenu();
+  const pane = getActivePane();
+  if (!pane) return;
+  void navigator.clipboard
+    ?.readText()
+    .then((txt) => {
+      const cleaned = sanitizeTerminalPaste(txt ?? '');
+      if (cleaned) pane.term.paste(cleaned);
+    })
+    .catch(() => {});
+  pane.term.focus();
+}
+
+function ctxSelectAll() {
+  closeTmuxContextMenu();
+  const pane = getActivePane();
+  pane?.term.selectAll();
+  if (pane?.term.hasSelection()) {
+    hasActiveSelection.value = true;
+  }
+  pane?.term.focus();
 }
 
 onMounted(() => {
@@ -1713,7 +1794,21 @@ onUnmounted(() => {
       </div>
 
       <div class="tmux-strip__right">
-        <span v-if="copiedSelection" class="tmux-copied-pill mono">Copied</span>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :class="{ 'tmux-copied-pill': copiedSelection }"
+          :title="
+            isMacPlatform
+              ? 'Copy selected text (Cmd+C — hold Option while dragging if app mouse mode is active)'
+              : 'Copy selected text (Ctrl+C / Ctrl+Shift+C — hold Shift while dragging if app mouse mode is active)'
+          "
+          :disabled="!hasActiveSelection && !copiedSelection"
+          @mousedown.prevent
+          @click="copyActiveSelection"
+        >
+          {{ copiedSelection ? 'Copied' : 'Copy' }}
+        </button>
         <div class="tmux-font-controls" role="group" aria-label="Terminal font size">
           <button
             type="button"
@@ -1781,7 +1876,64 @@ onUnmounted(() => {
         :class="{ 'tmux-pool--touch': showMobileKeybar }"
         :data-active-agent="activeAgentId"
         @click="focusActive"
+        @contextmenu.prevent.stop="openTmuxContextMenu"
       />
+      <Teleport to="body">
+        <div
+          v-if="canvasCtxMenu"
+          class="tmux-ctx-backdrop"
+          @click="closeTmuxContextMenu"
+          @contextmenu.prevent="closeTmuxContextMenu"
+        >
+          <div
+            class="tmux-ctx-menu"
+            role="menu"
+            aria-label="Terminal actions"
+            :style="{ left: `${canvasCtxMenu.x}px`, top: `${canvasCtxMenu.y}px` }"
+            @click.stop
+          >
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              :disabled="!canvasCtxMenu.selection"
+              @click="ctxCopySelection"
+            >
+              <span>Copy Selection</span>
+              <span class="tmux-ctx-kbd mono">{{ isMacPlatform ? '⌘C' : 'Ctrl+C' }}</span>
+            </button>
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="ctxPasteClipboard"
+            >
+              <span>Paste</span>
+              <span class="tmux-ctx-kbd mono">{{ isMacPlatform ? '⌘V' : 'Ctrl+V' }}</span>
+            </button>
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="ctxSelectAll"
+            >
+              <span>Select All</span>
+            </button>
+            <div class="tmux-ctx-sep" />
+            <button
+              type="button"
+              class="tmux-ctx-item"
+              role="menuitem"
+              @click="
+                closeTmuxContextMenu();
+                redrawActive();
+              "
+            >
+              <span>Redraw</span>
+            </button>
+          </div>
+        </div>
+      </Teleport>
       <Transition name="tmux-status-fade">
         <div
           v-if="tmuxCanvasBanner"
@@ -2303,5 +2455,60 @@ onUnmounted(() => {
   border-color: var(--ae-accent-border);
   background: var(--ae-accent-primary-soft);
   color: var(--ae-accent-primary);
+}
+
+.tmux-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 4200;
+}
+
+.tmux-ctx-menu {
+  position: fixed;
+  width: 216px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  box-shadow: var(--ae-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.36));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tmux-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tmux-ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+}
+
+.tmux-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.tmux-ctx-kbd {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+}
+
+.tmux-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--ae-border-subtle);
 }
 </style>

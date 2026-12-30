@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance & Reliability
+
+- **Multi-Disk Storage, Live Disk I/O & Stall Health Monitoring on Machines**: Extended `ComputeTelemetry` with per-disk `DiskTelemetry` (all local mounts/drives with capacity, DB-disk marker, and live Linux `/proc/diskstats` read/write MB/s + `% busy` utilization), Linux `/proc/pressure/io` PSI `avg10`, cross-platform SQLite probe latency & DB+WAL size, and a 2s Tokio event-loop stall watchdog (5-minute decaying peak). Surfaced automatic stall/saturation alerts and full per-disk + I/O breakdowns on the Machines page (`InfraMonitorView.vue`).
+- **Eliminate Intermittent Disconnects & Slow-SSD SQLite Stalls**: Made high-frequency `agent.transcript_updated` pings broadcast-only (`seq: 0`, zero SQLite writes on both local and remote daemons), added non-breaking composite indexes `idx_events_entity_type_seq` and `idx_events_type_seq`, tuned SQLite PRAGMAs (`cache_size`, `mmap_size`, `temp_store = MEMORY`, `journal_size_limit`), expanded the read-only WAL pool to 4 connections and moved 32 read-only store methods off the write lock, offloaded hot `/api/v1/sync`, SSE backlog, `/api/v1/dashboard/overview`, and tmux transcript overlay queries onto `spawn_blocking`, and added a background passive WAL checkpointer + bounded batched `events` pruner.
+- **Harden Peer Routing, Mesh Cache Recovery & Telemetry**: Prevented 250–350ms LAN-vs-Tailscale probe races from poisoning OIDC peer caches for 45s, fixed the Windows double-SWR negative mesh cache cascade with 3s empty-mesh TTLs + synchronous refresh + on-demand re-check + automatic invalidation on Tailscale/peer-listener recovery, preferred unified `:8420` Core Daemon endpoints over legacy `:8430` (`0.1.0`) to stop false version ping-pong/auto-sync storms, silenced unauthenticated 30s plaintext-LAN OIDC probe warnings, replaced Linux `df` telemetry forks with `libc::statvfs`, deduplicated 20s stray-tmux warnings, added zero-clone `AcpManager::live_meta()`, and tuned `reqwest` keepalive/pool timeouts.
+- **Frontend Network, Reconnect & Reactivity Optimizations**: Batched SSE chunk dispatch and skipped IndexedDB/snapshot churn on ephemeral pings, kept live SSE open across transient `/api/v1/sync` timeouts and short desktop alt-tabs (with 10–15s core timeouts and 40s SSE watchdog), throttled `WorkView` streaming transcript refreshes via `transcriptVersions`, removed the dead `WorkView` `projectGitStatus` poller, capped `DashboardView` git status fan-out with a 30s TTL, bounded `ProjectsView` transcript polls to `limit: 25`, added Tier-2A/2B cooldowns, and avoided unnecessary `App.vue` refresh storms on short tab switches.
+
 ## [v0.4.2] - 2026-12-29
 
 - **Macs With the Tailscale App See Their Peers' Sessions Again**: v0.4.1's stricter mesh-VPN check didn't recognise the Tailscale apps' network extension (standalone `io.tailscale.ipn.macsys.network-extension`, App Store `io.tailscale.ipn.macos.network-extension`), so every Tailscale route to a peer looked unverified, sign-in tokens were withheld, and the desktop showed none of the homelab's sessions. Both are now recognised, and a `utun` carrying both Tailscale addresses (CGNAT IPv4 and the `fd7a:115c:a1e0::/48` ULA) counts on its own; NetBird and WireGuard detection on macOS is restored too (#344, #345).
@@ -158,6 +167,13 @@
 - **canvas, macos**: Trackpad pinch-to-zoom now works in diagrams in the macOS app. WebKit reports a pinch as `gesturestart`/`gesturechange` events rather than Ctrl+wheel, which the canvas didn't handle, so pinching did nothing on Mac.
 - **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
 - **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
+
+### Fixes
+
+- **work, composer, hotkeys**: Prevented Alt-Tabbing back or losing composer focus from accidentally spawning sessions or triggering navigation shortcuts (`WorkView.vue`, `workHotkeys.ts`):
+  - Remembered composer focus & caret position across window `blur`/`focus`, `visibilitychange`, and `<KeepAlive>` tab switches so returning to MetroDeck resumes typing right where you left off.
+  - Auto-refocused the chat prompt on printable keystrokes when focus drifted to non-interactive stage space in Chat view, and moved bare single-letter session shortcuts (`C`/`A`/`X`/`N`/`R`/`J`/`K`) to `Alt` chords (`Alt+C/A/X/N/R/J/K`) so typing normal prose can never spawn sessions.
+  - Completed `anyOverlayOpen()` / `Escape` guards to include `showModelModal`, `showSecurityModal`, `showSessionMcpsModal`, `showCapsulesModal`, `showOpenBrowserModal`, `showHotkeyHelp`, and `stageMoreOpen`.
 
 ## [v0.3.20] - 2026-12-23
 
