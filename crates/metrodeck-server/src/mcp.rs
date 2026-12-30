@@ -1344,7 +1344,7 @@ fn canvas_mcp_tool_definitions() -> Vec<Value> {
     }),
     json!({
         "name": "presentation_define",
-        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports both PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND fully custom HTML/CSS/JS slides (kind='html') rendered in a sandboxed 16:9 slide viewport so agents can build bespoke visual/interactive decks. Also supports mixing structured and HTML slides in one deck, speaker notes, custom deck-level CSS, and merge_mode='upsert_slides' to update individual slides by id.",
+        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND custom HTML/CSS/JS slides (kind='html') rendered in a fixed 1280x720 (16:9) sandboxed viewport. GUARDRAILS: (1) Every slide is a fixed 1280x720 canvas with 48px safe margins (1184x624 usable area) — never cram a full webpage onto one slide. (2) Keep ONE idea per slide: max 5-6 bullets or 4-5 rows/cards per slide; split dense sequences or tables across multiple slides (e.g., Part 1 Steps 1-4, Part 2 Steps 5-8). (3) Prefer structured slides (kind='slide') for lists/metrics/comparisons/code/quotes and reserve kind='html' for bespoke diagrams, charts, or visual layouts. (4) For kind='html' slides, fill 100% of 1280x720 (box-sizing: border-box; padding: 48px), keep body text >=15px, never hardcode widths >1184px or heights >624px, include readable newlines in HTML (no single-line minified blobs), and inspect any `warnings` returned by this tool to tighten or split flagged slides. Supports merge_mode='upsert_slides' to update individual slides by id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3220,16 +3220,27 @@ async fn execute_mcp_tool_direct(
                 write_note_with_meta(state, &wreq)
             };
             match res {
-                Ok(note) => mcp_tool_ok(json!({
-                    "path": note.rel_path,
-                    "title": upserted.title,
-                    "mode": upserted.mode,
-                    "theme": upserted.theme,
-                    "slide_count": upserted.slide_count,
-                    "html_slide_count": upserted.html_slide_count,
-                    "updated_existing": upserted.updated_existing,
-                    "version_count": note.version_count,
-                })),
+                Ok(note) => {
+                    let has_warnings = !upserted.warnings.is_empty();
+                    let mut payload = json!({
+                        "path": note.rel_path,
+                        "title": upserted.title,
+                        "mode": upserted.mode,
+                        "theme": upserted.theme,
+                        "slide_count": upserted.slide_count,
+                        "html_slide_count": upserted.html_slide_count,
+                        "updated_existing": upserted.updated_existing,
+                        "version_count": note.version_count,
+                        "guardrail_status": if has_warnings { "needs_tightening" } else { "ok" },
+                        "warnings": upserted.warnings,
+                    });
+                    if has_warnings {
+                        payload["hint"] = json!(
+                            "One or more slides triggered 1280x720 layout/density guardrails. Split overcrowded slides into multiple slides (max 5-6 rows/bullets, <=120 words per slide) and call presentation_define with merge_mode='upsert_slides' or 'replace' to tighten them."
+                        );
+                    }
+                    mcp_tool_ok(payload)
+                }
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -6871,6 +6882,258 @@ struct PresentationDeckUpsert {
     slide_count: usize,
     html_slide_count: usize,
     updated_existing: bool,
+    warnings: Vec<Value>,
+}
+
+fn strip_html_tags_for_lint(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut in_tag = false;
+    while i < bytes.len() {
+        if !in_tag && bytes[i] == b'<' {
+            let rest = &html[i..];
+            let lower = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
+            if lower.starts_with("<style") {
+                if let Some(end) = rest.to_ascii_lowercase().find("</style>") {
+                    i += end + "</style>".len();
+                    out.push(' ');
+                    continue;
+                }
+            } else if lower.starts_with("<script") {
+                if let Some(end) = rest.to_ascii_lowercase().find("</script>") {
+                    i += end + "</script>".len();
+                    out.push(' ');
+                    continue;
+                }
+            }
+            in_tag = true;
+            out.push(' ');
+        } else if in_tag && bytes[i] == b'>' {
+            in_tag = false;
+            out.push(' ');
+        } else if !in_tag {
+            if let Some(ch) = html[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_css_px_values(corpus: &str, prop_prefix: &str) -> Vec<f64> {
+    let lower = corpus.to_ascii_lowercase();
+    let mut vals = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(prop_prefix) {
+        let abs = start + pos;
+        let prev_ok = abs == 0
+            || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[abs - 1] != b'-';
+        let after_prop = abs + prop_prefix.len();
+        start = after_prop;
+        if !prev_ok {
+            continue;
+        }
+        let rest = lower[after_prop..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let num_end = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        if num_end > 0 && rest[num_end..].starts_with("px") {
+            if let Ok(v) = rest[..num_end].parse::<f64>() {
+                vals.push(v);
+            }
+        }
+    }
+    vals
+}
+
+fn lint_presentation_slides(slides: &[Value], custom_css: Option<&str>) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    let shared_css = custom_css.unwrap_or("");
+
+    for (idx, slide) in slides.iter().enumerate() {
+        let slide_id = slide
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("slide");
+        let kind = slide
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("slide");
+        let push_warn = |warnings: &mut Vec<Value>, code: &str, message: String| {
+            warnings.push(json!({
+                "slide_index": idx + 1,
+                "slide_id": slide_id,
+                "code": code,
+                "message": message,
+            }));
+        };
+
+        if kind == "html" {
+            let html = slide.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let slide_css = slide.get("css").and_then(|v| v.as_str()).unwrap_or("");
+            let plain = strip_html_tags_for_lint(html);
+            let words = plain.split_whitespace().count();
+            let char_count = plain.split_whitespace().collect::<Vec<_>>().join(" ").len();
+
+            if words > 140 || char_count > 900 {
+                push_warn(
+                    &mut warnings,
+                    "html_text_too_dense",
+                    format!(
+                        "HTML slide '{}' has {} words ({} chars), which is too dense for a 1280x720 slide. Keep slides <=120 words and split dense sequences across multiple slides.",
+                        slide_id, words, char_count
+                    ),
+                );
+            }
+
+            let html_lower = html.to_ascii_lowercase();
+            let tr_count = html_lower.matches("<tr").count();
+            let li_count = html_lower.matches("<li").count();
+            let step_count = html_lower.matches("class=\"n\"").count()
+                + html_lower.matches("class='n'").count()
+                + html_lower.matches("class=\"step").count()
+                + html_lower.matches("class=\"row").count();
+            let row_count = tr_count.max(li_count).max(step_count);
+            if row_count > 6 {
+                push_warn(
+                    &mut warnings,
+                    "html_too_many_rows",
+                    format!(
+                        "HTML slide '{}' has {} rows/items (recommended max 5-6 per 1280x720 slide). Split into multiple slides so nothing overflows or shrinks unreadable.",
+                        slide_id, row_count
+                    ),
+                );
+            }
+
+            let css_corpus = format!("{shared_css}\n{slide_css}\n{html}");
+            let has_oversized_w = extract_css_px_values(&css_corpus, "width")
+                .into_iter()
+                .chain(extract_css_px_values(&css_corpus, "min-width"))
+                .any(|v| v > 1200.0 && (v - 1280.0).abs() > 0.5);
+            if has_oversized_w {
+                push_warn(
+                    &mut warnings,
+                    "html_oversized_width",
+                    format!(
+                        "HTML slide '{}' specifies a fixed width >1200px; keep inner layouts within the 1184px safe area inside 1280x720.",
+                        slide_id
+                    ),
+                );
+            }
+            let has_oversized_h = extract_css_px_values(&css_corpus, "height")
+                .into_iter()
+                .chain(extract_css_px_values(&css_corpus, "min-height"))
+                .any(|v| v > 700.0 && (v - 720.0).abs() > 0.5);
+            if has_oversized_h {
+                push_warn(
+                    &mut warnings,
+                    "html_oversized_height",
+                    format!(
+                        "HTML slide '{}' specifies a fixed height >700px; keep inner layouts within the 624px safe area inside 1280x720.",
+                        slide_id
+                    ),
+                );
+            }
+            let has_tiny_font = extract_css_px_values(&css_corpus, "font-size")
+                .into_iter()
+                .any(|v| v > 0.0 && v < 12.0);
+            if has_tiny_font {
+                push_warn(
+                    &mut warnings,
+                    "html_tiny_font",
+                    format!(
+                        "HTML slide '{}' uses font-size <12px; keep presentation body text >=15px for readability.",
+                        slide_id
+                    ),
+                );
+            }
+            if html.trim().len() > 400 && !html.contains('\n') {
+                push_warn(
+                    &mut warnings,
+                    "html_minified_blob",
+                    format!(
+                        "HTML slide '{}' is a single minified line ({} chars); include readable newlines so users can inspect or tweak it.",
+                        slide_id,
+                        html.trim().len()
+                    ),
+                );
+            }
+        } else {
+            if let Some(bullets) = slide.get("bullets").and_then(|v| v.as_array()) {
+                if bullets.len() > 7 {
+                    push_warn(
+                        &mut warnings,
+                        "structured_too_many_bullets",
+                        format!(
+                            "Slide '{}' has {} bullets (recommended max 6). Split across multiple slides.",
+                            slide_id,
+                            bullets.len()
+                        ),
+                    );
+                }
+                if let Some(longest) = bullets
+                    .iter()
+                    .filter_map(|b| b.as_str().map(str::len))
+                    .max()
+                    .filter(|&n| n > 180)
+                {
+                    push_warn(
+                        &mut warnings,
+                        "structured_bullet_too_long",
+                        format!(
+                            "Slide '{}' has a {}-char bullet; keep bullets concise (<160 chars).",
+                            slide_id, longest
+                        ),
+                    );
+                }
+            }
+            let left_len = slide
+                .get("leftBullets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let right_len = slide
+                .get("rightBullets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if left_len > 6 || right_len > 6 {
+                push_warn(
+                    &mut warnings,
+                    "structured_column_dense",
+                    format!(
+                        "Two-column slide '{}' has {}/{} bullets (recommended max 5-6 per column).",
+                        slide_id, left_len, right_len
+                    ),
+                );
+            }
+            if let Some(metrics) = slide.get("metrics").and_then(|v| v.as_array()) {
+                if metrics.len() > 4 {
+                    push_warn(
+                        &mut warnings,
+                        "structured_too_many_metrics",
+                        format!(
+                            "Slide '{}' has {} metric cards (recommended max 4).",
+                            slide_id,
+                            metrics.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    warnings
 }
 
 fn normalize_deck_path(raw: &str) -> String {
@@ -7162,6 +7425,8 @@ fn build_presentation_deck_update(
     deck_obj.insert("mode".into(), Value::String(default_mode.clone()));
     deck_obj.insert("theme".into(), Value::String(theme.clone()));
     deck_obj.insert("aspectRatio".into(), Value::String("16:9".into()));
+    let warnings = lint_presentation_slides(&final_slides, custom_css.as_deref());
+
     if let Some(css) = custom_css {
         if !css.trim().is_empty() {
             deck_obj.insert("customCss".into(), Value::String(css));
@@ -7180,6 +7445,7 @@ fn build_presentation_deck_update(
         slide_count: final_slides.len(),
         html_slide_count,
         updated_existing,
+        warnings,
     })
 }
 
@@ -8909,6 +9175,55 @@ mod tests {
         assert_eq!(slides[0]["id"], "s_cover");
         assert_eq!(slides[1]["title"], "Custom Topology v2");
         assert_eq!(slides[2]["layout"], "metrics");
+        assert!(created.warnings.is_empty());
+        assert!(updated.warnings.is_empty());
+    }
+
+    #[test]
+    fn presentation_define_emits_layout_guardrail_warnings_for_overcrowded_slides() {
+        let mut dense_rows = String::new();
+        for i in 1..=8 {
+            dense_rows.push_str(&format!(
+                "<div class=\"n\">{i}</div><div class=\"who\">Stage {i}</div><div class=\"b\">Detailed explanation of landing step {i} covering sync, checks, access verification, queueing, and disk durability across nodes.</div>"
+            ));
+        }
+        let minified_html = format!(
+            "<div class=\"s\"><h1>One landing, step by step</h1><div class=\"seq\">{dense_rows}</div></div>"
+        );
+        let args = json!({
+            "path": "DenseDeck",
+            "mode": "html",
+            "slides": [
+                {
+                    "id": "s_dense_html",
+                    "kind": "html",
+                    "title": "One landing, step by step",
+                    "html": minified_html,
+                    "css": ".s { min-width: 1440px; min-height: 920px; font-size: 10px; }"
+                },
+                {
+                    "id": "s_dense_bullets",
+                    "kind": "slide",
+                    "layout": "bullets",
+                    "title": "Too Many Bullets",
+                    "bullets": ["1", "2", "3", "4", "5", "6", "7", "8"]
+                }
+            ]
+        });
+
+        let res = build_presentation_deck_update(None, &args, "DenseDeck").unwrap();
+        let codes: Vec<&str> = res
+            .warnings
+            .iter()
+            .filter_map(|w| w.get("code").and_then(|c| c.as_str()))
+            .collect();
+        assert!(codes.contains(&"html_text_too_dense"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_too_many_rows"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_oversized_width"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_oversized_height"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_tiny_font"), "codes: {codes:?}");
+        assert!(codes.contains(&"html_minified_blob"), "codes: {codes:?}");
+        assert!(codes.contains(&"structured_too_many_bullets"), "codes: {codes:?}");
     }
 
     #[tokio::test]

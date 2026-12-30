@@ -193,3 +193,131 @@ test('buildMarkdownPdfBytes handles empty notes and sanitizePdfFilename strips .
   // Table header uses #D8E2EF (0.85 0.89 0.94 rg), not barely-visible #F1F5F9
   assert.ok(contrastPdf.includes('0.85 0.89 0.94 rg'), 'Table header should use crisp #D8E2EF shading');
 });
+
+function extractPdfPageStreams(latin1: string): string[] {
+  const streams: string[] = [];
+  const re = /<< \/Length \d+ >>\nstream\n([\s\S]*?)\nendstream/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(latin1)) !== null) {
+    streams.push(m[1]);
+  }
+  return streams;
+}
+
+test('buildMarkdownPdfBytes supports explicit page breaks, keeps headings attached to tables/code, and prevents mid-block splits', () => {
+  // 1. Explicit page breaks (`<!-- pagebreak -->`, `\pagebreak`, `<div style="page-break-after: always"></div>`)
+  const explicitMd = [
+    '# Chapter One',
+    '',
+    'First page body.',
+    '',
+    '<!-- pagebreak -->',
+    '<!-- pagebreak -->', // consecutive directive must NOT create a blank page
+    '',
+    '# Chapter Two',
+    '',
+    'Second page body.',
+    '',
+    '\\pagebreak',
+    '',
+    '# Chapter Three',
+    '',
+    'Third page body.',
+    '',
+    '<div style="page-break-after: always"></div>',
+    '',
+    '# Chapter Four',
+    '',
+    'Fourth page body.',
+  ].join('\n');
+
+  const parsedBlocks = parseMarkdownBlocks(explicitMd);
+  assert.equal(parsedBlocks.filter((b) => b.type === 'page-break').length, 4);
+
+  const explicitPdf = buildMarkdownPdfBytes(explicitMd, {
+    title: 'Paged Spec',
+    exportedAt: '2026-12-29',
+  });
+  const { pageCount: explicitPages, latin1: explicitText } = assertValidMultiPagePdf(explicitPdf, 4);
+  assert.equal(explicitPages, 4, 'Consecutive pagebreaks must not create blank pages');
+  const explicitStreams = extractPdfPageStreams(explicitText);
+  assert.equal(explicitStreams.length, 4);
+  assert.ok(explicitStreams[0].includes('(Chapter One) Tj'));
+  assert.ok(explicitStreams[1].includes('(Chapter Two) Tj'));
+  assert.ok(explicitStreams[2].includes('(Chapter Three) Tj'));
+  assert.ok(explicitStreams[3].includes('(Chapter Four) Tj'));
+
+  // 2. Keep heading + compact code block together on the same page instead of orphaning the heading
+  const fillerParagraphs = Array.from(
+    { length: 14 },
+    (_, i) => `Filler paragraph ${i + 1}: This fills the first page cleanly so the upcoming section sits near the bottom margin of page one.`
+  ).join('\n\n');
+
+  const keepTogetherMd = [
+    '# Intro',
+    '',
+    fillerParagraphs,
+    '',
+    '## Deployment Script',
+    '',
+    '```bash',
+    'line 1',
+    'line 2',
+    'line 3',
+    'line 4',
+    'line 5',
+    'line 6',
+    'line 7',
+    'line 8',
+    '```',
+  ].join('\n');
+
+  const keepPdf = buildMarkdownPdfBytes(keepTogetherMd, {
+    title: 'Keep Heading With Code',
+    exportedAt: '2026-12-29',
+  });
+  const { pageCount: keepPages, latin1: keepText } = assertValidMultiPagePdf(keepPdf, 2);
+  assert.equal(keepPages, 2);
+  const keepStreams = extractPdfPageStreams(keepText);
+  // Heading and ALL 8 lines of its compact code block must stay together on Page 2 (not orphaned on Page 1!)
+  assert.equal(
+    keepStreams[0].includes('(Deployment Script) Tj'),
+    false,
+    'Heading must move to Page 2 with its code block instead of being orphaned on Page 1'
+  );
+  assert.ok(keepStreams[1].includes('(Deployment Script) Tj'));
+  assert.ok(keepStreams[1].includes('(line 1) Tj'));
+  assert.ok(keepStreams[1].includes('(line 8) Tj'));
+
+  // 3. Keep heading + compact table together on the same page
+  const keepTableMd = [
+    '# Overview',
+    '',
+    fillerParagraphs,
+    '',
+    '## Compact Summary Table',
+    '',
+    '| Service | Port | Owner |',
+    '| --- | --- | --- |',
+    '| Gateway | 443 | Edge |',
+    '| Auth | 8443 | Security |',
+    '| Ledger | 5432 | Core |',
+    '| Worker | 9000 | Compute |',
+  ].join('\n');
+
+  const tablePdf = buildMarkdownPdfBytes(keepTableMd, {
+    title: 'Keep Heading With Table',
+    exportedAt: '2026-12-29',
+  });
+  const { pageCount: tablePages, latin1: tableText } = assertValidMultiPagePdf(tablePdf, 2);
+  assert.equal(tablePages, 2);
+  const tableStreams = extractPdfPageStreams(tableText);
+  assert.equal(
+    tableStreams[0].includes('(Compact Summary Table) Tj'),
+    false,
+    'Heading must move to Page 2 with its compact table'
+  );
+  assert.ok(tableStreams[1].includes('(Compact Summary Table) Tj'));
+  assert.ok(tableStreams[1].includes('(Gateway) Tj'));
+  assert.ok(tableStreams[1].includes('(Worker) Tj'));
+});

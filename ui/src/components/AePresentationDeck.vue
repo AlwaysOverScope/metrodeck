@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
+  analyzeSlideGuardrails,
   buildHtmlSlideSrcdoc,
   createSlideFromLayout,
+  formatHtmlSnippet,
   getThemeTokens,
   makeSlideId,
   parsePresentationDeck,
@@ -68,12 +70,21 @@ const localHistory = ref<HistoryStackState>(createHistoryStack(props.modelValue)
 let emitTimer: ReturnType<typeof setTimeout> | null = null;
 
 const activeSlideIdx = ref(0);
-const htmlPaneMode = ref<'split' | 'preview' | 'code'>('split');
+const htmlPaneMode = ref<'preview' | 'split' | 'code'>('preview');
 const htmlCodeTab = ref<'html' | 'css' | 'js' | 'deckCss'>('html');
 const notesOpen = ref(false);
+const safeFrameGuide = ref(false);
 const addLayoutMenuOpen = ref(false);
 const exportMenuOpen = ref(false);
 const exportingFormat = ref<'PPTX' | 'PDF' | 'HTML' | null>(null);
+const previewIframeRef = ref<HTMLIFrameElement | null>(null);
+const slideFitMetrics = ref<{
+  slideId: string;
+  naturalW: number;
+  naturalH: number;
+  contentScale: number;
+  overflowed: boolean;
+} | null>(null);
 
 // Fullscreen Presenter Mode
 const presenting = ref(false);
@@ -101,6 +112,30 @@ const activeHtmlSrcdoc = computed(() => {
   if (!isActiveHtmlSlide.value) return '';
   return buildHtmlSlideSrcdoc(activeSlide.value, deck.value);
 });
+
+const activeGuardrailIssues = computed(() =>
+  analyzeSlideGuardrails(activeSlide.value, deck.value)
+);
+
+const activeAutofitSummary = computed(() => {
+  const m = slideFitMetrics.value;
+  if (!isActiveHtmlSlide.value || !m || !m.overflowed || m.slideId !== activeSlide.value.id) {
+    return null;
+  }
+  const pct = Math.max(10, Math.min(99, Math.round(m.contentScale * 100)));
+  return {
+    pct,
+    naturalW: m.naturalW,
+    naturalH: m.naturalH,
+  };
+});
+
+watch(
+  () => activeSlide.value.id,
+  () => {
+    slideFitMetrics.value = null;
+  }
+);
 
 const slideCanvasStyle = computed(() => {
   const s = activeSlide.value;
@@ -327,7 +362,9 @@ function removeMetric(idx: number) {
 function slideThumbnailSummary(slide: PresentationSlide): string {
   if (slide.kind === 'html' || slide.layout === 'html') {
     const lines = stripHtmlToPlainText(slide.html);
-    return lines[0] || 'Custom HTML';
+    const titleNorm = (slide.title || '').trim().toLowerCase();
+    const firstDistinct = lines.find((ln) => ln.trim().toLowerCase() !== titleNorm);
+    return firstDistinct || lines[0] || 'Custom HTML';
   }
   if (slide.subtitle) return slide.subtitle;
   if (slide.bullets?.[0]) return slide.bullets[0];
@@ -335,6 +372,36 @@ function slideThumbnailSummary(slide: PresentationSlide): string {
   if (slide.metrics?.[0]) return `${slide.metrics[0].value} ${slide.metrics[0].label}`;
   if (slide.body) return slide.body;
   return slide.layout;
+}
+
+function formatActiveSlideHtml() {
+  if (!isActiveHtmlSlide.value) return;
+  const formatted = formatHtmlSnippet(activeSlide.value.html ?? '');
+  if (formatted && formatted !== activeSlide.value.html) {
+    activeSlide.value.html = formatted;
+    flushEmit();
+  }
+}
+
+function onIframeMessage(ev: MessageEvent) {
+  const data = ev.data as {
+    type?: unknown;
+    slideId?: unknown;
+    naturalW?: unknown;
+    naturalH?: unknown;
+    contentScale?: unknown;
+    overflowed?: unknown;
+  } | null;
+  if (!data || data.type !== 'metrodeck-slide-metrics') return;
+  if (previewIframeRef.value && ev.source !== previewIframeRef.value.contentWindow) return;
+  if (typeof data.slideId !== 'string' || data.slideId !== activeSlide.value.id) return;
+  slideFitMetrics.value = {
+    slideId: data.slideId,
+    naturalW: typeof data.naturalW === 'number' ? data.naturalW : 1280,
+    naturalH: typeof data.naturalH === 'number' ? data.naturalH : 720,
+    contentScale: typeof data.contentScale === 'number' ? data.contentScale : 1,
+    overflowed: Boolean(data.overflowed),
+  };
 }
 
 // Presenter Controls
@@ -406,12 +473,14 @@ function onDocClick(ev: MouseEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onWindowKeydown);
+  window.addEventListener('message', onIframeMessage);
   document.addEventListener('mousedown', onDocClick);
 });
 
 onUnmounted(() => {
   if (emitTimer) flushEmit();
   window.removeEventListener('keydown', onWindowKeydown);
+  window.removeEventListener('message', onIframeMessage);
   document.removeEventListener('mousedown', onDocClick);
 });
 
@@ -458,6 +527,23 @@ async function exportToHtml(): Promise<DeckExportResult | null> {
 function dispatchActiveSlideToAgent() {
   emit('dispatch-selection', {
     excerpt: summarizeDeckForAgent(deck.value, activeSlideIdx.value),
+    mode: 'modal',
+  });
+}
+
+function dispatchTightenSlideToAgent() {
+  const details: string[] = [];
+  if (activeAutofitSummary.value) {
+    details.push(
+      `Rendered content measured ${activeAutofitSummary.value.naturalW}×${activeAutofitSummary.value.naturalH}px (auto-scaled to ${activeAutofitSummary.value.pct}% to avoid clipping).`
+    );
+  }
+  for (const issue of activeGuardrailIssues.value) {
+    details.push(`- ${issue.message}`);
+  }
+  const base = summarizeDeckForAgent(deck.value, activeSlideIdx.value);
+  emit('dispatch-selection', {
+    excerpt: `${base}\n\nLayout guardrails triggered for 1280×720:\n${details.join('\n')}\nPlease tighten or split this slide across multiple slides so it fits comfortably inside 1280×720 with 48px safe margins.`,
     mode: 'modal',
   });
 }
@@ -509,20 +595,13 @@ defineExpose({
           </select>
         </label>
 
-        <!-- HTML Split / Preview / Code Toggle -->
+        <!-- HTML Preview / Split / Code Toggle -->
         <div v-if="isActiveHtmlSlide" class="deck-seg" role="group" aria-label="HTML Slide View Mode">
           <button
             type="button"
             class="deck-seg-btn"
-            :class="{ 'is-active': htmlPaneMode === 'split' }"
-            @click="htmlPaneMode = 'split'"
-          >
-            Split
-          </button>
-          <button
-            type="button"
-            class="deck-seg-btn"
             :class="{ 'is-active': htmlPaneMode === 'preview' }"
+            data-testid="deck-mode-preview-btn"
             @click="htmlPaneMode = 'preview'"
           >
             Preview
@@ -530,15 +609,69 @@ defineExpose({
           <button
             type="button"
             class="deck-seg-btn"
+            :class="{ 'is-active': htmlPaneMode === 'split' }"
+            data-testid="deck-mode-split-btn"
+            @click="htmlPaneMode = 'split'"
+          >
+            Split
+          </button>
+          <button
+            type="button"
+            class="deck-seg-btn"
             :class="{ 'is-active': htmlPaneMode === 'code' }"
+            data-testid="deck-mode-code-btn"
             @click="htmlPaneMode = 'code'"
           >
             Code
           </button>
         </div>
+
+        <!-- 1280x720 Auto-Fit / Guardrail Indicator -->
+        <button
+          v-if="activeAutofitSummary"
+          type="button"
+          class="deck-guardrail-pill"
+          data-testid="deck-autofit-badge"
+          :title="`Slide content measured ${activeAutofitSummary.naturalW}×${activeAutofitSummary.naturalH}px and was auto-scaled to ${activeAutofitSummary.pct}% to fit 1280×720 without clipping. Click to ask an agent to split or tighten this slide.`"
+          @click="dispatchTightenSlideToAgent"
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+            <path d="M8 2.2L14 13H2L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+            <path d="M8 6.2V9.3M8 11.2H8.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span>Auto-fit {{ activeAutofitSummary.pct }}%</span>
+        </button>
+        <button
+          v-else-if="activeGuardrailIssues.some((i) => i.severity === 'warn')"
+          type="button"
+          class="deck-guardrail-pill"
+          data-testid="deck-guardrail-pill"
+          :title="activeGuardrailIssues.map((i) => i.message).join(' ')"
+          @click="dispatchTightenSlideToAgent"
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+            <path d="M8 2.2L14 13H2L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+            <path d="M8 6.2V9.3M8 11.2H8.01" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span>Dense slide · Tighten</span>
+        </button>
       </div>
 
       <div class="deck-tb-right">
+        <button
+          type="button"
+          class="deck-btn deck-btn--icon"
+          :class="{ 'is-active': safeFrameGuide }"
+          data-testid="deck-safeframe-btn"
+          title="Toggle 1280×720 safe-margin guide (48px inset)"
+          aria-label="Toggle safe frame guide"
+          @click="safeFrameGuide = !safeFrameGuide"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <rect x="2" y="3" width="12" height="10" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+            <rect x="4.2" y="5.1" width="7.6" height="5.8" rx="0.6" stroke="currentColor" stroke-width="1.15" stroke-dasharray="2 1.6" />
+          </svg>
+        </button>
         <button
           type="button"
           class="deck-btn deck-btn--icon"
@@ -770,11 +903,20 @@ defineExpose({
               data-testid="deck-html-stage"
             >
               <iframe
+                ref="previewIframeRef"
                 class="deck-html-iframe"
                 sandbox="allow-scripts"
                 title="Custom HTML Slide Preview"
                 :srcdoc="activeHtmlSrcdoc"
               />
+              <div
+                v-if="safeFrameGuide"
+                class="deck-safeframe-overlay"
+                data-testid="deck-safeframe-overlay"
+                aria-hidden="true"
+              >
+                <span class="deck-safeframe-label mono">1280×720 · 48px safe area</span>
+              </div>
             </div>
 
             <!-- PowerPoint-Style Structured Editable Slide -->
@@ -786,6 +928,14 @@ defineExpose({
               data-testid="deck-slide-stage"
             >
               <div class="slide-accent-bar" />
+              <div
+                v-if="safeFrameGuide"
+                class="deck-safeframe-overlay"
+                data-testid="deck-safeframe-overlay"
+                aria-hidden="true"
+              >
+                <span class="deck-safeframe-label mono">1280×720 · 48px safe area</span>
+              </div>
 
               <!-- Title Cover / Section Divider -->
               <template v-if="activeSlide.layout === 'title' || activeSlide.layout === 'section'">
@@ -1133,14 +1283,26 @@ defineExpose({
                   Deck CSS
                 </button>
               </div>
-              <input
-                v-model="activeSlide.title"
-                type="text"
-                class="deck-html-title-input"
-                data-testid="html-slide-title-input"
-                placeholder="Slide title"
-                @input="scheduleEmit"
-              />
+              <div class="deck-html-ed-actions">
+                <button
+                  v-if="htmlCodeTab === 'html'"
+                  type="button"
+                  class="deck-html-format-btn"
+                  data-testid="deck-format-html-btn"
+                  title="Format minified HTML into indented lines"
+                  @click="formatActiveSlideHtml"
+                >
+                  Format
+                </button>
+                <input
+                  v-model="activeSlide.title"
+                  type="text"
+                  class="deck-html-title-input"
+                  data-testid="html-slide-title-input"
+                  placeholder="Slide title"
+                  @input="scheduleEmit"
+                />
+              </div>
             </div>
 
             <textarea
@@ -1749,12 +1911,88 @@ defineExpose({
 .deck-slide-frame {
   position: relative;
   width: 100%;
-  max-width: 960px;
+  max-width: min(1120px, calc((100vh - 210px) * 16 / 9));
   aspect-ratio: 16 / 9;
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.12));
   box-shadow: 0 20px 54px rgba(0, 0, 0, 0.36);
+}
+
+.deck-stage-workspace.is-html-split .deck-slide-frame {
+  max-width: 960px;
+}
+
+.deck-btn.is-active {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  color: var(--ae-text-primary, #f3f4fa);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 16%, transparent);
+}
+
+.deck-guardrail-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 38%, transparent);
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 14%, transparent);
+  color: var(--ae-amber-fg, #fbbf24);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.deck-guardrail-pill:hover {
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 22%, transparent);
+}
+
+.deck-safeframe-overlay {
+  position: absolute;
+  inset: 6.666% 3.75%;
+  border: 1.5px dashed color-mix(in srgb, var(--ae-amber-fg, #fbbf24) 70%, transparent);
+  border-radius: 6px;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.deck-safeframe-label {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: rgba(11, 13, 19, 0.82);
+  color: var(--ae-amber-fg, #fbbf24);
+  border: 1px solid color-mix(in srgb, var(--ae-amber-fg, #fbbf24) 40%, transparent);
+}
+
+.deck-html-ed-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.deck-html-format-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  background: transparent;
+  color: var(--ae-text-secondary, #c7cee0);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.deck-html-format-btn:hover {
+  color: var(--ae-text-primary, #f3f4fa);
+  border-color: var(--ae-accent-primary, #8b7dff);
 }
 
 .deck-slide-frame--structured {

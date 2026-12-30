@@ -712,20 +712,33 @@ export function buildHtmlSlideSrcdoc(slide: PresentationSlide, deck: Presentatio
   #ae-slide-viewport {
     position: fixed;
     inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
     overflow: hidden;
     background: var(--deck-bg);
   }
   #ae-slide-frame {
+    position: absolute;
+    left: 50%;
+    top: 50%;
     width: 1280px;
     height: 720px;
+    min-width: 1280px;
+    min-height: 720px;
     transform-origin: center center;
+    transform: translate(-50%, -50%);
     background: var(--deck-bg-gradient);
     color: var(--deck-text);
-    position: relative;
     overflow: hidden;
+  }
+  #ae-slide-content {
+    width: 1280px;
+    height: 720px;
+    position: relative;
+    transform-origin: top left;
+    overflow: visible;
+  }
+  #ae-slide-content.is-autofit > * {
+    overflow: visible !important;
+    max-height: none !important;
   }
   ${safeCustomCss}
   ${safeSlideCss}
@@ -733,20 +746,120 @@ export function buildHtmlSlideSrcdoc(slide: PresentationSlide, deck: Presentatio
 </head>
 <body>
   <div id="ae-slide-viewport">
-    <div id="ae-slide-frame">${htmlBody}</div>
+    <div id="ae-slide-frame"><div id="ae-slide-content">${htmlBody}</div></div>
   </div>
   <script>
     (function () {
       var frame = document.getElementById('ae-slide-frame');
-      function fit() {
-        if (!frame) return;
-        var sx = window.innerWidth / 1280;
-        var sy = window.innerHeight / 720;
-        var scale = Math.min(sx, sy);
-        frame.style.transform = 'scale(' + scale + ')';
+      var content = document.getElementById('ae-slide-content');
+      var slideId = ${JSON.stringify(slide.id)};
+      var rafId = 0;
+
+      function measureBounds(outerScale) {
+        if (!frame || !content) return { minL: 0, minT: 0, maxR: 1280, maxB: 720 };
+        var fRect = frame.getBoundingClientRect();
+        var s = outerScale > 0.001 ? outerScale : 1;
+        var minL = 0;
+        var minT = 0;
+        var maxR = Math.max(1280, content.scrollWidth || 1280);
+        var maxB = Math.max(720, content.scrollHeight || 720);
+        var nodes = content.querySelectorAll('*');
+        var limit = Math.min(nodes.length, 450);
+        for (var i = 0; i < limit; i++) {
+          var el = nodes[i];
+          if (!el || el.tagName === 'STYLE' || el.tagName === 'SCRIPT') continue;
+          var r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          var cs = window.getComputedStyle(el);
+          if (
+            (cs.position === 'absolute' || cs.position === 'fixed') &&
+            cs.pointerEvents === 'none' &&
+            !(el.textContent || '').trim() &&
+            el.tagName !== 'SVG' &&
+            el.tagName !== 'IMG' &&
+            el.tagName !== 'CANVAS'
+          ) {
+            continue;
+          }
+          var l = (r.left - fRect.left) / s;
+          var t = (r.top - fRect.top) / s;
+          var ri = (r.right - fRect.left) / s;
+          var b = (r.bottom - fRect.top) / s;
+          if (l < minL) minL = l;
+          if (t < minT) minT = t;
+          if (ri > maxR) maxR = ri;
+          if (b > maxB) maxB = b;
+        }
+        return { minL: minL, minT: minT, maxR: maxR, maxB: maxB };
       }
+
+      function fit() {
+        if (!frame || !content) return;
+        var vw = Math.max(1, window.innerWidth);
+        var vh = Math.max(1, window.innerHeight);
+        var outerScale = Math.min(vw / 1280, vh / 720);
+        frame.style.transform = 'translate(-50%, -50%) scale(' + outerScale + ')';
+
+        content.style.transform = '';
+        content.classList.remove('is-autofit');
+
+        var b = measureBounds(outerScale);
+        var negL = b.minL < -2 ? b.minL : 0;
+        var negT = b.minT < -2 ? b.minT : 0;
+        var usedW = Math.max(1280, b.maxR - negL);
+        var usedH = Math.max(720, b.maxB - negT);
+        var overflowed = usedW > 1284 || usedH > 724 || negL < -2 || negT < -2;
+        var contentScale = 1;
+
+        if (overflowed) {
+          content.classList.add('is-autofit');
+          var b2 = measureBounds(outerScale);
+          negL = b2.minL < -2 ? b2.minL : 0;
+          negT = b2.minT < -2 ? b2.minT : 0;
+          usedW = Math.max(1280, b2.maxR - negL);
+          usedH = Math.max(720, b2.maxB - negT);
+          var pad = 24;
+          contentScale = Math.max(0.32, Math.min(1, (1280 - pad) / usedW, (720 - pad) / usedH));
+          var tx = (1280 - usedW * contentScale) / 2 - negL * contentScale;
+          var ty = (720 - usedH * contentScale) / 2 - negT * contentScale;
+          content.style.transform =
+            'translate(' + tx.toFixed(2) + 'px, ' + ty.toFixed(2) + 'px) scale(' + contentScale.toFixed(4) + ')';
+        }
+
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(
+              {
+                type: 'metrodeck-slide-metrics',
+                slideId: slideId,
+                naturalW: Math.round(usedW),
+                naturalH: Math.round(usedH),
+                contentScale: Number(contentScale.toFixed(3)),
+                overflowed: overflowed,
+              },
+              '*'
+            );
+          }
+        } catch (e) {}
+      }
+
+      function scheduleFit() {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(fit);
+      }
+
       fit();
-      window.addEventListener('resize', fit);
+      window.addEventListener('resize', scheduleFit);
+      window.addEventListener('load', scheduleFit);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(scheduleFit).catch(function () {});
+      }
+      if (typeof ResizeObserver !== 'undefined') {
+        try {
+          var ro = new ResizeObserver(scheduleFit);
+          ro.observe(content);
+        } catch (e) {}
+      }
     })();
   </script>${
     safeJs.trim()
@@ -755,6 +868,193 @@ export function buildHtmlSlideSrcdoc(slide: PresentationSlide, deck: Presentatio
   }
 </body>
 </html>`;
+}
+
+export interface SlideGuardrailIssue {
+  code: string;
+  severity: 'warn' | 'info';
+  message: string;
+}
+
+/**
+ * Static layout & density guardrail analyzer for a single slide (structured or HTML).
+ * Flags overcrowded slides so users and agents can split or tighten them for 1280x720 readability.
+ */
+export function analyzeSlideGuardrails(
+  slide: PresentationSlide,
+  deck?: Pick<PresentationDeck, 'customCss'>
+): SlideGuardrailIssue[] {
+  const issues: SlideGuardrailIssue[] = [];
+
+  if (slide.kind === 'html' || slide.layout === 'html') {
+    const html = slide.html ?? '';
+    const plainLines = stripHtmlToPlainText(html);
+    const plain = plainLines.join(' ');
+    const words = plain ? plain.split(/\s+/).filter(Boolean).length : 0;
+
+    if (words > 140 || plain.length > 900) {
+      issues.push({
+        code: 'html_text_too_dense',
+        severity: 'warn',
+        message: `Dense HTML slide (${words} words). Keep slides under ~120 words and split heavy sequences across multiple slides.`,
+      });
+    }
+
+    const trCount = (html.match(/<tr\b/gi) ?? []).length;
+    const liCount = (html.match(/<li\b/gi) ?? []).length;
+    const stepClassCount = (
+      html.match(/\bclass\s*=\s*["'][^"']*\b(?:n|step|row)\b[^"']*["']/gi) ?? []
+    ).length;
+    const rowCount = Math.max(trCount, liCount, stepClassCount);
+    if (rowCount > 6) {
+      issues.push({
+        code: 'html_too_many_rows',
+        severity: 'warn',
+        message: `Contains ${rowCount} rows/items (recommended max 5–6 per 1280×720 slide). Split into Part 1 / Part 2 slides.`,
+      });
+    }
+
+    const cssCorpus = `${deck?.customCss ?? ''}\n${slide.css ?? ''}\n${html}`;
+    const widthMatches = cssCorpus.matchAll(/(?:min-)?width\s*:\s*(\d+(?:\.\d+)?)px/gi);
+    for (const m of widthMatches) {
+      const val = Number(m[1]);
+      if (val > 1200 && val !== 1280) {
+        issues.push({
+          code: 'html_oversized_width',
+          severity: 'warn',
+          message: `Fixed width ${val}px exceeds the 1184px safe content area inside 1280×720.`,
+        });
+        break;
+      }
+    }
+
+    const heightMatches = cssCorpus.matchAll(/(?:min-)?height\s*:\s*(\d+(?:\.\d+)?)px/gi);
+    for (const m of heightMatches) {
+      const val = Number(m[1]);
+      if (val > 700 && val !== 720) {
+        issues.push({
+          code: 'html_oversized_height',
+          severity: 'warn',
+          message: `Fixed height ${val}px exceeds the 624px safe content area inside 1280×720.`,
+        });
+        break;
+      }
+    }
+
+    const fontMatches = cssCorpus.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi);
+    for (const m of fontMatches) {
+      const val = Number(m[1]);
+      if (val > 0 && val < 12) {
+        issues.push({
+          code: 'html_tiny_font',
+          severity: 'info',
+          message: `Uses font-size ${val}px; keep presentation body text ≥15px for readability.`,
+        });
+        break;
+      }
+    }
+
+    if (html.trim().length > 400 && !html.includes('\n')) {
+      issues.push({
+        code: 'html_minified_blob',
+        severity: 'info',
+        message: 'Minified single-line HTML. Click Format in the code pane to make it readable.',
+      });
+    }
+
+    return issues;
+  }
+
+  // Structured PowerPoint-style slide guardrails
+  if ((slide.bullets?.length ?? 0) > 7) {
+    issues.push({
+      code: 'structured_too_many_bullets',
+      severity: 'warn',
+      message: `Slide has ${slide.bullets!.length} bullets (recommended max 6). Split into two slides.`,
+    });
+  }
+  if ((slide.leftBullets?.length ?? 0) > 6 || (slide.rightBullets?.length ?? 0) > 6) {
+    issues.push({
+      code: 'structured_column_dense',
+      severity: 'warn',
+      message: 'Two-column slide has >6 bullets in a column (recommended max 5–6 per column).',
+    });
+  }
+  const allBullets = [
+    ...(slide.bullets ?? []),
+    ...(slide.leftBullets ?? []),
+    ...(slide.rightBullets ?? []),
+  ];
+  const longestBullet = allBullets.reduce((max, b) => Math.max(max, b.length), 0);
+  if (longestBullet > 180) {
+    issues.push({
+      code: 'structured_bullet_too_long',
+      severity: 'info',
+      message: `Contains a long bullet (${longestBullet} chars); keep bullets concise (<160 chars).`,
+    });
+  }
+  if ((slide.metrics?.length ?? 0) > 4) {
+    issues.push({
+      code: 'structured_too_many_metrics',
+      severity: 'warn',
+      message: `Slide has ${slide.metrics!.length} metric cards (recommended max 4).`,
+    });
+  }
+
+  return issues;
+}
+
+/** Lightweight HTML pretty-printer for making minified agent-authored HTML slides easy to inspect. */
+export function formatHtmlSnippet(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const voidTags = new Set([
+    'area',
+    'base',
+    'br',
+    'col',
+    'embed',
+    'hr',
+    'img',
+    'input',
+    'link',
+    'meta',
+    'param',
+    'source',
+    'track',
+    'wbr',
+    'path',
+    'circle',
+    'rect',
+    'line',
+    'polygon',
+    'polyline',
+  ]);
+  const tokens = trimmed
+    .replace(/>\s+</g, '><')
+    .split(/(<[^>]+>)/g)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const lines: string[] = [];
+  let depth = 0;
+  for (const tok of tokens) {
+    if (tok.startsWith('</')) {
+      depth = Math.max(0, depth - 1);
+      lines.push(`${'  '.repeat(depth)}${tok}`);
+    } else if (tok.startsWith('<')) {
+      const tagMatch = tok.match(/^<([a-zA-Z0-9-]+)/);
+      const tag = tagMatch ? tagMatch[1].toLowerCase() : '';
+      const selfClosing = tok.endsWith('/>') || tok.startsWith('<!') || voidTags.has(tag);
+      lines.push(`${'  '.repeat(depth)}${tok}`);
+      if (!selfClosing && tag) {
+        depth += 1;
+      }
+    } else {
+      lines.push(`${'  '.repeat(depth)}${tok}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 /** Extract concise plain-text lines from an HTML slide for thumbnails and `.pptx`/PDF text fallback. */
