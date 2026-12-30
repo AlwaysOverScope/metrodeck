@@ -31,6 +31,7 @@ import {
   normalizeQueuedPromptText,
   retainInFlightOptimisticQueueItems,
 } from '@/utils/chatQueueDedup';
+import { createFollowUpRun } from '@/utils/followUpRun';
 import { reconcileVmTerminalsSnapshot } from '@/utils/sessionGrouping';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
@@ -3024,11 +3025,11 @@ export const useAppStore = defineStore('app', () => {
               }
             }
             syncEngine.start();
-            let synced = await withTimeout(refreshAll(true), 4500, false);
+            let synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
             if (!synced && !(isTauriRuntime() && isLocalhostUrl(settings.serverUrl))) {
               const attached = await withTimeout(tryFailoverSavedEndpoint(), 2600, false);
               if (attached) {
-                synced = await withTimeout(refreshAll(true), 3500, false);
+                synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 3500, false);
               }
             }
             if (synced) {
@@ -3089,7 +3090,7 @@ export const useAppStore = defineStore('app', () => {
         if (!settings.simulatedOffline) {
           bootStatus.value = 'Syncing workspace…';
           bootProgress.value = 62;
-          let synced = await withTimeout(refreshAll(true), 4500, false);
+          let synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
 
           // If saved serverUrl failed (e.g., laptop/phone moved between LAN and Tailscale),
           // race known Machines & saved profiles before giving up.
@@ -3100,7 +3101,7 @@ export const useAppStore = defineStore('app', () => {
             if (attached && !initialSyncDone.value) {
               bootStatus.value = 'Syncing workspace…';
               bootProgress.value = 80;
-              synced = await withTimeout(refreshAll(true), 4000, false);
+              synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4000, false);
             }
           }
 
@@ -3153,7 +3154,7 @@ export const useAppStore = defineStore('app', () => {
         if ((attached || !settings.serverUrl.includes('127.0.0.1')) && !initialSyncDone.value) {
           bootStatus.value = 'Syncing workspace…';
           bootProgress.value = 78;
-          const synced = await withTimeout(refreshAll(true), 4200, false);
+          const synced = await withTimeout(refreshAll(true, { joinInFlight: true }), 4200, false);
           if (synced && !initialSyncDone.value) {
             bootStatus.value = 'Loading session…';
             bootProgress.value = 90;
@@ -3330,6 +3331,18 @@ export const useAppStore = defineStore('app', () => {
     serverUrl: string;
     epoch: number;
   } | null = null;
+  const refreshAfterInFlight = createFollowUpRun(
+    (next: { silent: boolean; allowSecondaryCooldown: boolean }) =>
+      refreshAll(next.silent, {
+        allowSecondaryCooldown: next.allowSecondaryCooldown,
+        joinInFlight: true,
+      }),
+    (queued, incoming) => ({
+      silent: queued.silent && incoming.silent,
+      allowSecondaryCooldown: queued.allowSecondaryCooldown && incoming.allowSecondaryCooldown,
+    })
+  );
+
   function clearInFlightForEpoch(ep: number) {
     if (inFlightRefreshAll && inFlightRefreshAll.epoch === ep) {
       inFlightRefreshAll = null;
@@ -3600,18 +3613,25 @@ export const useAppStore = defineStore('app', () => {
 
   async function refreshAll(
     silent = false,
-    options?: { allowSecondaryCooldown?: boolean }
+    options?: { allowSecondaryCooldown?: boolean; joinInFlight?: boolean }
   ): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (hasNoDaemonBackend.value) {
       return false;
     }
     const targetServerUrl = settings.serverUrl.trim().replace(/\/+$/, '');
+    // A request made while a refresh is in flight gets one shared follow-up refresh, because the
+    // current one may have read the daemon before the change the caller wants to see. Startup
+    // passes `joinInFlight`: it only needs to know whether the daemon answers.
     // URL-tagged, abortable in-flight guard: coalesce ONLY when targeting the exact same URL;
     // if `settings.serverUrl` changed mid-flight, abort the old controller and start fresh!
     if (inFlightRefreshAll) {
       if (inFlightRefreshAll.serverUrl === targetServerUrl) {
-        return inFlightRefreshAll.promise;
+        if (options?.joinInFlight) return inFlightRefreshAll.promise;
+        return refreshAfterInFlight(inFlightRefreshAll.promise, {
+          silent,
+          allowSecondaryCooldown: options?.allowSecondaryCooldown ?? false,
+        });
       }
       inFlightRefreshAll.controller.abort();
       inFlightRefreshAll = null;
@@ -8899,7 +8919,7 @@ export const useAppStore = defineStore('app', () => {
     lastConnectedInfraId.value = null;
     syncEngine.start();
 
-    await withTimeout(refreshAll(true), 4500, false);
+    await withTimeout(refreshAll(true, { joinInFlight: true }), 4500, false);
 
     // Preserve the previously connected remote machine (e.g. homelab) as a federated peer on the
     // local daemon if it isn't already registered locally.
@@ -8967,7 +8987,7 @@ export const useAppStore = defineStore('app', () => {
       if (cloudSession.value) {
         await withTimeout(syncFromGoogleDrive(true).catch(() => null), 3500, null);
       }
-      await withTimeout(refreshAll(true), 3500, false);
+      await withTimeout(refreshAll(true, { joinInFlight: true }), 3500, false);
     }
 
     void refreshHostEnvironments().catch(() => {});
