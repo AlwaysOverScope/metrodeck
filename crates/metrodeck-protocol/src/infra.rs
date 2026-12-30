@@ -60,7 +60,7 @@ pub struct UpsTelemetry {
 /// Per-disk / per-filesystem storage capacity and live I/O telemetry for a host machine.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiskTelemetry {
-    /// Mount point or drive root (e.g. `/`, `/storage3`, `C:\`, `D:\`).
+    /// Mount point or drive root (e.g. `/`, `/mnt/data`, `C:\`, `D:\`).
     pub mount_point: String,
     /// Block device or volume identifier when known (e.g. `sda1`, `nvme0n1p2`, `dm-0`, `C:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

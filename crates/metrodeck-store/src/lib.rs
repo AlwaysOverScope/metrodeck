@@ -5360,7 +5360,7 @@ mod tests {
                             is_db_disk: true,
                         },
                         DiskTelemetry {
-                            mount_point: "/storage3".into(),
+                            mount_point: "/mnt/data".into(),
                             device: Some("sda1".into()),
                             fs_type: Some("ext4".into()),
                             used_gb: 842.0,
@@ -5387,7 +5387,7 @@ mod tests {
         assert!(snap.alerts.iter().any(|a| a.contains("disk stalling")));
         assert!(snap.alerts.iter().any(|a| a.contains("daemon stalled")));
         assert!(snap.alerts.iter().any(|a| a.contains("DB stalling")));
-        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("saturated")));
-        assert!(snap.alerts.iter().any(|a| a.contains("/storage3") && a.contains("above 90%")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/mnt/data") && a.contains("saturated")));
+        assert!(snap.alerts.iter().any(|a| a.contains("/mnt/data") && a.contains("above 90%")));
     }
 }

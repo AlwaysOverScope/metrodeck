@@ -489,6 +489,9 @@ async function toggleMachineKillSwitch(lane: MachineQueueLane) {
             <span>
               <strong>{{ lane.activeSlots }}/{{ lane.maxConcurrentJobs }}</strong> slots
             </span>
+            <span class="muted" title="Job routing priority (higher gets jobs first)">
+              P{{ lane.jobPriority }}
+            </span>
             <span v-if="lane.queuedJobs.length > 0" class="metric-cyan">
               {{ lane.queuedJobs.length }} queued
             </span>
