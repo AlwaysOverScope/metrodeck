@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [v0.4.3] - 2026-12-30
+
+### Highlights
+
+- **Edit Queued Messages in the Prompt Box**: Editing a queued message now takes over the prompt box, so there is room to read it. The message is paused while you edit and the rest of the queue keeps moving. Afterwards your draft comes back and the cursor stays in the box (#361).
+- **Typing Can't Trigger Session Shortcuts**: Session shortcuts now need `Alt` (`Alt+C/A/X/N/R/J/K`). Coming back to MetroDeck restores your cursor, and typing with nothing focused goes to the prompt (#289).
+- **Fewer Lost Messages**: Fixed races that could drop a message sent right after an interrupt, while steering a running turn, or during a reconnect (#354).
+- **New Approvals Show Up Right Away**: A change that arrived during a refresh could stay hidden, such as a new approval missing from the Inbox. MetroDeck now refreshes again (#364).
+- **No More False Permission Prompts**: Text that only mentions `[y/n]` or `1. Yes` no longer looks like a permission prompt (#351).
+
+### Machines
+
+- **Jobs Queue**: A board of running, queued and waiting jobs across machines, with live output and Stop (#357).
+- **Job Priority & Automatic Machine Choice**: Set a priority per machine and let MetroDeck pick an open one. Jobs queue in order when all are full, limits apply live, and time limits are enforced (#360).
+- **Approval Toggle for Isolated Builds**: Machine owners can turn off "Ask before isolated builds" on trusted machines. It stays on by default (#356).
+- **Container Image Cleanup**: Agents can list and delete container images on authorized machines, and unused ones are cleaned up (#349).
+
+### Terminals, Chat & Notes
+
+- **Copy Works in Every Terminal**: Reliable copy shortcuts, a Copy button and a context menu in agent and machine terminals (#347).
+- **Clickable Sign-In Links**: Long, wrapped sign-in links open from every terminal (#353).
+- **Copy Button on Code Blocks**: Appears when you hover over a code block (#352).
+- **Presentations & PDF Export**: Slides keep their 1280x720 size and shrink to fit when they overflow, and Markdown PDFs break pages properly (#363).
+
 ### Performance & Reliability
 
 - **Multi-Disk Storage, Live Disk I/O & Stall Health Monitoring on Machines**: Extended `ComputeTelemetry` with per-disk `DiskTelemetry` (all local mounts/drives with capacity, DB-disk marker, and live Linux `/proc/diskstats` read/write MB/s + `% busy` utilization), Linux `/proc/pressure/io` PSI `avg10`, cross-platform SQLite probe latency & DB+WAL size, and a 2s Tokio event-loop stall watchdog (5-minute decaying peak). Surfaced automatic stall/saturation alerts and full per-disk + I/O breakdowns on the Machines page (`InfraMonitorView.vue`).
@@ -167,13 +191,6 @@
 - **canvas, macos**: Trackpad pinch-to-zoom now works in diagrams in the macOS app. WebKit reports a pinch as `gesturestart`/`gesturechange` events rather than Ctrl+wheel, which the canvas didn't handle, so pinching did nothing on Mac.
 - **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
 - **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
-
-### Fixes
-
-- **work, composer, hotkeys**: Prevented Alt-Tabbing back or losing composer focus from accidentally spawning sessions or triggering navigation shortcuts (`WorkView.vue`, `workHotkeys.ts`):
-  - Remembered composer focus & caret position across window `blur`/`focus`, `visibilitychange`, and `<KeepAlive>` tab switches so returning to MetroDeck resumes typing right where you left off.
-  - Auto-refocused the chat prompt on printable keystrokes when focus drifted to non-interactive stage space in Chat view, and moved bare single-letter session shortcuts (`C`/`A`/`X`/`N`/`R`/`J`/`K`) to `Alt` chords (`Alt+C/A/X/N/R/J/K`) so typing normal prose can never spawn sessions.
-  - Completed `anyOverlayOpen()` / `Escape` guards to include `showModelModal`, `showSecurityModal`, `showSessionMcpsModal`, `showCapsulesModal`, `showOpenBrowserModal`, `showHotkeyHelp`, and `stageMoreOpen`.
 
 ## [v0.3.20] - 2026-12-23
 
