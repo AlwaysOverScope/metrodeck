@@ -12,6 +12,7 @@ export type SpecialMessageKind =
   | 'access_granted'
   | 'goal'
   | 'orchestrator'
+  | 'context_compaction'
   | 'system';
 
 export type SpecialMessageTone =
@@ -278,7 +279,65 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
     };
   }
 
-  // 9. Daemon restart auto-resume / System notices
+  // 9. Context compaction / session continuation summaries (Claude Code & Antigravity)
+  const claudeContinuation = trimmed.match(
+    /^This session is being continued from a previous conversation that ran out of context\.\s*(?:The (?:summary below covers the earlier portion of the conversation|conversation is summarized below)[.:]?\s*)?([\s\S]*)$/i
+  );
+  if (claudeContinuation) {
+    const rawRest = claudeContinuation[1] ?? '';
+    const toolsMatch = rawRest.match(
+      /<tools-used-before-summary>([\s\S]*?)<\/tools-used-before-summary>/i
+    );
+    const toolCount = toolsMatch
+      ? toolsMatch[1]
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean).length
+      : 0;
+    const cleanedBody = rawRest
+      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+      .replace(/<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>/gi, '')
+      .replace(/^\s*Summary:\s*\r?\n?/i, '')
+      .trim();
+    return {
+      kind: 'context_compaction',
+      tone: 'slate',
+      badge: 'Context Compacted',
+      subBadge: 'Continued',
+      title: 'Continued from previous conversation summary',
+      meta: toolCount > 0 ? `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}` : undefined,
+      body: cleanedBody || 'Conversation continued from earlier context summary.',
+      previewPrefix: 'Compacted',
+      collapsible: true,
+    };
+  }
+
+  const contextSummaryBlock =
+    trimmed.match(/^<CONTEXT_SUMMARY>\s*([\s\S]*?)(?:<\/CONTEXT_SUMMARY>\s*)?$/i) ??
+    trimmed.match(
+      /^The following is a summary of the conversation history that has been truncated to fit within the context window:\s*([\s\S]*)$/i
+    );
+  if (contextSummaryBlock) {
+    const cleanedBody = (contextSummaryBlock[1] ?? '')
+      .replace(
+        /^The following is a summary of the conversation history that has been truncated to fit within the context window:\s*/i,
+        ''
+      )
+      .replace(/<\/?summary>\s*/gi, '')
+      .trim();
+    return {
+      kind: 'context_compaction',
+      tone: 'slate',
+      badge: 'Context Compacted',
+      subBadge: 'Summary',
+      title: 'Continued from previous conversation summary',
+      body: cleanedBody || 'Conversation summary from earlier turns.',
+      previewPrefix: 'Compacted',
+      collapsible: true,
+    };
+  }
+
+  // 10. Daemon restart auto-resume / System notices
   const sysRestart = trimmed.match(/^\[System:\s*([\s\S]+?)\]\s*([\s\S]*)$/);
   if (sysRestart) {
     const [, headerNote, rest] = sysRestart;
@@ -365,7 +424,7 @@ export function parsePromptMessage(rawText: string): ParsedPromptMessage {
 }
 
 const SPECIAL_SEGMENT_START_RE =
-  /^(?:\[User answered your question "|\[MetroDeck (?:Code Review|Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed|Project Orchestrator)|\[From [^\[\]()]+(?:\s+\([^)]+\))?\]:\s|\[Autonomous \/goal mode activated\])/i;
+  /^(?:\[User answered your question "|\[MetroDeck (?:Code Review|Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed|Project Orchestrator)|\[From [^\[\]()]+(?:\s+\([^)]+\))?\]:\s|\[Autonomous \/goal mode activated\]|This session is being continued from a previous conversation that ran out of context\.|<CONTEXT_SUMMARY>)/i;
 
 function splitConsecutiveSpecialChunks(text: string): string[] {
   const lines = text.split(/\r?\n/);

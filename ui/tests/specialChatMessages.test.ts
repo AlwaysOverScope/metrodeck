@@ -174,3 +174,55 @@ test('parsePromptMessageSegments splits a normal user message followed by an Inb
   assert.equal(segments[1].special?.title, 'Run tests?');
   assert.equal(segments[1].special?.body, 'Unit tests, Build');
 });
+
+test('collapses Claude Code context compaction continuation summaries into a special panel', () => {
+  const compacted = [
+    'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.',
+    '',
+    '<system-reminder>',
+    '<tools-used-before-summary>Agent, Bash, Edit, Read, Write</tools-used-before-summary>',
+    '</system-reminder>',
+    'Summary:',
+    '## 1. Primary Request and Intent',
+    '',
+    'Building the distributed sync layer with one worker at a time.',
+  ].join('\n');
+
+  const parsed = parsePromptMessage(compacted);
+  assert.equal(parsed.special?.kind, 'context_compaction');
+  assert.equal(parsed.special?.tone, 'slate');
+  assert.equal(parsed.special?.badge, 'Context Compacted');
+  assert.equal(parsed.special?.subBadge, 'Continued');
+  assert.equal(parsed.special?.title, 'Continued from previous conversation summary');
+  assert.equal(parsed.special?.meta, '5 tools');
+  assert.equal(parsed.special?.collapsible, true);
+  assert.equal(parsed.special?.previewPrefix, 'Compacted');
+  assert.ok(parsed.special?.body.startsWith('## 1. Primary Request and Intent'));
+  assert.ok(!parsed.special?.body.includes('<system-reminder>'));
+  assert.ok(!parsed.special?.body.includes('<tools-used-before-summary>'));
+
+  const preview = formatPromptPreview(compacted);
+  assert.equal(preview.isSpecial, true);
+  assert.equal(preview.prefix, 'Compacted');
+});
+
+test('collapses <CONTEXT_SUMMARY> continuation blocks into a special panel', () => {
+  const agyCompacted = [
+    '<CONTEXT_SUMMARY>',
+    'The following is a summary of the conversation history that has been truncated to fit within the context window:',
+    '',
+    '<summary>',
+    '## Task Overview',
+    'Finished migration and waiting on CI.',
+    '</summary>',
+    '</CONTEXT_SUMMARY>',
+  ].join('\n');
+
+  const parsed = parsePromptMessage(agyCompacted);
+  assert.equal(parsed.special?.kind, 'context_compaction');
+  assert.equal(parsed.special?.badge, 'Context Compacted');
+  assert.equal(parsed.special?.subBadge, 'Summary');
+  assert.equal(parsed.special?.collapsible, true);
+  assert.ok(parsed.special?.body.startsWith('## Task Overview'));
+  assert.ok(!parsed.special?.body.includes('<summary>'));
+});
