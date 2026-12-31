@@ -2,13 +2,19 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { formatKind, type ApprovalItem, type DecideApprovalRequest } from '@/types/protocol';
+import type { DecideApprovalRequest } from '@/types/protocol';
+import {
+  countOtherProjectsPendingApprovals,
+  matchesApprovalProjectScope,
+  matchesInboxKindFilter,
+  type InboxKindFilter,
+} from '@/utils/approvalScope';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 
 const app = useAppStore();
 const route = useRoute();
 
-type KindFilter = 'all' | 'user_question' | 'suggestion' | 'access_ext' | 'code_review';
+type KindFilter = InboxKindFilter;
 
 const tab = ref<'pending' | 'history'>('pending');
 const kindFilter = ref<KindFilter>('all');
@@ -24,7 +30,12 @@ watch(
   (k) => {
     if (k === 'user_question' || k === 'questions') kindFilter.value = 'user_question';
     else if (k === 'suggestion' || k === 'suggestions') kindFilter.value = 'suggestion';
-    else if (k === 'access_ext' || k === 'access_request' || k === 'extension_install')
+    else if (
+      k === 'access_ext' ||
+      k === 'access_request' ||
+      k === 'compute_access' ||
+      k === 'extension_install'
+    )
       kindFilter.value = 'access_ext';
     else if (k === 'code_review') kindFilter.value = 'code_review';
   },
@@ -46,38 +57,20 @@ watch(
   { immediate: true }
 );
 
-function matchesKindFilter(item: ApprovalItem, filter: KindFilter): boolean {
-  if (filter === 'all') return true;
-  const k = formatKind(item.kind);
-  if (filter === 'user_question') return k === 'user_question';
-  if (filter === 'suggestion') return k === 'suggestion';
-  if (filter === 'code_review') return k === 'code_review';
-  if (filter === 'access_ext') {
-    return (
-      k === 'access_request' ||
-      k === 'extension_install' ||
-      k === 'lock_ai_permission' ||
-      k === 'lock_ai_feature_or_tool' ||
-      k === 'tool_permission_grant'
-    );
-  }
-  return true;
-}
-
 /**
- * Pending count for the tab, using the same scope the list uses.
- *
- * It previously read the global `pendingApprovals` while the list beneath it was filtered to the
- * active project — so the tab could read "3" above an empty list.
+ * Pending count for the tab, using the shared `matchesApprovalProjectScope` helper so the Inbox
+ * tab count, Inbox list, and sidebar badge always agree.
  */
 const scopedPendingCount = computed(() => {
   const pid = app.activeProject?.id;
-  return app.approvals.filter((a) => {
-    if (a.status !== 'pending') return false;
-    if (scopeAll.value || !pid) return true;
-    return !a.project_id || a.project_id === pid;
-  }).length;
+  return app.approvals.filter(
+    (a) => a.status === 'pending' && matchesApprovalProjectScope(a, pid, scopeAll.value)
+  ).length;
 });
+
+const otherProjectsPendingCount = computed(() =>
+  countOtherProjectsPendingApprovals(app.approvals, app.activeProject?.id, scopeAll.value)
+);
 
 const scopedTabItems = computed(() => {
   const pid = app.activeProject?.id;
@@ -85,8 +78,7 @@ const scopedTabItems = computed(() => {
     const statusOk =
       tab.value === 'pending' ? a.status === 'pending' : a.status !== 'pending';
     if (!statusOk) return false;
-    if (scopeAll.value || !pid) return true;
-    return !a.project_id || a.project_id === pid;
+    return matchesApprovalProjectScope(a, pid, scopeAll.value);
   });
 });
 
@@ -94,15 +86,15 @@ const kindCounts = computed(() => {
   const list = scopedTabItems.value;
   return {
     all: list.length,
-    user_question: list.filter((a) => matchesKindFilter(a, 'user_question')).length,
-    suggestion: list.filter((a) => matchesKindFilter(a, 'suggestion')).length,
-    access_ext: list.filter((a) => matchesKindFilter(a, 'access_ext')).length,
-    code_review: list.filter((a) => matchesKindFilter(a, 'code_review')).length,
+    user_question: list.filter((a) => matchesInboxKindFilter(a, 'user_question')).length,
+    suggestion: list.filter((a) => matchesInboxKindFilter(a, 'suggestion')).length,
+    access_ext: list.filter((a) => matchesInboxKindFilter(a, 'access_ext')).length,
+    code_review: list.filter((a) => matchesInboxKindFilter(a, 'code_review')).length,
   };
 });
 
 const items = computed(() =>
-  scopedTabItems.value.filter((a) => matchesKindFilter(a, kindFilter.value))
+  scopedTabItems.value.filter((a) => matchesInboxKindFilter(a, kindFilter.value))
 );
 
 const historyCount = computed(() => app.approvals.filter((a) => a.status !== 'pending').length);
@@ -246,6 +238,25 @@ async function triggerDemoInvoice() {
       </button>
     </div>
 
+    <div
+      v-if="tab === 'pending' && !scopeAll && otherProjectsPendingCount > 0"
+      class="other-projects-banner"
+      role="status"
+    >
+      <span>
+        {{ otherProjectsPendingCount }}
+        {{ otherProjectsPendingCount === 1 ? 'pending approval' : 'pending approvals' }}
+        waiting in other projects.
+      </span>
+      <button
+        type="button"
+        class="ae-btn ae-btn--ghost ae-btn--sm"
+        @click="scopeAll = true"
+      >
+        Show All Projects
+      </button>
+    </div>
+
     <div v-if="items.length === 0" class="ae-empty">
       <template v-if="kindFilter !== 'all'">
         No {{ tab === 'pending' ? 'pending' : 'past' }}
@@ -259,6 +270,11 @@ async function triggerDemoInvoice() {
                 : 'access or extension requests'
         }}
         right now.
+      </template>
+      <template v-else-if="tab === 'pending' && otherProjectsPendingCount > 0">
+        Nothing pending in {{ app.activeProject?.name ?? 'this project' }} —
+        {{ otherProjectsPendingCount }}
+        {{ otherProjectsPendingCount === 1 ? 'item is' : 'items are' }} waiting in other projects.
       </template>
       <template v-else-if="tab === 'pending'">
         All caught up — nothing waiting for your approval.
@@ -384,5 +400,19 @@ async function triggerDemoInvoice() {
 
 .approval-card--focused {
   box-shadow: 0 0 0 2px var(--ae-accent-primary, #3b82f6);
+}
+
+.other-projects-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-size: 13px;
 }
 </style>
