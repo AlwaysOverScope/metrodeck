@@ -565,13 +565,20 @@ fn tmux_send_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn pane_looks_ready_for_input_for_runtime(pane: &str, runtime: &AgentRuntime) -> bool {
+pub(crate) fn pane_looks_ready_for_input_for_runtime(pane: &str, runtime: &AgentRuntime) -> bool {
     let non_empty: Vec<&str> = pane
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     if non_empty.is_empty() {
+        return false;
+    }
+    // A permission / bypass-mode choice menu (`❯ 1. Yes` / `❯ 1. No, exit`) is NOT a ready
+    // chat composer — never mistake a menu cursor line for an idle input prompt!
+    if pane_shows_claude_yolo_accept_dialog(pane)
+        || detect_interactive_prompt_in_pane(pane).is_some()
+    {
         return false;
     }
     let pane_lower = pane.to_ascii_lowercase();
@@ -614,6 +621,7 @@ fn pane_looks_ready_for_input_for_runtime(pane: &str, runtime: &AgentRuntime) ->
     false
 }
 
+#[cfg(test)]
 fn pane_looks_ready_for_input(pane: &str) -> bool {
     pane_looks_ready_for_input_for_runtime(pane, &AgentRuntime::Custom("shell".into()))
 }
@@ -833,6 +841,73 @@ pub(crate) const TMUX_EXECUTOR_BUSY_PREFIX: &str = "tmux_executor_busy:";
 
 pub(crate) fn is_tmux_executor_busy_error(err: &str) -> bool {
     err.starts_with(TMUX_EXECUTOR_BUSY_PREFIX)
+}
+
+/// Prefix on `send_prompt_to_tmux` errors when a freshly spawned or cold-resumed agent CLI
+/// (e.g. AGY hydrating a large multi-thousand-step conversation or Claude/Codex initializing MCPs)
+/// is still alive and booting up — or blocked on an interactive startup dialog — so callers MUST
+/// wait for its TUI to mount instead of blasting keystrokes into cooked-mode PTY stdout.
+pub(crate) const TMUX_CLI_STARTING_PREFIX: &str = "tmux_cli_starting:";
+
+pub(crate) fn is_tmux_cli_starting_error(err: &str) -> bool {
+    err.starts_with(TMUX_CLI_STARTING_PREFIX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadyTuiAction {
+    Proceed,
+    StillStarting,
+    BlockedByInteractivePrompt,
+    CliNotRunning,
+}
+
+/// Decide what `send_prompt_to_tmux` must do when the initial readiness wait finishes without
+/// seeing an interactive input prompt. Never paste into a still-booting cooked-mode PTY or into
+/// an active modal permission dialog.
+pub(crate) fn classify_unready_tui_after_wait(
+    pane: &str,
+    runtime: &AgentRuntime,
+    cli_alive: bool,
+) -> UnreadyTuiAction {
+    if pane_looks_ready_for_input_for_runtime(pane, runtime) {
+        return UnreadyTuiAction::Proceed;
+    }
+    if detect_interactive_prompt_in_pane(pane).is_some()
+        || pane_shows_claude_yolo_accept_dialog(pane)
+    {
+        return UnreadyTuiAction::BlockedByInteractivePrompt;
+    }
+    if !matches!(runtime, AgentRuntime::Agy) && crate::engine::pane_looks_busy(pane) {
+        return UnreadyTuiAction::Proceed;
+    }
+    if cli_alive {
+        UnreadyTuiAction::StillStarting
+    } else {
+        UnreadyTuiAction::CliNotRunning
+    }
+}
+
+/// Check whether the underlying agent CLI process is still alive inside `sess_name` (as opposed
+/// to exited or dropped back to a bare shell).
+pub(crate) async fn is_session_cli_still_alive(
+    sess_name: &str,
+    runtime: &AgentRuntime,
+    exec_target: SessionExecutionTarget,
+    exec_distro: Option<&str>,
+) -> bool {
+    let Some(probe) = probe_pane_state(sess_name, exec_target, exec_distro).await else {
+        return false;
+    };
+    if probe.is_dead {
+        return false;
+    }
+    let local_pane = !crate::interop::is_cross_to_windows(exec_target)
+        && !crate::interop::is_cross_to_wsl(exec_target);
+    if !local_pane {
+        return true;
+    }
+    let has_descendant = crate::recovery::has_live_agent_descendant(probe.pid, runtime);
+    pane_can_accept_agent_prompt(runtime, &probe.cmd, has_descendant)
 }
 
 /// Normalize pane text for error-string scanning so narrow-pane line wraps and box-drawing borders
@@ -1609,7 +1684,7 @@ fn claim_yolo_accept_send(session_name: &str) -> bool {
     true
 }
 
-async fn maybe_accept_claude_yolo_dialog(
+pub(crate) async fn maybe_accept_claude_yolo_dialog(
     session_name: &str,
     exact_target: &str,
     target: SessionExecutionTarget,
@@ -1789,6 +1864,57 @@ pub async fn send_prompt_to_tmux(
                     ready = true;
                     break;
                 }
+            }
+        }
+    }
+
+    // Never blast keystrokes into a still-booting cooked-mode PTY or a blocking modal dialog!
+    // If a cold-resumed CLI (e.g. AGY hydrating a large conversation under disk contention) is
+    // still alive after the initial 20s wait, defer cleanly via `TMUX_CLI_STARTING_PREFIX` so the
+    // engine waits for the TUI to finish mounting and delivers the prompt intact without raw echo
+    // garbage or dropped follow-ups.
+    if waited_for_ready && !ready && !matches!(runtime, AgentRuntime::Custom(_)) {
+        let latest_pane =
+            capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+                .await
+                .unwrap_or_default();
+        let cli_alive =
+            is_session_cli_still_alive(&session_name, &runtime, exec_target, exec_distro.as_deref())
+                .await;
+        match classify_unready_tui_after_wait(&latest_pane, &runtime, cli_alive) {
+            UnreadyTuiAction::Proceed => {
+                ready = true;
+            }
+            UnreadyTuiAction::BlockedByInteractivePrompt => {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    tmux_session = %session_name,
+                    "deferring prompt delivery because an interactive startup/permission dialog is active"
+                );
+                return Err(format!(
+                    "{TMUX_CLI_STARTING_PREFIX} interactive dialog is blocking tmux session `{session_name}`"
+                ));
+            }
+            UnreadyTuiAction::StillStarting => {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    tmux_session = %session_name,
+                    runtime = %runtime.default_command(),
+                    "agent CLI is still alive and booting up after initial readiness wait; deferring prompt delivery without pasting"
+                );
+                return Err(format!(
+                    "{TMUX_CLI_STARTING_PREFIX} agent CLI in tmux session `{session_name}` is still starting up"
+                ));
+            }
+            UnreadyTuiAction::CliNotRunning => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    tmux_session = %session_name,
+                    "agent CLI exited before TUI became ready; refusing to paste prompt"
+                );
+                return Err(format!(
+                    "prompt was not delivered: the agent CLI is not running in tmux session `{session_name}`"
+                ));
             }
         }
     }
@@ -2216,6 +2342,170 @@ pub fn extract_pane_delta(before: &str, after: &str, prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ready_check_rejects_permission_and_bypass_menus_with_cursor_prefix() {
+        let bypass_pane = "\
+WARNING: Claude Code running in Bypass Permissions mode
+❯ 1. No, exit
+  2. Yes, I accept
+";
+        assert!(
+            !super::pane_looks_ready_for_input_for_runtime(
+                bypass_pane,
+                &metrodeck_protocol::AgentRuntime::Claude
+            ),
+            "Bypass Permissions menu with `❯ 1. No, exit` must NOT look like a ready chat prompt"
+        );
+
+        let bash_perm = "\
+Bash command
+  cargo test
+Do you want to proceed?
+❯ 1. Yes
+  2. Yes, and don't ask again for cargo commands
+  3. No
+";
+        assert!(
+            !super::pane_looks_ready_for_input_for_runtime(
+                bash_perm,
+                &metrodeck_protocol::AgentRuntime::Claude
+            ),
+            "Interactive permission menu with `❯ 1. Yes` must NOT look like a ready chat prompt"
+        );
+    }
+
+    #[test]
+    fn classify_unready_tui_after_wait_defers_booting_cli_instead_of_pasting() {
+        assert_eq!(
+            super::classify_unready_tui_after_wait(
+                "",
+                &metrodeck_protocol::AgentRuntime::Agy,
+                true
+            ),
+            super::UnreadyTuiAction::StillStarting
+        );
+        assert_eq!(
+            super::classify_unready_tui_after_wait(
+                "Loading conversation...",
+                &metrodeck_protocol::AgentRuntime::Agy,
+                true
+            ),
+            super::UnreadyTuiAction::StillStarting
+        );
+        assert_eq!(
+            super::classify_unready_tui_after_wait(
+                "",
+                &metrodeck_protocol::AgentRuntime::Agy,
+                false
+            ),
+            super::UnreadyTuiAction::CliNotRunning
+        );
+        let bypass_pane = "\
+WARNING: Claude Code running in Bypass Permissions mode
+❯ 1. No, exit
+  2. Yes, I accept
+";
+        assert_eq!(
+            super::classify_unready_tui_after_wait(
+                bypass_pane,
+                &metrodeck_protocol::AgentRuntime::Claude,
+                true
+            ),
+            super::UnreadyTuiAction::BlockedByInteractivePrompt
+        );
+        let ready_agy = "\
+────────────────────────
+>
+────────────────────────
+auto · Gemini Neon · high
+";
+        assert_eq!(
+            super::classify_unready_tui_after_wait(
+                ready_agy,
+                &metrodeck_protocol::AgentRuntime::Agy,
+                true
+            ),
+            super::UnreadyTuiAction::Proceed
+        );
+    }
+
+    #[test]
+    fn resolve_approval_key_plan_handles_bypass_permissions_and_numbered_menus() {
+        let bypass = metrodeck_protocol::InteractivePromptInfo {
+            kind: "bypass_permissions".into(),
+            prompt_text: "WARNING: Claude Code running in Bypass Permissions mode".into(),
+            options: vec!["1. No, exit".into(), "2. Yes, I accept".into()],
+            tool_name: None,
+        };
+        let bypass_pane = "warning: claude code running in bypass permissions mode\n1. no, exit\n2. yes, i accept";
+        assert_eq!(
+            super::resolve_approval_key_plan(&bypass, bypass_pane, "allow_once"),
+            super::ApprovalKeyPlan::DownThenEnter {
+                downs: 1,
+                fallback_digit: Some("2".into()),
+            }
+        );
+        assert_eq!(
+            super::resolve_approval_key_plan(&bypass, bypass_pane, "deny"),
+            super::ApprovalKeyPlan::KeyThenEnter {
+                key: "1".into(),
+                option_index: Some(1),
+            }
+        );
+
+        let claude_perm = metrodeck_protocol::InteractivePromptInfo {
+            kind: "permission".into(),
+            prompt_text: "Do you want to proceed?".into(),
+            options: vec![
+                "1. Yes".into(),
+                "2. Yes, and don't ask again".into(),
+                "3. No".into(),
+            ],
+            tool_name: Some("Bash".into()),
+        };
+        let claude_pane = "do you want to proceed?\n1. yes\n2. yes, and don't ask again\n3. no";
+        assert_eq!(
+            super::resolve_approval_key_plan(&claude_perm, claude_pane, "allow_once"),
+            super::ApprovalKeyPlan::KeyThenEnter {
+                key: "1".into(),
+                option_index: Some(1),
+            }
+        );
+        assert_eq!(
+            super::resolve_approval_key_plan(&claude_perm, claude_pane, "allow_always"),
+            super::ApprovalKeyPlan::KeyThenEnter {
+                key: "2".into(),
+                option_index: Some(2),
+            }
+        );
+        assert_eq!(
+            super::resolve_approval_key_plan(&claude_perm, claude_pane, "deny"),
+            super::ApprovalKeyPlan::Escape {
+                fallback_digit: Some("3".into()),
+            }
+        );
+
+        let agy_mcp = metrodeck_protocol::InteractivePromptInfo {
+            kind: "permission".into(),
+            prompt_text: "Allow calling this tool?".into(),
+            options: vec![
+                "1. Yes, allow once".into(),
+                "2. Yes, allow for this session".into(),
+                "3. Yes, and always allow tool 'metrodeck/foo' (Persist to settings.json)".into(),
+                "4. No".into(),
+            ],
+            tool_name: Some("metrodeck/foo".into()),
+        };
+        let agy_pane = "allow calling this tool?\n1. yes, allow once\n2. yes, allow for this session\n3. yes, and always allow tool 'metrodeck/foo' (persist to settings.json)\n4. no";
+        assert_eq!(
+            super::resolve_approval_key_plan(&agy_mcp, agy_pane, "allow_always"),
+            super::ApprovalKeyPlan::KeyThenEnter {
+                key: "3".into(),
+                option_index: Some(3),
+            }
+        );
+    }
+
     #[test]
     fn claude_launches_always_pass_a_model_so_resume_follows_the_default() {
         use super::claude_model_arg;
@@ -4087,11 +4377,24 @@ async fn ensure_tmux_session_inner(
     // Fast path: if this session is ALREADY alive in `metrodeck-pty`, return immediately
     // with zero `tmux` subprocesses!
     if !force_pty_spawn && is_session_in_pty(&sess_name, exec_target).await {
-        if matches!(
-            spec.status,
-            EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
-        ) && isolated_env.is_ok()
-        {
+        let should_clear_stale_status = match spec.status {
+            EntityStatus::Error | EntityStatus::Degraded => isolated_env.is_ok(),
+            EntityStatus::NeedsInput => {
+                if !isolated_env.is_ok()
+                    || crate::engine::has_pending_agent_question_or_access(state, agent_id)
+                {
+                    false
+                } else {
+                    let pane_now =
+                        capture_pane_plain_for(&sess_name, exec_target, exec_distro)
+                            .await
+                            .unwrap_or_default();
+                    detect_interactive_prompt_in_pane(&pane_now).is_none()
+                }
+            }
+            _ => false,
+        };
+        if should_clear_stale_status {
             let _ = state
                 .store
                 .update_agent_session_status(agent_id, EntityStatus::Idle);
@@ -4184,11 +4487,27 @@ async fn ensure_tmux_session_inner(
                     // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
                     configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
 
-                    // Clear stale pre-auth NeedsInput/Error/Degraded once authenticated tmux is attached
-                    if matches!(
-                        spec.status,
-                        EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
-                    ) {
+                    // Clear stale pre-auth NeedsInput/Error/Degraded once authenticated tmux is attached,
+                    // while preserving live interactive permission prompts and pending ask_user questions.
+                    let should_clear_stale_status = match spec.status {
+                        EntityStatus::Error | EntityStatus::Degraded => true,
+                        EntityStatus::NeedsInput => {
+                            if crate::engine::has_pending_agent_question_or_access(state, agent_id) {
+                                false
+                            } else {
+                                let pane_now = capture_pane_plain_for(
+                                    &sess_name,
+                                    exec_target,
+                                    exec_distro,
+                                )
+                                .await
+                                .unwrap_or_default();
+                                detect_interactive_prompt_in_pane(&pane_now).is_none()
+                            }
+                        }
+                        _ => false,
+                    };
+                    if should_clear_stale_status {
                         let _ = state
                             .store
                             .update_agent_session_status(agent_id, EntityStatus::Idle);
@@ -4791,15 +5110,15 @@ async fn ensure_tmux_session_inner(
     }
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
-    // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
-    // via `Down` + `Enter` if Claude still displays it.
+    // startup pane for up to 60s and auto-accept the `Bypass Permissions mode` / `Yes, I accept`
+    // prompt via `Down` + `Enter` if Claude still displays it.
     if yolo_enabled && matches!(spec.runtime, AgentRuntime::Claude) {
         let watch_sess = sess_name.clone();
         let watch_pane = exact_tmux_pane_target(&sess_name);
         let watch_distro = spec.execution_distro.clone();
         tokio::spawn(async move {
-            for _ in 0..24 {
-                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            for _ in 0..120 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let Ok(pane) =
                     capture_pane_plain_for(&watch_pane, exec_target, watch_distro.as_deref()).await
                 else {
@@ -4816,7 +5135,7 @@ async fn ensure_tmux_session_inner(
                 {
                     break;
                 }
-                if pane_looks_ready_for_input(&pane) {
+                if pane_looks_ready_for_input_for_runtime(&pane, &AgentRuntime::Claude) {
                     break;
                 }
             }
@@ -5844,6 +6163,162 @@ fn prompt_matches_expected(live_prompt_text: &str, expected: Option<&str>) -> bo
     live == exp || live.contains(&exp) || exp.contains(&live)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalKeyPlan {
+    /// Send a literal choice key (`"1"`, `"2"`, `"y"`, etc.) followed by `Enter`, plus an optional
+    /// 1-based option index for arrow-key (`Down` * (idx-1) + `Enter`) retry if Ink/Bubbletea
+    /// didn't dismiss on the numeric hotkey.
+    KeyThenEnter {
+        key: String,
+        option_index: Option<usize>,
+    },
+    /// Send `Down` arrow(s) + `Enter` (e.g. Claude's `Bypass Permissions` dialog where option 1 is
+    /// `No, exit` and option 2 is `Yes, I accept`), with optional digit fallback.
+    DownThenEnter {
+        downs: usize,
+        fallback_digit: Option<String>,
+    },
+    /// Send `Escape` (with optional `No` / `Deny` option digit fallback if Escape is ignored).
+    Escape {
+        fallback_digit: Option<String>,
+    },
+    /// Deliver custom free-form text + `Enter`.
+    CustomText(String),
+}
+
+fn find_option_number_matching(
+    options: &[String],
+    predicate: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    for opt in options {
+        let trimmed = opt.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && (bytes[1] == b'.' || bytes[1] == b')')
+            && bytes[2] == b' '
+        {
+            let idx = (bytes[0] - b'0') as usize;
+            let body = trimmed[3..].trim().to_ascii_lowercase();
+            if idx >= 1 && predicate(&body) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_approval_key_plan(
+    live_prompt: &InteractivePromptInfo,
+    pane_lower: &str,
+    choice: &str,
+) -> ApprovalKeyPlan {
+    let normalized = choice.trim().to_ascii_lowercase();
+    let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
+        && !pane_lower.contains("1. ");
+    let is_bypass = live_prompt.kind == "bypass_permissions"
+        || (pane_lower.contains("yes, i accept") && pane_lower.contains("no, exit"));
+
+    if is_bypass {
+        let accept_idx = find_option_number_matching(&live_prompt.options, |b| {
+            b.contains("yes, i accept") || b.starts_with("yes")
+        })
+        .unwrap_or(2);
+        let exit_idx = find_option_number_matching(&live_prompt.options, |b| {
+            b.contains("no, exit") || b.starts_with("no")
+        })
+        .unwrap_or(1);
+        return match normalized.as_str() {
+            "allow_once" | "allow_always" | "yes" | "approve" | "always" => {
+                ApprovalKeyPlan::DownThenEnter {
+                    downs: accept_idx.saturating_sub(1),
+                    fallback_digit: Some(accept_idx.to_string()),
+                }
+            }
+            "deny" | "no" | "cancel" | "reject" => ApprovalKeyPlan::KeyThenEnter {
+                key: exit_idx.to_string(),
+                option_index: Some(exit_idx),
+            },
+            "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
+                let digit = normalized["option_".len()..].to_string();
+                let idx = digit.parse::<usize>().ok();
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: digit,
+                    option_index: idx,
+                }
+            }
+            _ => ApprovalKeyPlan::CustomText(choice.trim().to_string()),
+        };
+    }
+
+    match normalized.as_str() {
+        "allow_once" | "yes" | "approve" => {
+            if is_yn_only {
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: "y".into(),
+                    option_index: None,
+                }
+            } else {
+                let idx = find_option_number_matching(&live_prompt.options, |b| {
+                    (b.starts_with("yes") || b.starts_with("allow"))
+                        && !b.contains("always")
+                        && !b.contains("don't ask")
+                        && !b.contains("don\u{2019}t ask")
+                })
+                .unwrap_or(1);
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: idx.to_string(),
+                    option_index: Some(idx),
+                }
+            }
+        }
+        "allow_always" | "always" => {
+            if pane_lower.contains("3. yes, and always allow") && pane_lower.contains("persist") {
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: "3".into(),
+                    option_index: Some(3),
+                }
+            } else {
+                let idx = find_option_number_matching(&live_prompt.options, |b| {
+                    b.contains("always")
+                        || b.contains("don't ask")
+                        || b.contains("don\u{2019}t ask")
+                        || b.contains("for this session")
+                })
+                .unwrap_or(2);
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: idx.to_string(),
+                    option_index: Some(idx),
+                }
+            }
+        }
+        "deny" | "no" | "cancel" | "reject" => {
+            if is_yn_only {
+                ApprovalKeyPlan::KeyThenEnter {
+                    key: "n".into(),
+                    option_index: None,
+                }
+            } else {
+                let deny_idx = find_option_number_matching(&live_prompt.options, |b| {
+                    b.starts_with("no") || b.starts_with("deny") || b.starts_with("reject")
+                });
+                ApprovalKeyPlan::Escape {
+                    fallback_digit: deny_idx.map(|i| i.to_string()),
+                }
+            }
+        }
+        "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
+            let digit = normalized["option_".len()..].to_string();
+            let idx = digit.parse::<usize>().ok();
+            ApprovalKeyPlan::KeyThenEnter {
+                key: digit,
+                option_index: idx,
+            }
+        }
+        _ => ApprovalKeyPlan::CustomText(choice.trim().to_string()),
+    }
+}
+
 /// Send an interactive approval response into the agent's live tmux pane.
 ///
 /// Idempotent across multiple connected devices:
@@ -5851,14 +6326,9 @@ fn prompt_matches_expected(live_prompt_text: &str, expected: Option<&str>) -> bo
 /// - If `expected_prompt_text` is provided, verifies it matches the live dialog so a stale click
 ///   from another PC can never approve a *subsequent* permission prompt.
 /// - Suppresses duplicate responses for the exact same dialog within a 4s redraw window.
-/// - Returns `Ok(false)` (no keys typed) when already answered elsewhere.
-///
-/// Supports:
-/// - `allow_once` -> `"1"` + Enter (or `"y"` + Enter for `[y/n]` prompts)
-/// - `allow_always` -> `"2"` (or `"3"` for AGY 6-option MCP dialogs) + Enter
-/// - `deny` -> `Escape` (or `"n"` + Enter for `[y/n]` prompts)
-/// - `option_1`..`option_4` -> `"1"`..`"4"` + Enter
-/// - Any other custom text -> literal text + Enter
+/// - Verifies the dialog actually dismissed (falling back to arrow navigation + `Enter` if a
+///   headless TUI ignored the numeric hotkey) and re-arms the turn watcher so Chat continues
+///   streaming and draining queued prompts without needing the Terminal tab open.
 pub async fn send_approval_response_to_tmux(
     state: &AppState,
     agent_id: &str,
@@ -5902,7 +6372,7 @@ pub async fn send_approval_response_to_tmux(
         normalize_prompt_signature(&live_prompt.prompt_text)
     );
     {
-        let mut guard = recent_answered_tui_prompts()
+        let guard = recent_answered_tui_prompts()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some((prev_sig, prev_at)) = guard.get(agent_id) {
@@ -5910,13 +6380,9 @@ pub async fn send_approval_response_to_tmux(
                 return Ok(false);
             }
         }
-        guard.insert(agent_id.to_string(), (live_sig, std::time::Instant::now()));
     }
 
     let pane_lower = pane.to_ascii_lowercase();
-    let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
-        && !pane_lower.contains("1. ");
-
     let in_pty = is_session_in_pty(&sess_name, exec_target).await;
     let send_literal = |txt: &str| {
         let target_owned = exact_target.clone();
@@ -5937,54 +6403,45 @@ pub async fn send_approval_response_to_tmux(
             }
         }
     };
-
-    let normalized = choice.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "allow_once" | "yes" | "approve" => {
-            let key = if is_yn_only { "y" } else { "1" };
-            send_literal(key).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
-        }
-        "allow_always" | "always" => {
-            // AGY's 6-option MCP dialog puts persistent settings.json always-allow on option 3
-            // (`3. Yes, and always allow ... (Persist to settings.json)`), while Claude uses option 2.
-            let key = if pane_lower.contains("3. yes, and always allow")
-                && pane_lower.contains("persist")
-            {
-                "3"
-            } else {
-                "2"
-            };
-            send_literal(key).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
-        }
-        "deny" | "no" | "cancel" | "reject" => {
-            if is_yn_only {
-                send_literal("n").await?;
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
-            } else if in_pty {
+    let send_special_key = |key_name: &str| {
+        let target_owned = exact_target.clone();
+        let key_owned = key_name.to_string();
+        async move {
+            if in_pty {
                 crate::pty_backend::PtyPool::global()
-                    .send_key(&exact_target, "Escape")
-                    .await?;
+                    .send_key(&target_owned, &key_owned)
+                    .await
             } else {
                 let mut cmd = tmux_command_for(exec_target, exec_distro);
-                cmd.args(["send-keys", "-t", &exact_target, "Escape"]);
-                let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
+                cmd.args(["send-keys", "-t", &target_owned, &key_owned]);
+                run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                     .await
-                    .map_err(|e| format!("tmux Escape failed: {e}"))?;
+                    .map(|_| ())
+                    .map_err(|e| format!("tmux {key_owned} failed: {e}"))
             }
         }
-        "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
-            let digit = &normalized["option_".len()..];
-            send_literal(digit).await?;
+    };
+
+    let normalized = choice.trim().to_ascii_lowercase();
+    let plan = resolve_approval_key_plan(&live_prompt, &pane_lower, choice);
+    match &plan {
+        ApprovalKeyPlan::KeyThenEnter { key, .. } => {
+            send_literal(key).await?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
-        _ => {
-            let custom = choice.trim();
+        ApprovalKeyPlan::DownThenEnter { downs, .. } => {
+            for _ in 0..*downs {
+                send_special_key("Down").await?;
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+        }
+        ApprovalKeyPlan::Escape { .. } => {
+            send_special_key("Escape").await?;
+        }
+        ApprovalKeyPlan::CustomText(custom) => {
             if !custom.is_empty() {
                 let _ = deliver_text_to_tmux_for(&exact_target, custom, exec_target, exec_distro)
                     .await?;
@@ -5992,6 +6449,80 @@ pub async fn send_approval_response_to_tmux(
                 let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
             }
         }
+    }
+
+    // Verify the interactive prompt actually dismissed. Headless Ink/Bubbletea/ratatui TUIs
+    // (before a terminal client has attached and focused) occasionally ignore numeric hotkeys
+    // or only highlight the selected row until `Down` + `Enter` is pressed. If the exact same
+    // dialog is still on screen after 260ms, perform one clean fallback key sequence.
+    let mut prompt_cleared = true;
+    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    if let Ok(after) = capture_pane_plain_for(&exact_target, exec_target, exec_distro).await {
+        let still_same_prompt = detect_interactive_prompt_in_pane(&after).is_some_and(|p| {
+            format!("{}:{}", p.kind, normalize_prompt_signature(&p.prompt_text)) == live_sig
+        });
+        if still_same_prompt {
+            match &plan {
+                ApprovalKeyPlan::KeyThenEnter {
+                    option_index: Some(idx),
+                    ..
+                } => {
+                    for _ in 0..idx.saturating_sub(1) {
+                        let _ = send_special_key("Down").await;
+                        tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+                    }
+                    let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+                }
+                ApprovalKeyPlan::DownThenEnter {
+                    fallback_digit: Some(digit),
+                    ..
+                } => {
+                    let _ = send_literal(digit).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+                }
+                ApprovalKeyPlan::Escape {
+                    fallback_digit: Some(digit),
+                } => {
+                    let _ = send_literal(digit).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+                }
+                _ => {
+                    let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+            if let Ok(after_retry) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro).await
+            {
+                let still_stuck =
+                    detect_interactive_prompt_in_pane(&after_retry).is_some_and(|p| {
+                        format!("{}:{}", p.kind, normalize_prompt_signature(&p.prompt_text))
+                            == live_sig
+                    });
+                if still_stuck {
+                    prompt_cleared = false;
+                }
+            }
+        }
+    }
+
+    if !prompt_cleared {
+        tracing::warn!(
+            agent_id = %agent_id,
+            tmux_session = %sess_name,
+            choice = %normalized,
+            "interactive permission prompt remained visible after approval delivery and fallback"
+        );
+        return Ok(false);
+    }
+
+    {
+        let mut guard = recent_answered_tui_prompts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(agent_id.to_string(), (live_sig, std::time::Instant::now()));
     }
 
     let project_id = spec.project_id.clone();
@@ -6014,6 +6545,11 @@ pub async fn send_approval_response_to_tmux(
         project_id,
         serde_json::json!({ "status": EntityStatus::Working, "approval_response": normalized }),
     );
+
+    // Re-arm the turn watcher so Chat keeps streaming output, surfaces any chained permission
+    // prompts over SSE, settles cleanly to Idle, and drains queued prompts without needing the
+    // user to open the Terminal tab.
+    crate::engine::resume_tmux_turn_watcher_after_approval(state.clone(), agent_id.to_string());
 
     Ok(true)
 }

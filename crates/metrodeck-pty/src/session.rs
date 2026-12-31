@@ -42,7 +42,7 @@ pub struct PtySession {
     bytes_out: Arc<AtomicU64>,
     attached_clients: Arc<AtomicUsize>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     state: Arc<Mutex<SessionState>>,
     tx: broadcast::Sender<BroadcastItem>,
@@ -99,10 +99,11 @@ impl PtySession {
             .master
             .try_clone_reader()
             .context("clone PTY reader failed")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("take PTY writer failed")?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .context("take PTY writer failed")?,
+        ));
 
         let started_at = Utc::now().to_rfc3339();
         let alive = Arc::new(AtomicBool::new(true));
@@ -128,9 +129,9 @@ impl PtySession {
             started_at,
             alive: Arc::clone(&alive),
             bytes_out: Arc::clone(&bytes_out),
-            attached_clients,
+            attached_clients: Arc::clone(&attached_clients),
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer: Arc::clone(&writer),
             child: Arc::clone(&child_arc),
             state: Arc::clone(&state),
             tx: tx.clone(),
@@ -138,10 +139,13 @@ impl PtySession {
 
         // Dedicated blocking PTY reader thread -> updates VT100 parser + ringbuffer + broadcasts live chunks.
         let id_clone = req.id;
+        let reader_writer = Arc::clone(&writer);
+        let reader_attached = Arc::clone(&attached_clients);
         std::thread::Builder::new()
             .name(format!("mdpty-rd-{}", &id_clone[..id_clone.len().min(20)]))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut query_scanner = HeadlessQueryScanner::default();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -149,8 +153,10 @@ impl PtySession {
                             let chunk = buf[..n].to_vec();
                             bytes_out.fetch_add(n as u64, Ordering::Relaxed);
                             let mut title_changed: Option<String> = None;
+                            let mut cursor_pos = (0u16, 0u16);
                             if let Ok(mut st) = state.lock() {
                                 st.parser.process(&chunk);
+                                cursor_pos = st.parser.screen().cursor_position();
                                 let new_title = st.parser.screen().title().to_string();
                                 if new_title != st.osc_title {
                                     st.osc_title = new_title.clone();
@@ -169,6 +175,22 @@ impl PtySession {
                                     }
                                     st.raw_ring.extend(&chunk);
                                 }
+                            }
+                            // When no interactive terminal client (xterm.js) is attached yet,
+                            // answer standard terminal capability / cursor probes (DSR, DA1, DA2,
+                            // OSC 10/11, Kitty keyboard query) so TUIs like AGY, Claude Code, and
+                            // Codex don't stall for 5-10s on startup waiting for an absent terminal.
+                            if reader_attached.load(Ordering::Relaxed) == 0 {
+                                let reply =
+                                    query_scanner.feed(&chunk, cursor_pos.0, cursor_pos.1);
+                                if !reply.is_empty() {
+                                    if let Ok(mut w) = reader_writer.lock() {
+                                        let _ = w.write_all(&reply);
+                                        let _ = w.flush();
+                                    }
+                                }
+                            } else {
+                                query_scanner.clear();
                             }
                             let _ = tx.send(BroadcastItem::Output(chunk));
                             if let Some(title) = title_changed {
@@ -434,5 +456,128 @@ pub struct AttachGuard {
 impl Drop for AttachGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Lightweight streaming escape-sequence scanner that answers standard terminal capability and
+/// cursor-position probes when a `metrodeck-pty` session has zero attached clients (`attached_clients == 0`).
+#[derive(Default)]
+struct HeadlessQueryScanner {
+    pending: Vec<u8>,
+}
+
+impl HeadlessQueryScanner {
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn feed(&mut self, chunk: &[u8], cursor_row: u16, cursor_col: u16) -> Vec<u8> {
+        let mut replies = Vec::new();
+        for &b in chunk {
+            if self.pending.is_empty() {
+                if b == 0x1b {
+                    self.pending.push(b);
+                }
+                continue;
+            }
+            self.pending.push(b);
+            if self.pending.len() == 2 {
+                // Only CSI (`ESC[`) and OSC (`ESC]`) can form supported terminal queries.
+                if b != b'[' && b != b']' {
+                    self.pending.clear();
+                    if b == 0x1b {
+                        self.pending.push(b);
+                    }
+                }
+                continue;
+            }
+            if self.pending.len() > 24 {
+                self.pending.clear();
+                if b == 0x1b {
+                    self.pending.push(b);
+                }
+                continue;
+            }
+            match self.pending[1] {
+                b'[' => {
+                    // CSI terminates at final byte 0x40..=0x7E.
+                    if (0x40..=0x7e).contains(&b) {
+                        match self.pending.as_slice() {
+                            b"\x1b[6n" => {
+                                let r = cursor_row.saturating_add(1);
+                                let c = cursor_col.saturating_add(1);
+                                replies.extend_from_slice(format!("\x1b[{r};{c}R").as_bytes());
+                            }
+                            b"\x1b[5n" => {
+                                replies.extend_from_slice(b"\x1b[0n");
+                            }
+                            b"\x1b[c" | b"\x1b[0c" => {
+                                replies.extend_from_slice(b"\x1b[?62;22c");
+                            }
+                            b"\x1b[>c" | b"\x1b[>0c" => {
+                                replies.extend_from_slice(b"\x1b[>0;276;0c");
+                            }
+                            b"\x1b[?u" => {
+                                replies.extend_from_slice(b"\x1b[?0u");
+                            }
+                            _ => {}
+                        }
+                        self.pending.clear();
+                    } else if b == 0x1b {
+                        self.pending.clear();
+                        self.pending.push(0x1b);
+                    }
+                }
+                b']' => {
+                    // OSC terminates on BEL (0x07) or ST (`ESC \`).
+                    let terminated = b == 0x07
+                        || (self.pending.len() >= 4
+                            && self.pending[self.pending.len() - 2] == 0x1b
+                            && b == b'\\');
+                    if terminated {
+                        match self.pending.as_slice() {
+                            b"\x1b]10;?\x07" | b"\x1b]10;?\x1b\\" => {
+                                replies.extend_from_slice(b"\x1b]10;rgb:e6e6/e8e8/ecec\x1b\\");
+                            }
+                            b"\x1b]11;?\x07" | b"\x1b]11;?\x1b\\" => {
+                                replies.extend_from_slice(b"\x1b]11;rgb:0d0d/1010/1717\x1b\\");
+                            }
+                            _ => {}
+                        }
+                        self.pending.clear();
+                    }
+                }
+                _ => {
+                    self.pending.clear();
+                }
+            }
+        }
+        replies
+    }
+}
+
+#[cfg(test)]
+mod headless_query_tests {
+    use super::HeadlessQueryScanner;
+
+    #[test]
+    fn answers_standard_terminal_queries_including_split_chunks() {
+        let mut sc = HeadlessQueryScanner::default();
+        assert_eq!(sc.feed(b"hello world", 0, 0), b"");
+        // Split ESC[6n across two reads
+        assert_eq!(sc.feed(b"prompt \x1b[", 4, 9), b"");
+        assert_eq!(sc.feed(b"6n", 4, 9), b"\x1b[5;10R");
+        // DA1, DA2, DSR5, Kitty keyboard
+        assert_eq!(
+            sc.feed(b"\x1b[c\x1b[>0c\x1b[5n\x1b[?u", 0, 0),
+            b"\x1b[?62;22c\x1b[>0;276;0c\x1b[0n\x1b[?0u"
+        );
+        // OSC 10 & OSC 11 (both BEL and ST terminators)
+        assert_eq!(
+            sc.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\", 0, 0),
+            b"\x1b]10;rgb:e6e6/e8e8/ecec\x1b\\\x1b]11;rgb:0d0d/1010/1717\x1b\\"
+        );
+        // Non-query CSI sequences produce no reply
+        assert_eq!(sc.feed(b"\x1b[32mgreen\x1b[0m\x1b[2J", 0, 0), b"");
     }
 }
