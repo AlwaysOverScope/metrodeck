@@ -3183,6 +3183,17 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
         expect(composer_b).to_have_value("Half-typed prompt from PC in real time", timeout=8_000)
         expect(page_b.locator(".t3-collab-strip").first).to_contain_text("Live draft from", timeout=5_000)
         expect(page_b.locator(".ae-collab-overlay__caret").first).to_be_visible(timeout=5_000)
+        # Remote text appears at once, so the caret and its name tag must move without animation
+        for moving in (".ae-collab-overlay__caret", ".ae-collab-overlay__label-anchor"):
+            animated = page_b.locator(moving).first.evaluate(
+                """(el) => {
+                    const cs = getComputedStyle(el);
+                    const props = cs.transitionProperty.split(', ');
+                    const times = cs.transitionDuration.split(', ').map(parseFloat);
+                    return props.some((p, i) => (p === 'transform' || p === 'all') && times[i % times.length] > 0);
+                }"""
+            )
+            assert not animated, f"{moving} slides into place and trails behind remote typing"
 
         # 3. MBP -> PC: Client B continues editing -> mirrors live back into Client A's composer
         composer_b.click()
