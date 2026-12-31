@@ -3192,58 +3192,156 @@ pub(crate) async fn restart_when_compute_jobs_finish(state: AppState) {
     }
 }
 
-/// Spawn a detached replacement `metrodeck-daemon` with the same CLI args and exit cleanly so the new
-/// binary binds the same port immediately.
+use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
+
+/// Process-wide shutdown trigger used by `schedule_self_restart()` so self-restarts go through
+/// `main.rs`'s clean graceful shutdown path (draining HTTP, freeing the bound port, marking
+/// regular terminals shutting down, and terminating live ACP child processes) instead of
+/// abruptly calling `std::process::exit(0)`.
+fn self_restart_shutdown_channel() -> &'static tokio::sync::watch::Sender<bool> {
+    static TX: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        tx
+    })
+}
+
+fn self_restart_exit_code_atomic() -> &'static AtomicI32 {
+    static CODE: OnceLock<AtomicI32> = OnceLock::new();
+    CODE.get_or_init(|| AtomicI32::new(0))
+}
+
+/// Resolves when an in-process self-restart requests the daemon to shut down cleanly.
+pub async fn wait_for_self_restart_shutdown() {
+    let mut rx = self_restart_shutdown_channel().subscribe();
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+/// Exit code requested by an in-process self-restart (`0` for normal shutdown, `75` under systemd
+/// so both `Restart=always` and `Restart=on-failure` units cleanly restart the daemon under
+/// systemd's tracked `MainPID`).
+pub fn requested_shutdown_exit_code() -> i32 {
+    self_restart_exit_code_atomic().load(AtomicOrdering::SeqCst)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfRestartStrategy {
+    /// Exit cleanly with `exit_code` and let the external service supervisor (`systemd`) launch
+    /// the replacement binary as its tracked `MainPID` — never spawning a competing `nohup` copy
+    /// outside the supervisor's control.
+    ExitForSupervisor { exit_code: i32 },
+    /// Spawn a detached replacement binary and exit cleanly (standalone CLI, macOS, Windows).
+    SpawnDetachedAndExit,
+}
+
+pub(crate) fn is_supervised_by_systemd_env(invocation_id: Option<&str>) -> bool {
+    invocation_id.is_some_and(|v| !v.trim().is_empty())
+}
+
+pub(crate) fn decide_self_restart_strategy(
+    is_linux: bool,
+    supervised_by_systemd: bool,
+) -> SelfRestartStrategy {
+    if is_linux && supervised_by_systemd {
+        // Exit code 75 (`EX_TEMPFAIL`) triggers automatic restart on both `Restart=always`
+        // (standalone/homelab units) and `Restart=on-failure` (desktop supervisor units).
+        SelfRestartStrategy::ExitForSupervisor { exit_code: 75 }
+    } else {
+        SelfRestartStrategy::SpawnDetachedAndExit
+    }
+}
+
+/// Normalize the executable path reported by `std::env::current_exe()` after an in-place binary
+/// swap: on Linux `/proc/self/exe` appends `" (deleted)"` once the old inode is unlinked; on
+/// Windows `replace_executable` renames the running binary aside to `.old`.
+pub(crate) fn sanitize_restart_executable_path(exe: &Path) -> PathBuf {
+    let raw = exe.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        let cand = PathBuf::from(stripped);
+        if !stripped.is_empty() {
+            return cand;
+        }
+    }
+    if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+        if let Some(orig) = name.strip_suffix(".old") {
+            let cand = exe.with_file_name(orig);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// Restart `metrodeck-daemon` cleanly into the newly installed binary.
+///
+/// Under Linux `systemd` (`INVOCATION_ID` set), triggers an in-process graceful shutdown and exits
+/// with code `75` so `systemd` restarts the unit cleanly as its tracked `MainPID` (preventing a
+/// detached `nohup` copy from stealing `:8420` and trapping systemd in an `AddrInUse` restart
+/// loop). Outside `systemd` (manual CLI, macOS, Windows), spawns the sanitized replacement binary
+/// detached and triggers graceful shutdown.
 pub fn schedule_self_restart() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate current executable for restart: {e}"))?;
+    let launch_exe = sanitize_restart_executable_path(&exe);
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (args, secret_envs) = strip_sensitive_restart_args(&raw_args);
 
-    #[cfg(unix)]
-    {
-        // Pass executable and arguments strictly as positional argv (`"$@"`) without shell string
-        // interpolation, and pass sensitive tokens exclusively via environment variables.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args([
-            "-c",
-            "nohup sh -c 'sleep 0.6; exec \"$@\"' _ \"$@\" >/dev/null 2>&1 &",
-            "_",
-        ])
-        .arg(&exe)
-        .args(&args);
-        for (k, v) in &secret_envs {
-            cmd.env(k, v);
-        }
-        cmd.spawn()
-            .map_err(|e| format!("failed spawning restart helper: {e}"))?;
-    }
+    let supervised_by_systemd =
+        is_supervised_by_systemd_env(std::env::var("INVOCATION_ID").ok().as_deref());
+    let strategy = decide_self_restart_strategy(cfg!(target_os = "linux"), supervised_by_systemd);
 
-    #[cfg(not(unix))]
-    {
-        // On Windows, `replace_executable` moves the running binary aside to `.old` before placing
-        // the new binary at the original path; resolve the live path (stripping `.old` if needed)
-        // and launch it detached. Paired with `main.rs`'s bounded `AddrInUse` retry, the new
-        // process cleanly takes over the port as soon as this process exits 250ms later.
-        let launch_exe = exe
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|name| name.strip_suffix(".old"))
-            .map(|orig| exe.with_file_name(orig))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| exe.clone());
-        let mut cmd = std::process::Command::new(&launch_exe);
-        cmd.args(&args);
-        for (k, v) in &secret_envs {
-            cmd.env(k, v);
+    let exit_code = match strategy {
+        SelfRestartStrategy::ExitForSupervisor { exit_code } => {
+            tracing::info!(
+                exit_code,
+                executable = %launch_exe.display(),
+                "systemd supervision detected (INVOCATION_ID); exiting cleanly so systemd restarts into the new binary"
+            );
+            exit_code
         }
-        cmd.spawn()
-            .map_err(|e| format!("failed spawning replacement daemon: {e}"))?;
-    }
+        SelfRestartStrategy::SpawnDetachedAndExit => {
+            #[cfg(unix)]
+            {
+                // Pass executable and arguments strictly as positional argv (`"$@"`) without shell
+                // string interpolation, and pass sensitive tokens exclusively via env vars.
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args([
+                    "-c",
+                    "nohup sh -c 'sleep 0.8; exec \"$@\"' _ \"$@\" >/dev/null 2>&1 &",
+                    "_",
+                ])
+                .arg(&launch_exe)
+                .args(&args);
+                for (k, v) in &secret_envs {
+                    cmd.env(k, v);
+                }
+                cmd.spawn()
+                    .map_err(|e| format!("failed spawning restart helper: {e}"))?;
+            }
 
-    tokio::spawn(async {
+            #[cfg(not(unix))]
+            {
+                let mut cmd = std::process::Command::new(&launch_exe);
+                cmd.args(&args);
+                for (k, v) in &secret_envs {
+                    cmd.env(k, v);
+                }
+                cmd.spawn()
+                    .map_err(|e| format!("failed spawning replacement daemon: {e}"))?;
+            }
+            0
+        }
+    };
+
+    self_restart_exit_code_atomic().store(exit_code, AtomicOrdering::SeqCst);
+    tokio::spawn(async move {
+        // Brief pause so the HTTP response acknowledging the update/restart flushes cleanly.
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        std::process::exit(0);
+        let _ = self_restart_shutdown_channel().send(true);
+        // Hard safety net in case `schedule_self_restart` is invoked outside `main.rs`'s serve loop.
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        std::process::exit(exit_code);
     });
 
     Ok(())
@@ -4850,5 +4948,36 @@ mod tests {
 
         *highest_client_version_lock().lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn self_restart_uses_supervisor_exit_under_systemd_and_strips_deleted_exe_suffix() {
+        assert!(is_supervised_by_systemd_env(Some(
+            "c6e36d2ce5684d5f9b91b2ad12dd227c"
+        )));
+        assert!(!is_supervised_by_systemd_env(None));
+        assert!(!is_supervised_by_systemd_env(Some("   ")));
+
+        assert_eq!(
+            decide_self_restart_strategy(true, true),
+            SelfRestartStrategy::ExitForSupervisor { exit_code: 75 }
+        );
+        assert_eq!(
+            decide_self_restart_strategy(true, false),
+            SelfRestartStrategy::SpawnDetachedAndExit
+        );
+        assert_eq!(
+            decide_self_restart_strategy(false, true),
+            SelfRestartStrategy::SpawnDetachedAndExit
+        );
+
+        assert_eq!(
+            sanitize_restart_executable_path(Path::new("/srv/alice/bin/ae-daemon (deleted)")),
+            PathBuf::from("/srv/alice/bin/ae-daemon")
+        );
+        assert_eq!(
+            sanitize_restart_executable_path(Path::new("/srv/alice/bin/ae-daemon")),
+            PathBuf::from("/srv/alice/bin/ae-daemon")
+        );
     }
 }

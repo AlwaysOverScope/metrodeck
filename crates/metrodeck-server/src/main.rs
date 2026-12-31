@@ -328,6 +328,25 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // Bind the primary TCP listener FIRST — strictly BEFORE opening SQLite, resetting session
+    // statuses, reaping ACP children, resuming interrupted ACP turns, or cleaning up compute jobs!
+    // If another daemon instance already owns `bind_addr`, exiting on `AddrInUse` here guarantees
+    // zero side effects on live sessions and prevents duplicate-daemon restart loops from tripping
+    // ACP crash-recovery circuit breakers. Retry briefly on `AddrInUse` so an overlapping clean
+    // restart hands off the port smoothly.
+    let bind_addr = config.bind_addr.clone();
+    let mut bind_attempt = 0u32;
+    let listener = loop {
+        match tokio::net::TcpListener::bind(&bind_addr).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && bind_attempt < 25 => {
+                bind_attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+
     let store = Store::open(&config.db_path)?;
     metrodeck_server::updater::mark_process_started();
     // Reset any stale 'working' / 'waiting_on_subagents' agent sessions from a prior daemon exit back to 'idle'.
@@ -341,7 +360,6 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let bind_addr = config.bind_addr.clone();
     let auth_mode = config.auth_mode;
     let tls_pair = match (&config.tls_cert_path, &config.tls_key_path) {
         (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
@@ -472,21 +490,6 @@ async fn main() -> anyhow::Result<()> {
         .peer_listener
         .attach_router(app.clone(), tls_pair.is_some());
 
-    // Bind the primary TCP listener BEFORE running host/mesh discovery (`tailscale`/`netbird`/`ipconfig`)
-    // so daemon startup accepts local requests in <50ms. Retry briefly on `AddrInUse` so an
-    // overlapping self-update restart (especially on Windows) hands off the port cleanly without
-    // crashing the incoming daemon.
-    let mut bind_attempt = 0u32;
-    let listener = loop {
-        match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(l) => break l,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && bind_attempt < 25 => {
-                bind_attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
     metrodeck_server::resource_guard::spawn_daemon_headroom_setup(state.clone());
     {
         let boot_state = state.clone();
@@ -502,6 +505,26 @@ async fn main() -> anyhow::Result<()> {
             boot_state.peer_listener.reconcile(&boot_state);
         });
     }
+
+    // Bounded graceful shutdown: when SIGTERM, Ctrl-C, or an in-process self-restart fires, give
+    // active HTTP requests up to 3s to drain cleanly, then forcibly drop the server future so
+    // long-lived SSE (`/api/v1/events/stream`) or WebSocket (`/tmux/ws`) streams can NEVER hang
+    // `ae-daemon` past systemd's `TimeoutStopSec` and leave a zombie holding `:8420`.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        daemon_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let mut drain_rx = shutdown_rx.clone();
+    let graceful_signal = async move {
+        let _ = drain_rx.wait_for(|&v| v).await;
+    };
+    let mut deadline_rx = shutdown_rx.clone();
+    let hard_drain_deadline = async move {
+        let _ = deadline_rx.wait_for(|&v| v).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    };
+
     if let Some((cert_path, key_path)) = tls_pair {
         let tls_cfg = metrodeck_vault::load_pqc_tls_server_config(&cert_path, &key_path)?;
         let tls_listener =
@@ -522,9 +545,18 @@ async fn main() -> anyhow::Result<()> {
                 async move { Ok::<_, std::convert::Infallible>(svc) }
             },
         );
-        axum::serve(tls_listener, make_svc)
-            .with_graceful_shutdown(daemon_shutdown_signal())
-            .await?;
+        let server_fut = std::future::IntoFuture::into_future(
+            axum::serve(tls_listener, make_svc).with_graceful_shutdown(graceful_signal),
+        );
+        tokio::pin!(server_fut);
+        tokio::select! {
+            res = &mut server_fut => { res?; }
+            _ = hard_drain_deadline => {
+                tracing::warn!(
+                    "graceful TLS HTTP drain timed out after 3s with active streaming connections; forcing server shutdown"
+                );
+            }
+        }
     } else {
         tracing::info!(
             addr = %bind_addr,
@@ -532,13 +564,24 @@ async fn main() -> anyhow::Result<()> {
             pqc_tls_active,
             "metrodeck daemon listening (least-permissible mode)"
         );
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(daemon_shutdown_signal())
-        .await?;
+        let server_fut = std::future::IntoFuture::into_future(
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(graceful_signal),
+        );
+        tokio::pin!(server_fut);
+        tokio::select! {
+            res = &mut server_fut => { res?; }
+            _ = hard_drain_deadline => {
+                tracing::warn!(
+                    "graceful HTTP drain timed out after 3s with active streaming connections; forcing server shutdown"
+                );
+            }
+        }
     }
+    signal_task.abort();
 
     // Signal graceful shutdown to regular terminals BEFORE exit so detaching tmux clients never
     // wipe persisted terminals from SQLite; detached `ae-term-*` tmux sessions stay alive.
@@ -559,10 +602,16 @@ async fn main() -> anyhow::Result<()> {
             "terminated live ACP session child processes during graceful daemon shutdown"
         );
     }
+
+    let exit_code = metrodeck_server::updater::requested_shutdown_exit_code();
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
     Ok(())
 }
 
 async fn daemon_shutdown_signal() {
+    let self_restart = metrodeck_server::updater::wait_for_self_restart_shutdown();
     #[cfg(unix)]
     {
         let ctrl_c = async {
@@ -580,10 +629,17 @@ async fn daemon_shutdown_signal() {
         tokio::select! {
             _ = ctrl_c => {}
             _ = sigterm => {}
+            _ = self_restart => {}
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = self_restart => {}
+        }
     }
 }
