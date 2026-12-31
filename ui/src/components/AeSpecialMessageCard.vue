@@ -68,6 +68,12 @@ const expanded = ref(!props.message.collapsible);
             <circle cx="8" cy="8" r="2.5" stroke="currentColor" stroke-width="1.3" />
             <circle cx="8" cy="8" r="0.8" fill="currentColor" />
           </svg>
+          <!-- Context Compacted / Continuation Summary -->
+          <svg v-else-if="message.kind === 'context_compaction'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+            <path d="M2.5 8h11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            <path d="M8 2.2v3.6m0 0-2-1.8m2 1.8 2-1.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M8 13.8v-3.6m0 0-2 1.8m2-1.8 2 1.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
           <!-- System Notice -->
           <svg v-else viewBox="0 0 16 16" width="13" height="13" fill="none">
             <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
