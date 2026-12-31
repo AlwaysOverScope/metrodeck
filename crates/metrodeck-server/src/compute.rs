@@ -2206,6 +2206,158 @@ pub fn check_compute_authorization(
     decision
 }
 
+    /// Returns true when the requester is an agent session running in Spicy (YOLO /
+    /// bypassPermissions) security profile.
+    pub fn is_spicy_requester(state: &AppState, requester_entity_id: Option<&str>) -> bool {
+        let Some(entity_id) = requester_entity_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Ok(spec) = state.store.get_agent_session(entity_id) else {
+            return false;
+        };
+        metrodeck_protocol::AgentSecurityProfile::from_agent_flags(
+            spec.yolo,
+            spec.permission_mode.as_deref(),
+        ) == metrodeck_protocol::AgentSecurityProfile::Spicy
+    }
+
+    /// Returns true when a Spicy (YOLO) session is automatically permitted to view a host in the
+    /// compute catalog (plus read-only container engine status/images and stack topology) without
+    /// needing a separate `compute.catalog` approval.
+    ///
+    /// Preserves all safety boundaries:
+    /// - Hidden hosts (`catalog_visible == false`) remain hidden.
+    /// - `strict_mode` hosts still require explicit catalog approval.
+    /// - Any explicit `Deny` rule on `compute.catalog` or `compute.catalog.<infra_id>` still wins.
+    /// - Only grants read-only catalog visibility — never execution or container-engine mutations.
+    pub fn spicy_auto_allows_catalog(
+        state: &AppState,
+        policy: &ComputeHostPolicy,
+        strict_mode: bool,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: &str,
+    ) -> bool {
+        if !policy.catalog_visible || strict_mode || !is_spicy_requester(state, requester_entity_id)
+        {
+            return false;
+        }
+        let host_dec = check_compute_authorization(
+            state,
+            requester_entity_id,
+            project_id,
+            ComputeAccessTier::Catalog,
+            Some(infra_id),
+        );
+        if host_dec.effect == PolicyEffect::Deny && host_dec.matched_rule_id.is_some() {
+            return false;
+        }
+        let global_dec = check_compute_authorization(
+            state,
+            requester_entity_id,
+            project_id,
+            ComputeAccessTier::Catalog,
+            None,
+        );
+        !(global_dec.effect == PolicyEffect::Deny && global_dec.matched_rule_id.is_some())
+    }
+
+    /// Convenience lookup wrapper around `spicy_auto_allows_catalog` for `operator_fleet_request_access`.
+    /// When `infra_id` is `None`, returns true iff the requester is Spicy, has no explicit global
+    /// `compute.catalog` Deny rule, and every `catalog_visible` host is already accessible without
+    /// requiring a separate approval (i.e. no `strict_mode` host still needs catalog approval).
+    pub fn infra_spicy_auto_allows_catalog(
+        state: &AppState,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+        infra_id: Option<&str>,
+    ) -> bool {
+        if !is_spicy_requester(state, requester_entity_id) {
+            return false;
+        }
+        if let Some(iid) = infra_id {
+            if iid == "local-pc" {
+                let cfg = get_local_infra_config(state);
+                return spicy_auto_allows_catalog(
+                    state,
+                    &cfg.compute_policy,
+                    false,
+                    requester_entity_id,
+                    project_id,
+                    "local-pc",
+                );
+            }
+            let Ok(spec) = state.store.get_managed_infra(iid) else {
+                return false;
+            };
+            return spicy_auto_allows_catalog(
+                state,
+                &spec.compute_policy,
+                spec.strict_mode,
+                requester_entity_id,
+                project_id,
+                &spec.id,
+            );
+        }
+        let global_dec = check_compute_authorization(
+            state,
+            requester_entity_id,
+            project_id,
+            ComputeAccessTier::Catalog,
+            None,
+        );
+        if global_dec.effect == PolicyEffect::Deny && global_dec.matched_rule_id.is_some() {
+            return false;
+        }
+        let local_cfg = get_local_infra_config(state);
+        if local_cfg.compute_policy.catalog_visible
+            && !spicy_auto_allows_catalog(
+                state,
+                &local_cfg.compute_policy,
+                false,
+                requester_entity_id,
+                project_id,
+                "local-pc",
+            )
+        {
+            return false;
+        }
+        let managed = state.store.list_managed_infras().unwrap_or_default();
+        for spec in managed {
+            if crate::infra_registry::is_self_machine_infra(state, &spec) {
+                continue;
+            }
+            if !spec.compute_policy.catalog_visible {
+                continue;
+            }
+            if spec.strict_mode {
+                let dec = check_compute_authorization(
+                    state,
+                    requester_entity_id,
+                    project_id,
+                    ComputeAccessTier::Catalog,
+                    Some(&spec.id),
+                );
+                if dec.effect != PolicyEffect::Allow {
+                    return false;
+                }
+            } else if !spicy_auto_allows_catalog(
+                state,
+                &spec.compute_policy,
+                false,
+                requester_entity_id,
+                project_id,
+                &spec.id,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Returns true when the host owner explicitly turned OFF `isolated_builds_require_approval`
     /// on a host that allows isolated builds, is NOT in Strict Mode, and has no explicit Deny
     /// rule matching the caller. Direct SSH, Container Engine setup, explicit `sandbox_dir`
@@ -3940,6 +4092,16 @@ pub async fn build_compute_catalog(
             return false;
         }
         if !policy.catalog_requires_approval && !strict_mode {
+            return true;
+        }
+        if spicy_auto_allows_catalog(
+            state,
+            policy,
+            strict_mode,
+            opts.requester_entity_id.as_deref(),
+            opts.project_id.as_deref(),
+            infra_id,
+        ) {
             return true;
         }
         if global_catalog_decision.effect == PolicyEffect::Allow {
@@ -11133,11 +11295,20 @@ async fn manage_container_engine_inner(
                 req.project_id.as_deref(),
                 &infra_id,
             );
+            let spicy_cat = spicy_auto_allows_catalog(
+                state,
+                &policy,
+                strict_mode,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+                &infra_id,
+            );
             let allowed = !explicit_deny
                 && (cat_dec.effect == PolicyEffect::Allow
                     || iso_dec.effect == PolicyEffect::Allow
                     || ce_dec.effect == PolicyEffect::Allow
-                    || auto_iso);
+                    || auto_iso
+                    || spicy_cat);
             if !allowed {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -11892,7 +12063,7 @@ mod tests {
                 connectivity: InfraConnectivityMode::Tailscale,
                 auth_mode: InfraAuthMode::Disabled,
                 oidc: None,
-                allocation_mode: SessionAllocationMode::SharedHost,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
                 drivers: vec!["docker".into()],
                 has_credentials: false,
                 health: HealthState::Healthy,
@@ -11987,7 +12158,7 @@ mod tests {
             connectivity: InfraConnectivityMode::Tailscale,
             auth_mode: InfraAuthMode::Disabled,
             oidc: None,
-            allocation_mode: SessionAllocationMode::SharedHost,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
             drivers: vec!["docker".into()],
             has_credentials: false,
             health: HealthState::Healthy,
@@ -15006,6 +15177,242 @@ mod tests {
             state.compute.active_count_for_infra("local-pc"),
             0,
             "timed out job must release its machine slot immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn spicy_sessions_can_always_view_visible_compute_catalog_while_preserving_boundaries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-spicy-cat-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        // Keep default `catalog_requires_approval: true` on local-pc and add three remote stations:
+        // 1) Normal visible station (`catalog_requires_approval: true`, `strict_mode: false`)
+        // 2) Hidden station (`catalog_visible: false`)
+        // 3) Strict-mode station (`strict_mode: true`)
+        let mk_infra = |id: &str, name: &str, visible: bool, strict: bool| ManagedInfraSpec {
+            id: id.into(),
+            name: name.into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://127.0.0.1:9".into(),
+            endpoints: vec![],
+            connectivity: Default::default(),
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["docker".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.4.4".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: strict,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy {
+                catalog_visible: visible,
+                catalog_requires_approval: true,
+                isolated_builds_require_approval: true,
+                ..Default::default()
+            },
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_managed_infra(mk_infra("host-build-pc", "BuildPC", true, false))
+            .unwrap();
+        state
+            .store
+            .upsert_managed_infra(mk_infra("host-hidden-box", "HiddenBox", false, false))
+            .unwrap();
+        state
+            .store
+            .upsert_managed_infra(mk_infra("host-strict-box", "StrictBox", true, true))
+            .unwrap();
+
+        let mk_agent = |id: &str, yolo: bool, perm: Option<&str>| metrodeck_protocol::AgentSessionSpec {
+            entity_id: id.into(),
+            name: id.into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-spicy".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo,
+            permission_mode: perm.map(String::from),
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_agent_session(mk_agent("agt-spicy-yolo", true, None))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(mk_agent("agt-spicy-perm", false, Some("bypassPermissions")))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(mk_agent("agt-guarded", false, Some("default")))
+            .unwrap();
+
+        // 1. Guarded (non-Spicy) session is STILL gated when catalog_requires_approval=true
+        let guarded_cat = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: Some("agt-guarded".into()),
+                project_id: Some("proj-spicy".into()),
+                operator_mode: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!guarded_cat.catalog_authorized);
+        assert!(guarded_cat.entries.is_empty());
+        assert_eq!(guarded_cat.gated_station_count, 3); // local-pc + host-build-pc + host-strict-box
+
+        // 2. Spicy sessions (both `yolo: true` and `permission_mode: "bypassPermissions"`)
+        //    automatically see local-pc and host-build-pc, while HiddenBox stays hidden and
+        //    StrictBox stays gated.
+        for spicy_id in ["agt-spicy-yolo", "agt-spicy-perm"] {
+            let spicy_cat = build_compute_catalog(
+                &state,
+                &CatalogQueryOptions {
+                    requester_entity_id: Some(spicy_id.into()),
+                    project_id: Some("proj-spicy".into()),
+                    operator_mode: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(spicy_cat.catalog_authorized, "{spicy_id} should be catalog_authorized");
+            let ids: Vec<&str> = spicy_cat.entries.iter().map(|e| e.infra_id.as_str()).collect();
+            assert!(ids.contains(&"local-pc"), "{spicy_id} should see local-pc: {ids:?}");
+            assert!(ids.contains(&"host-build-pc"), "{spicy_id} should see host-build-pc: {ids:?}");
+            assert!(!ids.contains(&"host-hidden-box"), "{spicy_id} must NOT see hidden host");
+            assert!(!ids.contains(&"host-strict-box"), "{spicy_id} must NOT bypass strict_mode");
+            assert_eq!(spicy_cat.gated_station_count, 1, "only strict-mode host should stay gated");
+
+            // Spicy catalog visibility MUST NOT grant isolated_build execution!
+            let build_entry = spicy_cat
+                .entries
+                .iter()
+                .find(|e| e.infra_id == "host-build-pc")
+                .unwrap();
+            assert!(
+                !build_entry
+                    .authorized_tiers
+                    .contains(&ComputeAccessTier::IsolatedBuild),
+                "Spicy catalog access must NOT auto-authorize isolated_build"
+            );
+        }
+
+        // 3. Spicy session can inspect read-only container_engine status on local-pc without
+        //    a separate catalog grant, while mutating `setup` remains 403.
+        let status_ok = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Status,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                project_id: Some("proj-spicy".into()),
+                requester_entity_id: Some("agt-spicy-yolo".into()),
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await;
+        assert!(
+            status_ok.is_ok(),
+            "Spicy session should be allowed read-only container_engine status: {status_ok:?}"
+        );
+        let setup_err = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Setup,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                image: None,
+                project_id: Some("proj-spicy".into()),
+                requester_entity_id: Some("agt-spicy-yolo".into()),
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("Spicy session must NOT bypass container_engine_setup authorization");
+        assert_eq!(setup_err.0, StatusCode::FORBIDDEN);
+
+        // 4. Explicit Deny rule on `compute.catalog.host-build-pc` overrides Spicy visibility
+        state
+            .store
+            .upsert_permission_rule(PermissionRule {
+                id: "rule_deny_spicy_cat".into(),
+                subject: "entity:agt-spicy-yolo".into(),
+                capability: "compute.catalog.host-build-pc".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "explicit deny test".into(),
+            })
+            .unwrap();
+        let after_deny = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: Some("agt-spicy-yolo".into()),
+                project_id: Some("proj-spicy".into()),
+                operator_mode: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let ids_after: Vec<&str> = after_deny.entries.iter().map(|e| e.infra_id.as_str()).collect();
+        assert!(ids_after.contains(&"local-pc"));
+        assert!(
+            !ids_after.contains(&"host-build-pc"),
+            "explicit Deny rule must still block Spicy session from viewing host-build-pc"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -780,7 +780,7 @@ onMounted(() => {
         </label>
         <label class="compute-check">
           <input v-model="policy.catalog_requires_approval" type="checkbox" @change="scheduleLiveSave(true)" />
-          <span>Ask my permission before agents browse my machines</span>
+          <span>Ask my permission before agents browse my machines (Spicy sessions can always view visible machines)</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.allow_isolated_builds" type="checkbox" @change="scheduleLiveSave(true)" />
