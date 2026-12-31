@@ -1548,9 +1548,18 @@ pub async fn update_agent(
         state.acp.close_session(&id).await;
     }
 
-    let tmux_restarted = if !is_acp && model_or_effort_changed && body.restart_tmux.unwrap_or(false)
+    let tmux_restarted = if !is_acp
+        && (model_or_effort_changed || permission_mode_changed)
+        && body.restart_tmux.unwrap_or(false)
     {
         crate::tmux::relaunch_tmux_session_for_updated_spec(&state, &id).await
+    } else {
+        false
+    };
+
+    let has_live_terminal_session = if !is_acp && (permission_mode_changed || model_or_effort_changed) && !tmux_restarted {
+        let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+        crate::tmux::has_session_for(&sess_name, spec.execution_target, spec.execution_distro.as_deref()).await
     } else {
         false
     };
@@ -1558,9 +1567,9 @@ pub async fn update_agent(
     Ok(Json(json!({
         "ok": true,
         "agent": spec,
-        // `false` means the session keeps its launch-time flags until it is restarted.
-        "permission_mode_applies_now": !permission_mode_changed || is_acp,
-        "model_applies_now": !model_or_effort_changed || is_acp || tmux_restarted,
+        // `false` only when a live terminal session is already running with its launch-time flags.
+        "permission_mode_applies_now": !permission_mode_changed || is_acp || tmux_restarted || !has_live_terminal_session,
+        "model_applies_now": !model_or_effort_changed || is_acp || tmux_restarted || !has_live_terminal_session,
         "model_applied_live": model_applied_live_acp,
         "tmux_restarted": tmux_restarted,
         "seq": seq,

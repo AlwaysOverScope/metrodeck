@@ -5941,6 +5941,109 @@ async fn wait_for_executor_ready_for_retry(
     ExecutorRetryWaitOutcome::TimedOut
 }
 
+enum CliStartupWaitOutcome {
+    Ready,
+    Superseded,
+    InteractivePrompt(metrodeck_protocol::InteractivePromptInfo),
+    CliExited,
+    TimedOut,
+}
+
+/// Wait for a freshly spawned or cold-resumed agent CLI (e.g. AGY hydrating a large conversation
+/// under disk contention) to finish mounting its interactive TUI prompt before pasting any
+/// keystrokes. Checks process liveness periodically so an actual crash fails fast, auto-accepts
+/// Claude's YOLO bypass dialog when `yolo_enabled`, and emits lightweight startup activity pulses
+/// so the UI reflects progress rather than looking frozen.
+async fn wait_for_cli_startup_ready(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    session_name: &str,
+    gen_id: u64,
+    yolo_enabled: bool,
+) -> CliStartupWaitOutcome {
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_secs(360);
+    let exact_target = format!("={session_name}:");
+    let mut last_pulse = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(5))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_alive_check = std::time::Instant::now();
+
+    while start.elapsed() < max_wait {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if current_watcher_gen(&spec.entity_id) != gen_id {
+            return CliStartupWaitOutcome::Superseded;
+        }
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            session_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            return CliStartupWaitOutcome::CliExited;
+        };
+
+        if yolo_enabled
+            && matches!(spec.runtime, AgentRuntime::Claude)
+            && crate::tmux::maybe_accept_claude_yolo_dialog(
+                session_name,
+                &exact_target,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+                &pane,
+            )
+            .await
+        {
+            continue;
+        }
+
+        if crate::tmux::pane_looks_ready_for_input_for_runtime(&pane, &spec.runtime) {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            return CliStartupWaitOutcome::Ready;
+        }
+
+        if let Some(info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+            return CliStartupWaitOutcome::InteractivePrompt(info);
+        }
+
+        if last_alive_check.elapsed() >= std::time::Duration::from_secs(4) {
+            last_alive_check = std::time::Instant::now();
+            if !crate::tmux::is_session_cli_still_alive(
+                session_name,
+                &spec.runtime,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            {
+                return CliStartupWaitOutcome::CliExited;
+            }
+        }
+
+        if last_pulse.elapsed() >= std::time::Duration::from_secs(2) {
+            last_pulse = std::time::Instant::now();
+            let elapsed_s = start.elapsed().as_secs();
+            let label = format!("Starting {} ({elapsed_s}s)…", spec.runtime.default_command());
+            let _ = state.store.broadcast_ephemeral_event(
+                "agent.transcript_updated",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": spec.entity_id,
+                    "streaming": true,
+                    "activity": {
+                        "kind": "starting",
+                        "label": label,
+                    },
+                }),
+            );
+        }
+    }
+
+    CliStartupWaitOutcome::TimedOut
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
@@ -6009,6 +6112,7 @@ async fn run_unified_agent_turn_with_checkpoint(
     let mut prompted_seq = initial_prompted_seq;
     let mut pending_effective_prompt: Option<String> = None;
     let mut executor_busy_retries: u32 = 0;
+    let mut cli_startup_waits: u32 = 0;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
@@ -6040,7 +6144,12 @@ async fn run_unified_agent_turn_with_checkpoint(
 
         let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
-            Err(first_err) if crate::tmux::is_tmux_executor_busy_error(&first_err) => Err(first_err),
+            Err(first_err)
+                if crate::tmux::is_tmux_executor_busy_error(&first_err)
+                    || crate::tmux::is_tmux_cli_starting_error(&first_err) =>
+            {
+                Err(first_err)
+            }
             Err(first_err) => {
                 // Retry once after a brief beat in case tmux was mid-recreation.
                 // NEVER silently fall back to headless `run_local_agent_turn` when tmux is active,
@@ -6060,6 +6169,176 @@ async fn run_unified_agent_turn_with_checkpoint(
                 // Delivery into live tmux succeeded — now safe to delete the durable in-flight checkpoint.
                 ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 res
+            }
+            Err(err_msg) if crate::tmux::is_tmux_cli_starting_error(&err_msg) => {
+                let sess_name = crate::tmux::tmux_session_name(
+                    &agent_id,
+                    spec.clawtree_session.as_deref(),
+                );
+                let yolo_enabled = spec.yolo
+                    || spec.permission_mode.as_deref() == Some("yolo")
+                    || state
+                        .store
+                        .get_entity(&agent_id)
+                        .ok()
+                        .and_then(|e| e.attributes.get("yolo").and_then(|v| v.as_bool()))
+                        .unwrap_or(false);
+                if cli_startup_waits < 2 {
+                    cli_startup_waits += 1;
+                    tracing::info!(
+                        agent_id = %agent_id,
+                        attempt = cli_startup_waits,
+                        error = %err_msg,
+                        "agent CLI still starting up during prompt delivery; waiting for TUI prompt to mount"
+                    );
+                    match wait_for_cli_startup_ready(
+                        &state,
+                        &spec,
+                        &sess_name,
+                        gen_id,
+                        yolo_enabled,
+                    )
+                    .await
+                    {
+                        CliStartupWaitOutcome::Ready => {
+                            pending_effective_prompt = Some(effective_prompt);
+                            continue;
+                        }
+                        CliStartupWaitOutcome::Superseded => {
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            ack_inflight_delivery_checkpoint(
+                                &state,
+                                inflight_checkpoint_id.take().as_deref(),
+                            );
+                            let is_stopped = state
+                                .store
+                                .get_agent_session(&agent_id)
+                                .map(|s| s.status == EntityStatus::Stopped)
+                                .unwrap_or(true);
+                            if !is_stopped {
+                                let (_, items) = push_front_queued_prompt_with_command_id(
+                                    &state,
+                                    &agent_id,
+                                    prompt,
+                                    "retry_deferred".into(),
+                                    command_id,
+                                );
+                                let _ = emit_queue_updated(
+                                    &state,
+                                    &agent_id,
+                                    spec.project_id.clone(),
+                                    &items,
+                                );
+                            }
+                            return;
+                        }
+                        CliStartupWaitOutcome::InteractivePrompt(prompt_info) => {
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            ack_inflight_delivery_checkpoint(
+                                &state,
+                                inflight_checkpoint_id.take().as_deref(),
+                            );
+                            let (_, items) = push_front_queued_prompt_with_command_id(
+                                &state,
+                                &agent_id,
+                                prompt,
+                                "retry_deferred".into(),
+                                command_id,
+                            );
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &items,
+                            );
+                            let _ = state
+                                .store
+                                .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state
+                                .store
+                                .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state.store.append_event(
+                                "agent.interactive_prompt",
+                                Some(agent_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": agent_id,
+                                    "prompt": prompt_info,
+                                    "kind": prompt_info.kind,
+                                    "prompt_text": prompt_info.prompt_text,
+                                    "options": prompt_info.options,
+                                    "tool_name": prompt_info.tool_name,
+                                }),
+                            );
+                            let _ = state.store.append_event(
+                                "agent.status_changed",
+                                Some(agent_id),
+                                spec.project_id,
+                                json!({ "status": EntityStatus::NeedsInput }),
+                            );
+                            return;
+                        }
+                        CliStartupWaitOutcome::CliExited | CliStartupWaitOutcome::TimedOut => {}
+                    }
+                }
+                tracing::error!(
+                    agent_id = %agent_id,
+                    error = %err_msg,
+                    "agent CLI did not become ready during startup wait; preserving prompt at front of queue"
+                );
+                emit_prompt_retracted(
+                    &state,
+                    &agent_id,
+                    spec.project_id.clone(),
+                    prompted_seq,
+                );
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
+                let is_stopped = state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Stopped)
+                    .unwrap_or(true);
+                if !is_stopped {
+                    let (_, items) = push_front_queued_prompt_with_command_id(
+                        &state,
+                        &agent_id,
+                        prompt.clone(),
+                        "delivery_failed".into(),
+                        command_id,
+                    );
+                    let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+                }
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                let _ = state
+                    .store
+                    .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::NeedsInput, "reason": "cli_startup_timeout" }),
+                );
+                notify_sender_of_delivery_failure(
+                    &state,
+                    &spec,
+                    &prompt,
+                    sender_entity_id.take().as_deref(),
+                    &err_msg,
+                )
+                .await;
+                return;
             }
             Err(err_msg) if crate::tmux::is_tmux_executor_busy_error(&err_msg) => {
                 let sess_name = crate::tmux::tmux_session_name(
@@ -6809,6 +7088,7 @@ async fn run_unified_agent_turn_with_checkpoint(
                 prompted_seq = ev_seq;
                 pending_effective_prompt = None;
                 executor_busy_retries = 0;
+                cli_startup_waits = 0;
                 continue;
             }
         }
@@ -7052,6 +7332,227 @@ async fn run_unified_agent_turn_with_checkpoint(
         }
         return;
     }
+}
+
+/// Re-arm a post-approval turn watcher for a terminal (`tmux`/`metrodeck-pty`) agent right after
+/// an operator responds to an interactive permission dialog from Chat/Inbox.
+///
+/// Without this, approving a permission prompt from Chat (without opening the Terminal tab)
+/// left no active watcher running, so live streaming updates stopped, chained permission prompts
+/// were never pushed over SSE, and queued prompts never drained when the resumed turn finished.
+pub fn resume_tmux_turn_watcher_after_approval(state: AppState, agent_id: String) {
+    if is_turn_watcher_active(&agent_id) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
+        let Ok(spec) = state.store.get_agent_session(&agent_id) else {
+            return;
+        };
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            return;
+        }
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let session_name =
+            crate::tmux::tmux_session_name(&agent_id, spec.clawtree_session.as_deref());
+        let started = std::time::Instant::now();
+        let max_wait = std::time::Duration::from_secs(1800);
+        let mut last_snapshot = crate::tmux::capture_pane_plain_for(
+            &session_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        .unwrap_or_default();
+        let mut last_norm = normalize_pane_for_stability(&last_snapshot);
+        let mut last_jsonl_stamp =
+            crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
+        let mut stable_ticks: u32 = 0;
+        let mut saw_change = false;
+        let mut detected_prompt: Option<metrodeck_protocol::InteractivePromptInfo> = None;
+        let mut last_transcript_ping = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or_else(std::time::Instant::now);
+
+        while started.elapsed() < max_wait {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if current_watcher_gen(&agent_id) != gen_id {
+                return;
+            }
+            let Ok(cur) = crate::tmux::capture_pane_plain_for(
+                &session_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            else {
+                break;
+            };
+            let prompt_info = crate::tmux::detect_interactive_prompt_in_pane(&cur);
+            let cur_norm = normalize_pane_for_stability(&cur);
+            let cur_jsonl_stamp =
+                crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
+            let jsonl_grew = cur_jsonl_stamp.is_some() && cur_jsonl_stamp != last_jsonl_stamp;
+            if jsonl_grew {
+                last_jsonl_stamp = cur_jsonl_stamp;
+                saw_change = true;
+            }
+            let pane_changed = cur_norm != last_norm;
+            last_snapshot = cur;
+            if pane_changed || jsonl_grew {
+                if pane_changed {
+                    last_norm = cur_norm;
+                    saw_change = true;
+                    stable_ticks = 0;
+                }
+                if last_transcript_ping.elapsed() >= std::time::Duration::from_millis(700) {
+                    last_transcript_ping = std::time::Instant::now();
+                    let cur_activity =
+                        resolve_live_activity_for_tmux(&state, &spec, Some(&last_snapshot), None)
+                            .await;
+                    let _ = state.store.broadcast_ephemeral_event(
+                        "agent.transcript_updated",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "streaming": true,
+                            "activity": cur_activity,
+                        }),
+                    );
+                }
+                if pane_changed {
+                    continue;
+                }
+            }
+
+            if prompt_info.is_some() {
+                stable_ticks += 1;
+                if stable_ticks >= 2 {
+                    detected_prompt = prompt_info;
+                    break;
+                }
+                continue;
+            }
+
+            if pane_looks_busy(&last_snapshot) {
+                saw_change = true;
+                stable_ticks = 0;
+                continue;
+            }
+
+            if let Some(ct) =
+                crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await
+            {
+                if (ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use"))
+                    && !(pane_looks_idle_prompt(&last_snapshot) && ct.mtime_age_ms >= 15_000)
+                {
+                    saw_change = true;
+                    stable_ticks = 0;
+                    continue;
+                }
+            }
+
+            stable_ticks += 1;
+            let min_settle = if saw_change { 4 } else { 8 };
+            if pane_looks_idle_prompt(&last_snapshot) && stable_ticks >= min_settle {
+                break;
+            }
+            if stable_ticks >= 25 && started.elapsed() >= std::time::Duration::from_secs(12) {
+                break;
+            }
+        }
+
+        if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+
+        if let Some(prompt_info) = detected_prompt {
+            let _ = state
+                .store
+                .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+            let _ = state
+                .store
+                .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+            let _ = state.store.append_event(
+                "agent.interactive_prompt",
+                Some(agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": agent_id,
+                    "prompt": prompt_info,
+                    "kind": prompt_info.kind,
+                    "prompt_text": prompt_info.prompt_text,
+                    "options": prompt_info.options,
+                    "tool_name": prompt_info.tool_name,
+                }),
+            );
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id),
+                spec.project_id,
+                json!({ "status": EntityStatus::NeedsInput }),
+            );
+            return;
+        }
+
+        let _ = state.store.broadcast_ephemeral_event(
+            "agent.transcript_updated",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "streaming": false,
+                "activity": Value::Null,
+            }),
+        );
+
+        let has_runnable_queued = list_queued_prompts(&agent_id)
+            .iter()
+            .any(|q| q.is_runnable());
+        if has_runnable_queued && state.config.enable_local_agent_exec {
+            drop(_active_watcher_guard);
+            if dispatch_next_queued_prompt(&state, &spec) {
+                return;
+            }
+        }
+
+        let bg_activity = {
+            let act = crate::tmux::collect_agent_background_activity(&state, &agent_id).await;
+            if act.active_count > 0 { Some(act) } else { None }
+        };
+        let has_pane_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+            && (crate::tmux::parse_tui_background_dock(&last_snapshot).2 > 0
+                || crate::tmux::pane_has_running_subagents(&last_snapshot));
+        let next_status = if has_pending_agent_question_or_access(&state, &agent_id) {
+            EntityStatus::NeedsInput
+        } else if bg_activity.is_some() || has_pane_bg {
+            EntityStatus::WaitingOnSubagents
+        } else {
+            EntityStatus::Idle
+        };
+        let _ = state
+            .store
+            .update_agent_session_status(&agent_id, next_status);
+        let _ = state.store.update_entity_status(&agent_id, next_status);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.clone()),
+            spec.project_id,
+            json!({
+                "status": next_status,
+                "background_activity": bg_activity,
+            }),
+        );
+        if next_status == EntityStatus::WaitingOnSubagents {
+            spawn_bg_completion_watcher(state.clone(), agent_id, gen_id);
+        }
+    });
 }
 
 async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String) {
@@ -8268,7 +8769,7 @@ fn merge_review_delivery_metadata(
     item.execution_result = Some(Value::Object(obj));
 }
 
-fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> bool {
+pub(crate) fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> bool {
     state
         .store
         .list_approvals(true)

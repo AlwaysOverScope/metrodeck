@@ -2831,7 +2831,7 @@ onUnmounted(() => {
 });
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
-const dismissedInteractivePromptKey = ref<string | null>(null);
+const dismissedInteractivePrompt = ref<{ key: string; until: number } | null>(null);
 const interactivePromptMisses = new Map<string, number>();
 const interactivePromptSeenAt = new Map<string, number>();
 
@@ -5762,7 +5762,7 @@ watch(
             options: Array.isArray(p.options) ? p.options.map(String) : undefined,
             tool_name: typeof p.tool_name === 'string' ? p.tool_name : null,
           });
-          dismissedInteractivePromptKey.value = null;
+          dismissedInteractivePrompt.value = null;
           const liveAg = app.agents.find((a) => a.entity_id === entityId);
           if (liveAg && liveAg.status !== 'needs_input') liveAg.status = 'needs_input';
           const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
@@ -8196,7 +8196,8 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   const p = liveInteractivePrompts[aid];
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
-  if (dismissedInteractivePromptKey.value === key) return null;
+  const dismissed = dismissedInteractivePrompt.value;
+  if (dismissed && dismissed.key === key && Date.now() < dismissed.until) return null;
   // Once sighted, keep the prompt docked steadily (like queued prompts) even while other
   // actions/subagents emit `working`/`waiting_on_subagents` status updates; it clears cleanly
   // on `agent.approval_responded`, `agent.interactive_prompt_cleared`, `agent.prompted`, or
@@ -8480,8 +8481,21 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
     if (!resp.ok) {
       throw new Error(`Approval response failed (${resp.status})`);
     }
+    const payload = (await resp.json().catch(() => null)) as
+      | { delivered?: boolean; already_resolved?: boolean }
+      | null;
+    if (payload && payload.delivered === false) {
+      // Do not permanently suppress the card if the terminal dialog stayed visible or missed a
+      // keystroke — refresh live state immediately so the user can retry or open the terminal.
+      dismissedInteractivePrompt.value = null;
+      void fetchLiveTranscript(aid, false);
+      return;
+    }
     updateLiveInteractivePrompt(aid, null, { immediateClear: true });
-    dismissedInteractivePromptKey.value = `${aid}:${promptInfo.kind}:${promptInfo.prompt_text}`;
+    dismissedInteractivePrompt.value = {
+      key: `${aid}:${promptInfo.kind}:${promptInfo.prompt_text}`,
+      until: Date.now() + 4000,
+    };
     void fetchLiveTranscript(aid, false);
   } catch (err) {
     app.addToast('danger', 'Failed to respond to prompt', err instanceof Error ? err.message : String(err));
@@ -15281,9 +15295,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 :disabled="submittingInteractive"
                 @click="respondLiveInteractivePrompt('allow_once')"
               >
-                Allow Once
+                {{ activeLiveInteractivePrompt.kind === 'bypass_permissions' ? 'Accept & Continue' : 'Allow Once' }}
               </button>
               <button
+                v-if="activeLiveInteractivePrompt.kind !== 'bypass_permissions'"
                 type="button"
                 class="ae-btn ae-btn--sm t3-always-allow-btn"
                 :disabled="submittingInteractive"
@@ -15297,7 +15312,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 :disabled="submittingInteractive"
                 @click="respondLiveInteractivePrompt('deny')"
               >
-                Deny
+                {{ activeLiveInteractivePrompt.kind === 'bypass_permissions' ? 'Exit' : 'Deny' }}
               </button>
               <button
                 type="button"
