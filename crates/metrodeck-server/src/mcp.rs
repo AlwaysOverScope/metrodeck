@@ -5197,7 +5197,17 @@ async fn execute_mcp_tool_direct(
                 if !pol.catalog_visible {
                     return false;
                 }
-                if is_global_role || (!pol.catalog_requires_approval && !strict) || global_catalog_ok
+                if is_global_role
+                    || (!pol.catalog_requires_approval && !strict)
+                    || global_catalog_ok
+                    || crate::compute::spicy_auto_allows_catalog(
+                        state,
+                        pol,
+                        strict,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        infra_id,
+                    )
                 {
                     return true;
                 }
@@ -5390,6 +5400,24 @@ async fn execute_mcp_tool_direct(
                         iid,
                     )
                 });
+            if access_tier == metrodeck_protocol::ComputeAccessTier::Catalog
+                && crate::compute::infra_spicy_auto_allows_catalog(
+                    state,
+                    ctx.agent_id.as_deref(),
+                    pid.as_deref(),
+                    infra_id.as_deref(),
+                )
+            {
+                return mcp_tool_ok(json!({
+                    "ok": true,
+                    "already_authorized": true,
+                    "status": "approved",
+                    "access_tier": access_tier,
+                    "infra_id": infra_id,
+                    "auto_allowed_by_spicy_mode": true,
+                    "note": "Spicy sessions can always view visible non-strict Operator Fleet hosts in the compute catalog (no Inbox approval needed). Call operator_fleet_catalog directly.",
+                }));
+            }
             let auto_allowed_isolated = access_tier
                 == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
                 && sandbox_dir_already_ok
@@ -10282,6 +10310,178 @@ mod tests {
         let instr = init["instructions"].as_str().unwrap();
         assert!(instr.contains("workload_kind='long_build'"));
         assert!(instr.contains("omit `infra_id`"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_spicy_session_views_catalog_topology_and_short_circuits_catalog_access_request() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-mcp-spicy-cat-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = crate::state::AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+
+        // Register a normal non-strict remote station with default catalog_requires_approval=true
+        state
+            .store
+            .upsert_managed_infra(metrodeck_protocol::ManagedInfraSpec {
+                id: "host-workstation-01".into(),
+                name: "Workstation01".into(),
+                mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+                endpoint: "http://127.0.0.1:9".into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: metrodeck_protocol::HealthState::Healthy,
+                version: Some("0.4.4".into()),
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: metrodeck_protocol::ComputeHostPolicy::default(),
+                tags: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mk_agent = |id: &str, yolo: bool| metrodeck_protocol::AgentSessionSpec {
+            entity_id: id.into(),
+            name: id.into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-mcp-spicy".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_agent_session(mk_agent("agt-mcp-spicy", true))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(mk_agent("agt-mcp-guarded", false))
+            .unwrap();
+
+        let spicy_ctx = McpHttpQuery {
+            agent_id: Some("agt-mcp-spicy".into()),
+            project_id: Some("proj-mcp-spicy".into()),
+            agent_name: Some("SpicyWorker".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+        let guarded_ctx = McpHttpQuery {
+            agent_id: Some("agt-mcp-guarded".into()),
+            project_id: Some("proj-mcp-spicy".into()),
+            agent_name: Some("GuardedWorker".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. operator_fleet_catalog: Spicy sees both machines; Guarded sees 0
+        let spicy_cat_res =
+            execute_mcp_tool_direct(&state, &spicy_ctx, "operator_fleet_catalog", &json!({})).await;
+        assert_ne!(spicy_cat_res["isError"], true);
+        let spicy_cat: Value =
+            serde_json::from_str(spicy_cat_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(spicy_cat["catalog_authorized"], json!(true));
+        let spicy_ids: Vec<&str> = spicy_cat["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["infra_id"].as_str())
+            .collect();
+        assert!(spicy_ids.contains(&"local-pc"));
+        assert!(spicy_ids.contains(&"host-workstation-01"));
+
+        let guarded_cat_res =
+            execute_mcp_tool_direct(&state, &guarded_ctx, "operator_fleet_catalog", &json!({}))
+                .await;
+        let guarded_cat: Value =
+            serde_json::from_str(guarded_cat_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(guarded_cat["catalog_authorized"], json!(false));
+        assert!(guarded_cat["entries"].as_array().unwrap().is_empty());
+
+        // 2. get_stack_topology: Spicy sees Workstation01; Guarded does not
+        let spicy_topo_res =
+            execute_mcp_tool_direct(&state, &spicy_ctx, "get_stack_topology", &json!({})).await;
+        assert_ne!(spicy_topo_res["isError"], true);
+        let spicy_topo: Value =
+            serde_json::from_str(spicy_topo_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(spicy_topo["stations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "host-workstation-01"));
+
+        let guarded_topo_res =
+            execute_mcp_tool_direct(&state, &guarded_ctx, "get_stack_topology", &json!({})).await;
+        let guarded_topo: Value =
+            serde_json::from_str(guarded_topo_res["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(guarded_topo["stations"].as_array().unwrap().is_empty());
+
+        // 3. operator_fleet_request_access(access_tier='catalog') short-circuits for Spicy without
+        //    creating a redundant Inbox approval
+        let req_res = execute_mcp_tool_direct(
+            &state,
+            &spicy_ctx,
+            "operator_fleet_request_access",
+            &json!({
+                "access_tier": "catalog",
+                "reason": "Inspect available machines"
+            }),
+        )
+        .await;
+        assert_ne!(req_res["isError"], true);
+        let req_json: Value =
+            serde_json::from_str(req_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(req_json["already_authorized"], json!(true));
+        assert_eq!(req_json["auto_allowed_by_spicy_mode"], json!(true));
+        assert!(
+            state.store.list_approvals(false).unwrap().is_empty(),
+            "short-circuited Spicy catalog request must not spam Inbox approvals"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
