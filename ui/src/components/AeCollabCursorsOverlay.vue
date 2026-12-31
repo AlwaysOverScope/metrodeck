@@ -441,10 +441,8 @@ onUnmounted(() => {
   width: 1.5px;
   border-radius: 1px;
   opacity: 0.45;
-  transition:
-    transform 65ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 80ms ease,
-    opacity 320ms ease;
+  /* Never animate position: remote text appears at once, so a sliding caret trails behind it. */
+  transition: opacity 320ms ease;
   will-change: transform, opacity;
 }
 
@@ -468,7 +466,6 @@ onUnmounted(() => {
   position: absolute;
   top: 0;
   left: 0;
-  transition: transform 65ms cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
 }
 
