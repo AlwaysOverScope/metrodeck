@@ -505,3 +505,56 @@ test('shouldShowOutboxEntryInQueueTray keeps tray-owned prompts pinned during sy
     false
   );
 });
+
+test('reconcileFederatedPeerAgents retains a newly spawned session against a stale peer SWR snapshot', () => {
+  const now = 50_000;
+  const recentlySpawnedAgents = new Map<string, number>([['agt-new-claude', now - 2_000]]);
+  const incoming = [
+    { entity_id: 'agt-existing-1', infra_id: 'host-homelab', project_id: 'proj-1' },
+  ];
+  const existing = [
+    { entity_id: 'agt-new-claude', infra_id: 'host-homelab', project_id: 'proj-1' },
+    { entity_id: 'agt-existing-1', infra_id: 'host-homelab', project_id: 'proj-1' },
+  ];
+
+  // Even though incoming already contains another session on `host-homelab` (healthy peer SWR
+  // hit from before the spawn), `agt-new-claude` stays visible within the grace window.
+  const kept = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [{ id: 'host-homelab', health: 'healthy' }],
+    recentlySpawnedAgents,
+    nowMs: now,
+  });
+  assert.deepEqual(
+    kept.map((a) => a.entity_id).sort(),
+    ['agt-existing-1', 'agt-new-claude']
+  );
+
+  // Explicitly shutting down the new session still removes it immediately.
+  const removed = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [{ id: 'host-homelab', health: 'healthy' }],
+    explicitlyRemovedAgentIds: new Set(['agt-new-claude']),
+    recentlySpawnedAgents,
+    nowMs: now,
+  });
+  assert.deepEqual(
+    removed.map((a) => a.entity_id),
+    ['agt-existing-1']
+  );
+
+  // Once the grace window expires, normal reconciliation resumes.
+  const expired = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [{ id: 'host-homelab', health: 'healthy' }],
+    recentlySpawnedAgents,
+    nowMs: now + 60_000,
+  });
+  assert.deepEqual(
+    expired.map((a) => a.entity_id),
+    ['agt-existing-1']
+  );
+});

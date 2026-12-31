@@ -115,6 +115,7 @@ import {
   consumeDirectPendingSpawn,
   dropPendingSpawnByCommandId,
   enqueuePendingSpawnPrompt,
+  isSpawnTimeoutError,
   markPendingSpawnForDelete,
   reconcilePendingSpawnList,
   removePendingSpawnPrompt,
@@ -341,8 +342,8 @@ const deletingAgentIds = ref<Set<string>>(new Set());
 /** Maps recently resolved pending placeholder keys to their live daemon entity_id. */
 const resolvedPendingAgentIds = new Map<string, string>();
 /** Give up on a placeholder after this long and tell the user rather than spinning forever. */
-const PENDING_SPAWN_TIMEOUT_MS = 90_000;
-const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000];
+const PENDING_SPAWN_TIMEOUT_MS = 180_000;
+const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000, 10_000, 20_000, 35_000, 60_000, 90_000];
 
 function addDeletingAgentId(agentId: string) {
   if (deletingAgentIds.value.has(agentId)) return;
@@ -12790,6 +12791,17 @@ async function spawnWithRuntime(
     if (stillEntry?.markedForDelete) {
       // User already cancelled/deleted this placeholder while the spawn was failing — clean up silently.
       dropPendingSpawn(placeholder.key);
+      return;
+    }
+    if (isSpawnTimeoutError(err)) {
+      // The daemon may still be finishing git worktree setup & session launch under heavy load.
+      // Keep the placeholder alive and poll for arrival instead of dropping it or queuing a duplicate.
+      scheduleFallbackRefreshes();
+      app.addToast(
+        'info',
+        'Still starting session',
+        `"${placeholder.label}" is taking longer than usual on a busy server and will appear automatically once ready.`
+      );
       return;
     }
     if (isOfflineNetworkError(err)) {

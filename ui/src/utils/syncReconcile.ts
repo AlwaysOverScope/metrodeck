@@ -464,11 +464,15 @@ export interface PeerInfraHealthLike {
   metadata?: Record<string, string> | null;
 }
 
+export const RECENTLY_SPAWNED_AGENT_GRACE_MS = 45_000;
+
 /**
  * Retains cached federated peer sessions when `GET /api/v1/agents` omits ALL sessions for a
  * remote `infra_id` whose health is `offline`/`unknown`, whose `metadata.update_state` is
- * `'updating'`, or during the wake/boot grace windows — as long as no explicit `agent.shutdown`
- * or `project.deleted` event removed them.
+ * `'updating'`, or during the wake/boot grace windows — and retains any locally spawned session
+ * within `RECENTLY_SPAWNED_AGENT_GRACE_MS` even when a stale peer SWR snapshot still contains
+ * other sessions from the same host — as long as no explicit `agent.shutdown` or
+ * `project.deleted` event removed them.
  * Keeps `selectedKey` sticky and prevents overwriting IndexedDB during brief restarts or wakes.
  */
 export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
@@ -478,6 +482,9 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
   selfMachineInfraId?: string | null;
   explicitlyRemovedAgentIds?: ReadonlySet<string>;
   explicitlyDeletedProjectIds?: ReadonlySet<string>;
+  recentlySpawnedAgents?: ReadonlyMap<string, number>;
+  nowMs?: number;
+  recentlySpawnedGraceMs?: number;
   inWakeGraceWindow?: boolean;
   inBootGraceWindow?: boolean;
 }): T[] {
@@ -497,14 +504,21 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
     }
   }
   const selfId = opts.selfMachineInfraId?.trim() || null;
+  const nowMs = opts.nowMs ?? Date.now();
+  const spawnGraceMs = opts.recentlySpawnedGraceMs ?? RECENTLY_SPAWNED_AGENT_GRACE_MS;
 
   const retained: T[] = [];
   for (const prev of opts.existing) {
     if (incomingIds.has(prev.entity_id)) continue;
-    const peerId = prev.infra_id?.trim() || null;
-    if (!peerId || peerId === 'local-pc' || (selfId && peerId === selfId)) continue;
     if (opts.explicitlyRemovedAgentIds?.has(prev.entity_id)) continue;
     if (prev.project_id && opts.explicitlyDeletedProjectIds?.has(prev.project_id)) continue;
+    const spawnedAt = opts.recentlySpawnedAgents?.get(prev.entity_id);
+    if (spawnedAt !== undefined && nowMs - spawnedAt < spawnGraceMs) {
+      retained.push(prev);
+      continue;
+    }
+    const peerId = prev.infra_id?.trim() || null;
+    if (!peerId || peerId === 'local-pc' || (selfId && peerId === selfId)) continue;
     if (incomingInfraIds.has(peerId)) continue;
     const health = healthByInfra.get(peerId) ?? 'unknown';
     const peerUnavailable = health === 'offline' || health === 'unknown';

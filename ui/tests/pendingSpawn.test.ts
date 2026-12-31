@@ -6,6 +6,7 @@ import {
   consumeDirectPendingSpawn,
   dropPendingSpawnByCommandId,
   enqueuePendingSpawnPrompt,
+  isSpawnTimeoutError,
   markPendingSpawnForDelete,
   reconcilePendingSpawnList,
   removePendingSpawnPrompt,
@@ -223,4 +224,18 @@ test('enqueuePendingSpawnPrompt ignores empty payloads and marked-for-delete pla
     createdAt: '2026-12-11T00:00:01Z',
   });
   assert.equal(blocked.updated, false);
+});
+
+test('isSpawnTimeoutError detects AbortError, peer timeouts, and 504s without matching hard rejections', () => {
+  const abortErr = new Error('The operation was aborted.');
+  abortErr.name = 'AbortError';
+  assert.equal(isSpawnTimeoutError(abortErr), true);
+
+  assert.equal(
+    isSpawnTimeoutError(new Error("peer daemon 'Homelab' unreachable: operation timed out")),
+    true
+  );
+  assert.equal(isSpawnTimeoutError({ status: 504, message: 'Gateway Timeout' }), true);
+  assert.equal(isSpawnTimeoutError(new Error('invalid runtime')), false);
+  assert.equal(isSpawnTimeoutError(new TypeError('Failed to fetch')), false);
 });

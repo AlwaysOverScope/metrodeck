@@ -1254,10 +1254,16 @@ export class AeApiClient {
   async spawnAgentDirect(
     req: SpawnAgentRequest
   ): Promise<{ agent: AgentSessionSpec; seq?: number }> {
-    return this.request<{ agent: AgentSessionSpec; seq?: number }>('/api/v1/agents', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    });
+    // Allow up to 120s so isolated git worktree creation & runtime startup on heavily loaded
+    // hosts (or federated peers) finish cleanly instead of aborting early and stranding the UI.
+    return this.request<{ agent: AgentSessionSpec; seq?: number }>(
+      '/api/v1/agents',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      120_000
+    );
   }
 
   async notesDeleteEntry(path: string, projectId?: string | null): Promise<void> {
