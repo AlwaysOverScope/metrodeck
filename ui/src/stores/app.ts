@@ -607,6 +607,7 @@ export const useAppStore = defineStore('app', () => {
   const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
   const pendingApprovalsSeenAt = new Map<string, number>();
   const livePromptSightedAtByAgent = new Map<string, number>();
+  const recentlySpawnedAgents = new Map<string, number>();
 
   function getQueueMutationSeq(agentId: string): number {
     return queueMutationSeqByAgent.get(agentId) ?? 0;
@@ -3754,9 +3755,14 @@ export const useAppStore = defineStore('app', () => {
             selfMachineInfraId: localInfra.value?.machine_infra_id ?? null,
             explicitlyRemovedAgentIds,
             explicitlyDeletedProjectIds,
+            recentlySpawnedAgents,
+            nowMs,
             inWakeGraceWindow,
             inBootGraceWindow,
           });
+          for (const incomingAgent of agentSettled.value) {
+            recentlySpawnedAgents.delete(incomingAgent.entity_id);
+          }
           agents.value = preserveLivePromptOnAgents(
             withPeerGrace,
             livePromptSightedAtByAgent,
@@ -4391,6 +4397,7 @@ export const useAppStore = defineStore('app', () => {
     const resp = await api.spawnAgentDirect(req);
     if (resp.agent?.entity_id) {
       explicitlyRemovedAgentIds.delete(resp.agent.entity_id);
+      recentlySpawnedAgents.set(resp.agent.entity_id, Date.now());
     }
     if (resp.agent && !agents.value.some((a) => a.entity_id === resp.agent.entity_id)) {
       agents.value = [resp.agent, ...agents.value];

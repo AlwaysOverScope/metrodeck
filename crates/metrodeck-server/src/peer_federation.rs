@@ -1472,6 +1472,52 @@ pub fn update_cached_federated_agent_status(
     }
 }
 
+/// Immediately insert or update a newly spawned remote agent in all in-memory federated caches so
+/// `GET /api/v1/agents` includes it right away instead of serving a pre-spawn SWR/fallback list
+/// that causes the session to disappear and reappear on busy hosts.
+pub fn upsert_cached_federated_agent(spec: &AgentSessionSpec, peer_infra_id: &str) {
+    if !is_valid_peer_returned_id(&spec.entity_id) {
+        return;
+    }
+    if let Some(existing_owner) = cached_remote_session_route(&spec.entity_id) {
+        if existing_owner.infra_id != peer_infra_id {
+            tracing::warn!(
+                agent_id = %spec.entity_id,
+                owner_infra = %existing_owner.infra_id,
+                caller_infra = %peer_infra_id,
+                "Ignoring cross-peer federated agent cache overwrite"
+            );
+            return;
+        }
+    }
+
+    let stale_ts = Instant::now()
+        .checked_sub(FEDERATED_SWR_FRESH + Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in swr.values_mut() {
+            slot.items.retain(|a| a.entity_id != spec.entity_id);
+            slot.items.insert(0, spec.clone());
+            slot.last_fetched = stale_ts;
+        }
+    }
+    {
+        let mut cache = federated_agents_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache
+            .entry(peer_infra_id.to_string())
+            .or_insert_with(|| (Instant::now(), Vec::new()));
+        entry.0 = Instant::now();
+        entry.1.retain(|a| a.entity_id != spec.entity_id);
+        entry.1.insert(0, spec.clone());
+    }
+}
+
 /// Immediately evict a deleted remote agent from all in-memory federated caches so
 /// `GET /api/v1/agents` and `GET /api/v1/clawtree/sessions` reflect shutdown without waiting for SWR.
 pub fn evict_cached_federated_agent(agent_id: &str) {
@@ -2073,7 +2119,7 @@ pub async fn spawn_agent_on_peer(
         reqwest::Method::POST,
         &url,
         Some(&payload),
-        Duration::from_secs(15),
+        Duration::from_secs(120),
     )
     .await
     .map_err(|e| format!("peer daemon '{}' ({}) unreachable: {e}", peer.infra_name, peer.base_url))?;
@@ -2103,6 +2149,7 @@ pub async fn spawn_agent_on_peer(
     spec.infra_id = Some(peer.infra_id.clone());
     spec.host_id = peer.infra_id.clone();
     record_remote_session_route_checked(state, &spec.entity_id, peer);
+    upsert_cached_federated_agent(&spec, &peer.infra_id);
 
     let ev = state
         .store
@@ -2799,6 +2846,23 @@ async fn run_single_peer_sse_relay(
                                 forget_remote_session_route_for_peer(aid, &peer.infra_id);
                             } else if !record_remote_session_route_checked(&state, aid, &peer) {
                                 continue;
+                            }
+                            if ev.event_type == "agent.spawned" {
+                                if let Ok(mut spawned_spec) =
+                                    serde_json::from_value::<AgentSessionSpec>(ev.payload.clone())
+                                {
+                                    if is_valid_peer_returned_id(&spawned_spec.entity_id)
+                                        && record_remote_session_route_checked(
+                                            &state,
+                                            &spawned_spec.entity_id,
+                                            &peer,
+                                        )
+                                    {
+                                        spawned_spec.infra_id = Some(peer.infra_id.clone());
+                                        spawned_spec.host_id = peer.infra_id.clone();
+                                        upsert_cached_federated_agent(&spawned_spec, &peer.infra_id);
+                                    }
+                                }
                             }
                         }
                     } else if ev.event_type.starts_with("approval.") {
@@ -5053,5 +5117,127 @@ mod tests {
         assert_eq!(ok["data"].as_str().unwrap().len(), 2048);
 
         srv.abort();
+    }
+
+    #[test]
+    fn upsert_cached_federated_agent_prevents_new_session_from_disappearing_on_stale_swr() {
+        let now = chrono::Utc::now();
+        let peer_a = PeerDaemon {
+            infra_id: "peer-upsert-a".into(),
+            infra_name: "PeerA".into(),
+            base_url: "http://127.0.0.1:18421".into(),
+            hosts: vec!["127.0.0.1".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+            oidc_issuer: None,
+        };
+        let peer_b = PeerDaemon {
+            infra_id: "peer-upsert-b".into(),
+            infra_name: "PeerB".into(),
+            ..peer_a.clone()
+        };
+        let mk_spec = |id: &str, name: &str, infra: &str| AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: infra.into(),
+            infra_id: Some(infra.into()),
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-1".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+
+        let existing = mk_spec("agt-existing-1", "Existing", "peer-upsert-a");
+        let newly_spawned = mk_spec("agt-fresh-1", "FreshClaude", "peer-upsert-a");
+        let scope_key = format!("test-scope-upsert-{}", uuid::Uuid::now_v7().simple());
+
+        record_remote_session_route(&newly_spawned.entity_id, &peer_a);
+        {
+            let mut swr = federated_agents_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                scope_key.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![existing.clone()],
+                },
+            );
+        }
+        {
+            let mut cache = federated_agents_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert("peer-upsert-a".into(), (Instant::now(), vec![existing.clone()]));
+        }
+
+        upsert_cached_federated_agent(&newly_spawned, &peer_a.infra_id);
+
+        // Both SWR and fallback cache immediately include the newly spawned session
+        {
+            let swr = federated_agents_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot = swr.get(&scope_key).unwrap();
+            assert!(
+                slot.items.iter().any(|a| a.entity_id == "agt-fresh-1"),
+                "SWR slot must contain newly spawned agent immediately"
+            );
+            assert!(
+                slot.last_fetched.elapsed() >= FEDERATED_SWR_FRESH,
+                "SWR slot must be marked stale for background refresh"
+            );
+        }
+        {
+            let cache = federated_agents_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (_, list) = cache.get("peer-upsert-a").unwrap();
+            assert!(
+                list.iter().any(|a| a.entity_id == "agt-fresh-1"),
+                "fallback cache must contain newly spawned agent immediately"
+            );
+        }
+
+        // Cross-peer overwrite guard: Peer B cannot spoof Peer A's newly spawned agent
+        let forged = mk_spec("agt-fresh-1", "Hijacked", "peer-upsert-b");
+        upsert_cached_federated_agent(&forged, &peer_b.infra_id);
+        {
+            let mut swr = federated_agents_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot = swr.remove(&scope_key).unwrap();
+            let found = slot.items.iter().find(|a| a.entity_id == "agt-fresh-1").unwrap();
+            assert_eq!(found.name, "FreshClaude");
+        }
+        {
+            let mut cache = federated_agents_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.remove("peer-upsert-a");
+            cache.remove("peer-upsert-b");
+        }
     }
 }

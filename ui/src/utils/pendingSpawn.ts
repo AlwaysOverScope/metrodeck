@@ -308,3 +308,24 @@ export function reconcilePendingSpawnList<T extends AgentLikeForSpawn>(
 
   return { remaining, resolved, autoDelete, expired, changed };
 }
+
+/**
+ * Returns true when a direct `POST /api/v1/agents` error looks like a client, proxy, or peer
+ * timeout where the daemon may still be finishing git worktree setup & session launch in the
+ * background. In that case the UI should keep the placeholder alive and poll for arrival instead
+ * of dropping it (which made sessions disappear and then reappear minutes later) or re-queuing a
+ * duplicate spawn in the offline outbox.
+ */
+export function isSpawnTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; message?: unknown; status?: unknown };
+  if (e.status === 504 || e.status === 408) return true;
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true;
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('deadline')
+  );
+}
