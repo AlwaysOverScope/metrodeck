@@ -1,76 +1,93 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {
+  countOtherProjectsPendingApprovals,
+  isAlwaysVisibleApproval,
+  matchesApprovalProjectScope,
+  matchesInboxKindFilter,
+  type ApprovalScopeLike,
+} from '../src/utils/approvalScope.ts';
 
 /**
- * The bug this guards against: a badge inside a project counted every project's approvals, so it
- * sent you to an Inbox that did not list them.
- *
- * `ApprovalsView` already filtered its list; only the badges did not. So the invariant worth
- * pinning is not "the filter works" but "both sides use the SAME rule" — if they ever drift
- * again, the badge lies about what you will find.
+ * Guards the Inbox & badge visibility invariants:
+ * 1. Badges and Inbox list share `matchesApprovalProjectScope` so they never disagree.
+ * 2. Machine/fleet-wide `compute_access` approvals stay visible across EVERY project even when
+ *    they carry the requesting session's `project_id`, and appear under `Access & Extensions`.
+ * 3. Project-local items in other projects are excluded from the current project view but counted
+ *    by `countOtherProjectsPendingApprovals` so Inbox never claims "All caught up".
  */
 
-interface ApprovalLike {
-  id: string;
-  status: string;
-  project_id?: string | null;
-}
-
-/** The rule `ApprovalsView.scopedTabItems` applies when not in "All Projects" mode. */
-function inboxListRule(a: ApprovalLike, pid: string | undefined): boolean {
-  if (a.status !== 'pending') return false;
-  if (!pid) return true;
-  return !a.project_id || a.project_id === pid;
-}
-
-/** The rule the store's `activeProjectPendingApprovals` applies for badges. */
-function badgeRule(a: ApprovalLike, pid: string | undefined): boolean {
-  if (a.status !== 'pending') return false;
-  if (!pid) return true;
-  return !a.project_id || a.project_id === pid;
-}
-
-const FIXTURES: ApprovalLike[] = [
-  { id: 'mine', status: 'pending', project_id: 'proj-a' },
-  { id: 'other-project', status: 'pending', project_id: 'proj-b' },
-  { id: 'global', status: 'pending', project_id: null },
-  { id: 'no-field', status: 'pending' },
-  { id: 'already-decided', status: 'approved', project_id: 'proj-a' },
+const FIXTURES: ApprovalScopeLike[] = [
+  { id: 'mine', status: 'pending', kind: 'user_question', project_id: 'proj-a' },
+  { id: 'other-project', status: 'pending', kind: 'user_question', project_id: 'proj-b' },
+  { id: 'compute-other-proj', status: 'pending', kind: 'compute_access', project_id: 'proj-b' },
+  { id: 'global', status: 'pending', kind: 'access_request', project_id: null },
+  { id: 'no-field', status: 'pending', kind: 'access_request' },
+  { id: 'already-decided', status: 'approved', kind: 'user_question', project_id: 'proj-a' },
 ];
 
-test('a project badge excludes other projects work', () => {
-  const shown = FIXTURES.filter((a) => badgeRule(a, 'proj-a')).map((a) => a.id);
-  assert.deepEqual(shown, ['mine', 'global', 'no-field']);
+function visiblePendingIds(pid: string | undefined, scopeAll = false): string[] {
+  return FIXTURES.filter(
+    (a) => a.status === 'pending' && matchesApprovalProjectScope(a, pid, scopeAll)
+  ).map((a) => a.id);
+}
+
+test('a project badge excludes other projects project-local work but keeps compute_access', () => {
+  const shown = visiblePendingIds('proj-a');
+  assert.deepEqual(shown, ['mine', 'compute-other-proj', 'global', 'no-field']);
   assert.ok(!shown.includes('other-project'));
 });
 
-test('unscoped approvals stay visible in every project', () => {
-  // Access requests and other global asks carry no project_id; hiding them would strand them.
+test('unscoped approvals and compute_access requests stay visible in every project', () => {
   for (const pid of ['proj-a', 'proj-b']) {
-    const shown = FIXTURES.filter((a) => badgeRule(a, pid)).map((a) => a.id);
+    const shown = visiblePendingIds(pid);
+    assert.ok(shown.includes('compute-other-proj'), `compute_access missing for ${pid}`);
     assert.ok(shown.includes('global'), `global approval missing for ${pid}`);
     assert.ok(shown.includes('no-field'), `undefined-project approval missing for ${pid}`);
   }
+  assert.equal(
+    isAlwaysVisibleApproval({ id: 'x', status: 'pending', kind: 'compute_access', project_id: 'proj-b' }),
+    true
+  );
+  assert.equal(
+    isAlwaysVisibleApproval({ id: 'y', status: 'pending', kind: 'user_question', project_id: 'proj-b' }),
+    false
+  );
 });
 
-test('decided approvals never count toward a pending badge', () => {
-  const shown = FIXTURES.filter((a) => badgeRule(a, 'proj-a')).map((a) => a.id);
+test('decided approvals never count toward pending visibility', () => {
+  const shown = visiblePendingIds('proj-a');
   assert.ok(!shown.includes('already-decided'));
 });
 
-test('with no project selected the badge falls back to everything', () => {
-  const shown = FIXTURES.filter((a) => badgeRule(a, undefined)).map((a) => a.id);
-  assert.deepEqual(shown, ['mine', 'other-project', 'global', 'no-field']);
+test('with no project selected or scopeAll=true every pending approval is visible', () => {
+  assert.deepEqual(visiblePendingIds(undefined), [
+    'mine',
+    'other-project',
+    'compute-other-proj',
+    'global',
+    'no-field',
+  ]);
+  assert.deepEqual(visiblePendingIds('proj-a', true), [
+    'mine',
+    'other-project',
+    'compute-other-proj',
+    'global',
+    'no-field',
+  ]);
 });
 
-test('badge and Inbox list agree for every project — the invariant that broke', () => {
-  for (const pid of ['proj-a', 'proj-b', undefined]) {
-    const badge = FIXTURES.filter((a) => badgeRule(a, pid)).map((a) => a.id);
-    const list = FIXTURES.filter((a) => inboxListRule(a, pid)).map((a) => a.id);
-    assert.deepEqual(
-      badge,
-      list,
-      `badge and Inbox disagree for ${pid ?? 'no project'}: ${badge} vs ${list}`
-    );
-  }
+test('countOtherProjectsPendingApprovals counts hidden other-project asks accurately', () => {
+  assert.equal(countOtherProjectsPendingApprovals(FIXTURES, 'proj-a', false), 1);
+  assert.equal(countOtherProjectsPendingApprovals(FIXTURES, 'proj-b', false), 1);
+  assert.equal(countOtherProjectsPendingApprovals(FIXTURES, 'proj-a', true), 0);
+  assert.equal(countOtherProjectsPendingApprovals(FIXTURES, undefined, false), 0);
+});
+
+test('Access & Extensions kind filter includes compute_access approvals', () => {
+  assert.equal(matchesInboxKindFilter({ kind: 'compute_access' }, 'access_ext'), true);
+  assert.equal(matchesInboxKindFilter({ kind: 'compute_access' }, 'all'), true);
+  assert.equal(matchesInboxKindFilter({ kind: 'compute_access' }, 'user_question'), false);
+  assert.equal(matchesInboxKindFilter({ kind: 'access_request' }, 'access_ext'), true);
+  assert.equal(matchesInboxKindFilter({ kind: 'extension_install' }, 'access_ext'), true);
 });

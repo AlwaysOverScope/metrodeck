@@ -32,6 +32,7 @@ import {
   retainInFlightOptimisticQueueItems,
 } from '@/utils/chatQueueDedup';
 import { createFollowUpRun } from '@/utils/followUpRun';
+import { matchesApprovalProjectScope } from '@/utils/approvalScope';
 import { reconcileVmTerminalsSnapshot } from '@/utils/sessionGrouping';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
@@ -1184,20 +1185,15 @@ export const useAppStore = defineStore('app', () => {
   );
 
   /**
-   * Pending approvals belonging to the project you are looking at.
+   * Pending approvals visible for the active project, plus machine/fleet-wide `compute_access`
+   * requests and unscoped global asks.
    *
-   * `pendingApprovals` is every project's, which is right for a global notification surface and
-   * wrong for anything sitting inside a project. A badge counting other projects' work sends you
-   * to an Inbox that does not list it.
-   *
-   * The rule deliberately matches `ApprovalsView`'s own filter, including keeping approvals with
-   * no `project_id` (access requests and other global asks). Badge and list have to agree —
-   * whatever the badge counts must be what you find when you click it.
+   * Uses the shared `matchesApprovalProjectScope` helper alongside `ApprovalsView` so badges and
+   * the Inbox list always agree.
    */
   const activeProjectPendingApprovals = computed(() => {
     const pid = activeProject.value?.id;
-    if (!pid) return pendingApprovals.value;
-    return pendingApprovals.value.filter((a) => !a.project_id || a.project_id === pid);
+    return pendingApprovals.value.filter((a) => matchesApprovalProjectScope(a, pid, false));
   });
 
   /** Sessions awaiting input in the active project; counterpart to the approvals filter. */
