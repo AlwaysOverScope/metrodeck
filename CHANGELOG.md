@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [v0.4.5] - 2026-12-31
+
+### Terminals, Approvals & Sessions
+
+- **Headless Terminal Permission Approvals & Slow Cold-Wake Delivery**: Answering terminal permission prompts from Chat view (before opening the Terminal tab) now works reliably — `metrodeck-pty` responds to standard terminal capability/cursor probes while headless so CLIs don't stall on startup, Claude bypass-mode dialogs accept cleanly (`Accept & Continue` / `Exit`) with arrow-key fallback verification, approving from Chat re-arms live streaming & queue draining, and cold-waking CLIs with large conversations no longer receive premature raw keystrokes before their TUI mounts (#372).
+- **Stable Slow & Federated Session Spawns**: Prevented slow or federated session spawns from briefly disappearing and reappearing in the session list during creation (#371).
+
+### Machines, Inbox & Collaboration
+
+- **Spicy Sessions Can View Visible Compute Catalog**: Sessions running in Spicy mode can inspect visible Operator Fleet compute catalog hosts automatically without an extra catalog approval round-trip (#369).
+- **Compute Access Approvals Visible Across Projects**: Kept `compute_access` approval cards visible in Inbox regardless of which project is currently selected (#370).
+- **Accurate Remote Cursor Tracking**: Kept remote collaborator cursors aligned on the text while typing (#368).
+
 ## [v0.4.4] - 2026-12-30
 
 ### Chat & Queue
